@@ -46,7 +46,7 @@ Bundled third-party components
 | bilbycast-rist             | same tag | MPL-2.0 (Softside Tech)         |
 | bilbycast-fdk-aac-rs       | same tag | MPL-2.0 (Softside Tech)         |
 | bilbycast-ffmpeg-video-rs  | same tag | MPL-2.0 (Softside Tech)         |
-| FFmpeg (libavcodec,        | n8.1.2   | LGPL-2.1-or-later, elevated to  |
+| FFmpeg (libavcodec,        | n9.0.3   | LGPL-2.1-or-later, elevated to  |
 |  libavutil, libswscale)    |          | GPL-2.0-or-later via            |
 |                            |          | --enable-gpl at configure time  |
 | libx264                    | {VER}    | GPL-2.0-or-later                |

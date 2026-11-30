@@ -2178,7 +2178,7 @@ mod negotiation_tests {
                                8E:21:CA:7B:90:3F:E6:58:12:AD:C4:6E:B9:07:F3:2C";
 
     /// An offer from FFmpeg's WHIP muxer: the `generate_sdp_offer` template in
-    /// FFmpeg n9.0.2's `libavformat/whip.c` (the vendored copy), rendered for
+    /// FFmpeg n9.0.3's `libavformat/whip.c` (the vendored copy), rendered for
     /// an Opus + H.264 publish. FFmpeg always sends on PT 106 / 105 / 111,
     /// whatever the answer says, so the answer must keep those.
     fn ffmpeg_whip_offer(profile_level_id: &str) -> String {

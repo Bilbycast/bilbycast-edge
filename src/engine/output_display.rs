@@ -6440,8 +6440,8 @@ const AVCOL_SPC_SMPTE170M: i32 = 6;
 /// `AV_PIX_FMT_*` integers mirrored as plain consts so the dispatch
 /// branches in `drain_video_frames` don't have to depend on
 /// `libffmpeg-video-sys` directly. Values match the bindgen output
-/// for the FFmpeg n7.x line we vendor (`AVPixelFormat_AV_PIX_FMT_*`
-/// in the bindings — stable across n7.0 / n7.1). Naming preserves
+/// for the FFmpeg n9.0.x line we vendor (`AVPixelFormat_AV_PIX_FMT_*`
+/// in the bindings — NV12 23, NV16 101 at n9.0.3). Naming preserves
 /// the bindgen original so it's grep-able against the bindings.
 #[allow(non_upper_case_globals)]
 const AVPixelFormat_AV_PIX_FMT_NV12_VAL: i32 = 23;

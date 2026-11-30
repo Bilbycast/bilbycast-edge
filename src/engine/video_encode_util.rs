@@ -250,7 +250,7 @@ fn sanitise_tune(backend: VideoEncoderCodec, tune: String) -> String {
 /// operator's speed/quality intent, so it is *mapped* — an `ultrafast` ask on
 /// NVENC becomes `fast`, not silence.
 ///
-/// Vocabularies, per the vendored FFmpeg n7.1.3:
+/// Vocabularies, per the vendored FFmpeg n9.0.3:
 /// * libx264 / libx265 accept the full nine-name ladder.
 /// * NVENC's named presets are `slow` / `medium` / `fast` (plus `p1`–`p7` and
 ///   legacy names the edge never emits). `ultrafast` et al. ⇒ EINVAL at open.

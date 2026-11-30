@@ -385,7 +385,7 @@ export PKG_CONFIG_PATH="$HOME/x264-static/lib/pkgconfig:$PKG_CONFIG_PATH"
 sudo apt-get install -y libvpl-dev
 
 # NVENC headers — Ubuntu 24.04 doesn't package nv-codec-headers, so
-# install from source pinned to the FFmpeg 7.1.x-compatible tag:
+# install from source, pinned to a tag the vendored FFmpeg n9.0.3's configure accepts:
 git clone --depth 1 --branch n12.2.72.0 \
   https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers
 sudo make -C /tmp/nv-codec-headers PREFIX=/usr/local install
@@ -997,7 +997,7 @@ export PKG_CONFIG_PATH="$HOME/x264-static/lib/pkgconfig:$PKG_CONFIG_PATH"
 sudo apt install libvpl-dev
 
 # NVENC headers — Ubuntu 24.04 doesn't ship nv-codec-headers as a package;
-# install from source, pinned to the FFmpeg 7.1.x-compatible tag:
+# install from source, pinned to a tag the vendored FFmpeg n9.0.3's configure accepts:
 git clone --depth 1 --branch n12.2.72.0 \
   https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers
 sudo make -C /tmp/nv-codec-headers PREFIX=/usr/local install

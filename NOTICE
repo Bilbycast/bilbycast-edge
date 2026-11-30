@@ -19,7 +19,7 @@ Bundled third-party components
 | bilbycast-rist             | same tag | MPL-2.0                         |
 | bilbycast-fdk-aac-rs       | same tag | MPL-2.0                         |
 | bilbycast-ffmpeg-video-rs  | same tag | MPL-2.0                         |
-| FFmpeg (libavcodec,        | n8.1.2   | LGPL-2.1-or-later               |
+| FFmpeg (libavcodec,        | n9.0.3   | LGPL-2.1-or-later               |
 |  libavutil, libswscale)    |          |                                 |
 | libopus                    | 1.6.1    | BSD-3-Clause                    |
 | Fraunhofer FDK AAC         | 2.0.3    | FDK AAC Codec Library License   |
