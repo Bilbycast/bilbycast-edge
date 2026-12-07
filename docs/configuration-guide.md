@@ -1483,7 +1483,7 @@ two stay aligned.
 | `username` | string | No | `null` | RTSP authentication username (Digest or Basic). |
 | `password` | string | No | `null` | RTSP authentication password. |
 | `transport` | string | No | `"tcp"` | `"tcp"` (interleaved, reliable) or `"udp"` (lower latency). |
-| `timeout_secs` | integer | No | `10` | 1–300. How long a session's setup — the connection, DESCRIBE, SETUP and PLAY together — may take. Past it the attempt is abandoned and retried after `reconnect_delay_secs`, as a lost session is. It does not bound a session once it plays. An edit of the input refuses a value outside the range; a whole config has it set to 300. |
+| `timeout_secs` | integer | No | `10` | 1–300. How long the input waits on the camera: for a session's setup — the connection, DESCRIBE, SETUP and PLAY together — and, once the session plays, for its first video or audio frame and for each one after it (the receive watchdog, below). Past it the session is given up and retried after `reconnect_delay_secs`, as a lost session is. An edit of the input refuses a value outside the range; a whole config has it set to 300. |
 | `reconnect_delay_secs` | integer | No | `5` | Delay between reconnection attempts on failure. |
 | `ingress_delay_ms` | integer | No | `null` | Fixed ingress delay line, 0–1000 ms — a pure delay that preserves jitter rather than removing it. See [RTP Input](#rtp-input) above. |
 | `passthrough_clock` | boolean | No | `false` | Opt out of muxer-mode PCR + PES PTS/DTS regeneration — see [RTP Input](#rtp-input) above. |
@@ -1519,6 +1519,32 @@ good and logged the password at INFO with each start; `rtsps://` passed
 validation and did the same; and `timeout_secs` was read nowhere, so a server
 that took the connection and never answered held the input in DESCRIBE
 indefinitely.
+
+**The receive watchdog.** A session that plays but delivers no video or
+audio frame for `timeout_secs` — counted from PLAY until its first frame,
+then from each frame — is given up and retried after `reconnect_delay_secs`,
+like a lost session. Only a frame counts: an RTCP sender report shows the
+camera is alive, not that its media is arriving. It catches a camera that
+answers PLAY and sends nothing the RTSP client keeps — RTP blocked on the
+way back (`transport: "udp"` through NAT or a firewall), or RTP whose payload
+type differs from the SDP's `rtpmap` with no `ssrc` in the SETUP reply, which
+the client drops — and one that stops sending while it keeps the session
+open. The RTSP client's own keepalives catch only a camera that stops
+answering. The watchdog is per session, not per stream: a session whose
+video stops while its audio still arrives, or the reverse, carries on. Such a camera is reported once per episode, not once per attempt:
+one Warning `rtsp` event `rtsp_no_media` (`details.media_received` says
+whether the session had delivered any frame), and the attempts after it are
+not reported until a session delivers a frame, which raises Info
+`rtsp_media_restored` — see [events-and-alarms.md](events-and-alarms.md#rtsp-rtsp).
+The flow's health shows the silence meanwhile (`no_data`). Up to 0.118.0
+the input had no receive watchdog: such a session showed `RTSP connected`
+and sat silent until the camera closed the connection. Upgrading from
+0.118.0 or earlier, `timeout_secs` now bounds the wait for media too: an
+input set to a few seconds against a camera whose frames come further apart
+than that (a very low frame rate, or a stream that pauses while nothing
+moves) or whose first frame comes later than that after PLAY now reconnects
+every `timeout_secs` + `reconnect_delay_secs`, with one `rtsp_no_media`.
+Raise the value (the default is 10).
 
 Each reconnect continues the TS's continuity counters where the last session
 left them, PAT, PMT, video and audio alike. A reconnect's fresh muxer used to

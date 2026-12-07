@@ -279,7 +279,7 @@ bilbycast-edge is a media gateway supporting multiple transport protocols for pr
   - Pull H.264 or H.265/HEVC video and AAC audio from IP cameras and media servers
   - Digest and Basic authentication support — `username` / `password`, or credentials in the URL (`rtsp://user:pass@camera/…`, a `#` `/` `?` `@` in them percent-encoded), which are taken off it; the edge's logs, events and stats show the URL with everything between `://` and its last `@` left out when a `:` lies there
   - TCP interleaved (default, works through firewalls) or UDP transport
-  - Automatic reconnection with configurable delay; session setup (connect, DESCRIBE, SETUP, PLAY) bounded by `timeout_secs`
+  - Automatic reconnection with configurable delay; session setup (connect, DESCRIBE, SETUP, PLAY) bounded by `timeout_secs`, and so is the wait for each video or audio frame once a session plays (a receive watchdog: a camera that answers PLAY and sends no media, or stops sending, is reconnected, with one Warning `rtsp_no_media` per episode)
   - Received media is muxed into MPEG-TS with proper PAT/PMT program tables
   - Audio-only streams supported (PAT/PMT emitted even without video)
 - **Limitations:**

@@ -1036,8 +1036,11 @@ features = ["rustls", "stream", "http2"]
 #     (one warning) unless its SSRC is already known — 0.4.21 dropped only
 #     PT 50. A camera whose RTP PT differs from its SDP and whose SETUP
 #     `Transport` names no usable ssrc therefore connects ("RTSP connected")
-#     and delivers no media at all, and `input_rtsp` has no receive watchdog
-#     to notice: the input sits connected and silent with no reconnect.
+#     and delivers no media at all. Up to edge 0.118.0 `input_rtsp` had no
+#     receive watchdog to notice, and the input sat connected and silent with
+#     no reconnect; it now gives a session up after `timeout_secs` without a
+#     video or audio frame and retries, with one Warning `rtsp_no_media` per
+#     episode (edge#221).
 #   * AAC `au-headers-length` must now be a multiple of 16 bits (was 8); any
 #     other value is a depacketize error, i.e. a session teardown.
 #   * Not retina's own change, but on this path: url 2.5.9 (same sweep)

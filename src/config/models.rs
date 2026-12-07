@@ -3100,8 +3100,11 @@ pub struct RtspInputConfig {
     /// RTP transport mode: "tcp" (interleaved, default) or "udp".
     #[serde(default)]
     pub transport: RtspTransport,
-    /// Bound on a session's setup — connection, DESCRIBE, SETUP and PLAY —
-    /// in seconds, 1-300 (default: 10). Past it the attempt is retried after
+    /// How long, in seconds, 1-300 (default: 10), the input waits on the
+    /// camera: for a session's setup — connection, DESCRIBE, SETUP and PLAY
+    /// together — and, once it plays, for its first video or audio frame
+    /// and each one after (the receive watchdog, `input_rtsp::NoMedia`).
+    /// Past it the session is given up and retried after
     /// `reconnect_delay_secs`. An edit refuses a value outside the range; a
     /// whole config has it set to 300 (`repair_rtsp_inputs`).
     #[serde(default = "default_rtsp_timeout")]
