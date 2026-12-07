@@ -174,7 +174,10 @@ Edge UpgradeCoordinator (src/upgrade/mod.rs)
     │      stdout /dev/null, stderr to a file in the staging directory.
     │      Anything but exit 0 within 30 s ⇒ upgrade_preflight_failed, the
     │      staging directory removed, `current` untouched, the node running
-    │      on. The message names the failure and quotes the first 512
+    │      on — on the command_ack and as a Warning `upgrade` event, since
+    │      the manager has normally stopped waiting for the ack by now (it
+    │      waits 10 s; the download alone takes longer on most links). The
+    │      message names the failure and quotes the first 512
     │      characters of stderr — which is where the dynamic loader says
     │      what it is missing:
     │        - the kernel refuses it: ENOEXEC (another CPU's binary),
@@ -186,11 +189,19 @@ Edge UpgradeCoordinator (src/upgrade/mod.rs)
     │          exit 127 / 1
     │        - it exits with any other status, is killed by a signal, or
     │          has not exited after 30 s (then killed)
+    │      A check that cannot be made at all (its stderr file not created,
+    │      the child not waited on) blames nothing on the binary: it fails
+    │      like any other staging step, upgrade_disk_full for a full disk,
+    │      else upgrade_extract_failed.
     │      `--help` because every release has answered it with 0 before
     │      touching anything (clap parses the command line first thing in
     │      real_main, before config, logging or the boot watchdog), and a binary
     │      that cannot answer it would not boot either. Exit 2 is not let
     │      through: a shell running a file it cannot execute exits 2 too.
+    │      CI holds every build to it (tests/preflight_contract.rs: exit 0,
+    │      no environment, nothing written to the working directory), and
+    │      the release workflow's Verify binary step holds each published
+    │      artefact to it.
     │      Then fsync the directory.
     │
     ├── 10. Atomic step A: rename(2) versions/<new>.partial/ → versions/<new>/
@@ -384,6 +395,7 @@ Subsequent state changes flow through manager events:
 | `upgrade_started` | info | Edge accepted the command, staging begins |
 | `upgrade_downloaded` | info | Manifest verified, tarball SHA-256 matched |
 | `upgrade_staged` | info | Symlink swapped — edge is draining for respawn |
+| `upgrade_preflight_failed` | warning | The new binary did not start on this host, so it was not installed (step 9a); the node stays on its version. Also the ack's code, but the ack has usually outlasted the manager's 10 s wait by then |
 | `upgrade_completed` | info | New binary stable for `boot_health_window_secs` of healthy beats |
 | `upgrade_rolled_back` | critical | Boot watchdog reverted to previous version |
 

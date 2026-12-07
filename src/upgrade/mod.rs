@@ -22,8 +22,9 @@
 //!    SHA-256 verification.
 //! 4. [`apply::stage_new_version`] extracts to `versions/<new>/`,
 //!    `chmod 0755` the binary, runs it once to prove this host can start
-//!    it (`upgrade_preflight_failed` otherwise, with `current` untouched),
-//!    fsyncs, then atomically swaps the `current` symlink. State persists via [`state::StateFile`] under
+//!    it (`upgrade_preflight_failed` otherwise, with `current` untouched,
+//!    raised as an `upgrade` event as well as on the ack), fsyncs, then
+//!    atomically swaps the `current` symlink. State persists via [`state::StateFile`] under
 //!    a `flock(2)` so concurrent staging is impossible (single-flight
 //!    enforced both in-process and on-disk).
 //! 5. The coordinator emits `upgrade_staged` then asks the caller to
@@ -372,7 +373,7 @@ impl UpgradeCoordinator {
                     format!("staging task did not finish: {e}"),
                 )
             })?
-            .map_err(map_apply_error)?
+            .map_err(|e| self.staging_failed(e, version, channel, &arch, &variant))?
         };
 
         // Persist new state — pending_health, boot_attempts = 0, sequence
@@ -423,6 +424,44 @@ impl UpgradeCoordinator {
             arch,
             install_dir,
         })
+    }
+
+    /// The [`UpgradeError`] for a failed extract-preflight-swap
+    /// ([`map_apply_error`]), raised as an `upgrade` event as well when the new
+    /// binary did not start (`upgrade_preflight_failed`).
+    ///
+    /// That refusal comes after the download, and the manager waits 10 s for
+    /// the `command_ack`, which a download outlasts on most links: it has
+    /// answered the operator `requested` and only logs an ack that comes
+    /// later. The event is what reaches it — its ingest records the node's
+    /// upgrade as `failed` with this code, and a group rollout pauses on it —
+    /// with the loader's words in the message.
+    fn staging_failed(
+        &self,
+        e: anyhow::Error,
+        to_version: &str,
+        channel: &str,
+        arch: &str,
+        variant: &str,
+    ) -> UpgradeError {
+        let failed = map_apply_error(e);
+        if failed.code == error_codes::UPGRADE_PREFLIGHT_FAILED {
+            self.events.emit_with_details(
+                EventSeverity::Warning,
+                category::UPGRADE,
+                failed.message.clone(),
+                None,
+                serde_json::json!({
+                    "error_code": failed.code,
+                    "from_version": self.current_version,
+                    "to_version": to_version,
+                    "channel": channel,
+                    "arch": arch,
+                    "variant": variant,
+                }),
+            );
+        }
+        failed
     }
 }
 
@@ -695,6 +734,86 @@ mod tests {
         let refused = ok(Some("x86_64-linux"), None).unwrap_err().message;
         assert!(refused.contains("\"x86_64-linux\""), "{refused}");
         assert!(refused.contains("\"aarch64-linux\""), "{refused}");
+    }
+
+    fn not_starting() -> apply::PreflightRefused {
+        apply::PreflightRefused {
+            version: "0.119.0".into(),
+            reason: "`bilbycast-edge --help` exited with status 127: librga.so.2: cannot open \
+                     shared object file"
+                .into(),
+        }
+    }
+
+    /// A binary that does not start reaches the ack as
+    /// `upgrade_preflight_failed`, in the refusal's words, also when the error
+    /// carries context; the manager's messages and docs key on that code.
+    #[test]
+    fn a_binary_that_does_not_start_is_named_on_the_ack() {
+        for e in [anyhow::Error::from(not_starting()), anyhow::Error::from(not_starting()).context("staging")] {
+            let refused = map_apply_error(e);
+            assert_eq!(refused.code, error_codes::UPGRADE_PREFLIGHT_FAILED, "{refused}");
+            assert!(refused.message.contains("bilbycast-edge 0.119.0 does not start on this host"), "{refused}");
+            assert!(refused.message.contains("librga.so.2: cannot open shared object file"), "{refused}");
+        }
+    }
+
+    /// A preflight that could not be made is classified like any other
+    /// staging failure, by the I/O error's words: a full disk is not a
+    /// release that cannot start.
+    #[test]
+    fn a_preflight_that_cannot_be_made_is_not_named_a_binary_that_does_not_start() {
+        let full = apply::PreflightFailure::Setup(format!(
+            "could not create /opt/bilbycast/edge/versions/0.119.0.partial/.preflight-stderr: {}",
+            std::io::Error::from_raw_os_error(libc::ENOSPC)
+        ));
+        let failed = map_apply_error(full.into_error("0.119.0"));
+        assert_eq!(failed.code, error_codes::UPGRADE_DISK_FULL, "{failed}");
+        let wait = apply::PreflightFailure::Setup("could not wait for `bilbycast-edge --help`: EINTR".into());
+        assert_eq!(map_apply_error(wait.into_error("0.119.0")).code, error_codes::UPGRADE_EXTRACT_FAILED);
+        let refused = apply::PreflightFailure::Refused("exited with status 127".into());
+        assert_eq!(map_apply_error(refused.into_error("0.119.0")).code, error_codes::UPGRADE_PREFLIGHT_FAILED);
+    }
+
+    /// A binary that does not start is refused after the download, when the
+    /// manager has normally stopped waiting for the ack, so it is raised as an
+    /// event too — exactly one, carrying what the manager's ingest reads. Any
+    /// other staging failure stays on the ack.
+    #[test]
+    fn a_binary_that_does_not_start_is_raised_as_an_event() {
+        let (events, mut emitted) = crate::manager::events::event_channel();
+        let coordinator = UpgradeCoordinator::new(UpgradeConfig::default(), events, "0.118.0".into());
+
+        let refused =
+            coordinator.staging_failed(not_starting().into(), "0.119.0", "stable", "aarch64-linux", "full");
+        assert_eq!(refused.code, error_codes::UPGRADE_PREFLIGHT_FAILED);
+        let event = emitted.try_recv().expect("the refusal is raised");
+        assert_eq!(event.severity, EventSeverity::Warning);
+        assert_eq!(event.category, category::UPGRADE);
+        assert_eq!(event.message, refused.message);
+        assert_eq!(event.flow_id, None);
+        assert_eq!(
+            event.details,
+            Some(serde_json::json!({
+                "error_code": "upgrade_preflight_failed",
+                "from_version": "0.118.0",
+                "to_version": "0.119.0",
+                "channel": "stable",
+                "arch": "aarch64-linux",
+                "variant": "full",
+            }))
+        );
+        assert!(emitted.try_recv().is_err(), "one event");
+
+        let other = coordinator.staging_failed(
+            anyhow!("unpacking bilbycast-edge: No space left on device (os error 28)"),
+            "0.119.0",
+            "stable",
+            "aarch64-linux",
+            "full",
+        );
+        assert_eq!(other.code, error_codes::UPGRADE_DISK_FULL);
+        assert!(emitted.try_recv().is_err(), "no event for another staging failure");
     }
 
     /// Through the coordinator: the refusal comes before anything is fetched,

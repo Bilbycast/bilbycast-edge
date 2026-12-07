@@ -1111,14 +1111,18 @@ Requires `resource_limits` config block. When `critical_action` is `"gate_flows"
 
 Surface for the `upgrade_binary` lifecycle. Manager UI gates the per-node "Upgrade" button on the `"upgrade"` capability bit; older edges that predate this surface never see the controls.
 
-**Events** — the whole of what the `upgrade` category actually emits. Six
-lifecycle codes. Five of the six are progress
-signals; the sixth, `upgrade_rolled_back`, is the one failure on the surface,
-and it comes from the boot watchdog after the fact. **No *staging* failure is
-emitted as an event**: the staging path turns every failure into an
-`UpgradeError` and the `upgrade_binary` WS arm maps it straight onto
-`command_ack.error_code` without touching the event sender — so a rollback is
-the only upgrade failure an event-driven alarm rule can ever see.
+**Events** — the whole of what the `upgrade` category actually emits. Seven
+codes. Five are progress signals; the other two are failures:
+`upgrade_rolled_back`, which comes from the boot watchdog after the fact, and
+`upgrade_preflight_failed`, the one *staging* failure that is an event as well
+as a `command_ack` code. Every other staging failure becomes an `UpgradeError`
+that the `upgrade_binary` WS arm maps straight onto `command_ack.error_code`
+without touching the event sender. The preflight refusal is raised as well
+because it comes after the download, when the manager has normally stopped
+waiting for the ack: it waits 10 s, answers the operator `requested` past that
+and only logs an ack that comes later. The event is what reaches the node's
+upgrade status (the manager records it `failed`, `update_error =
+upgrade_preflight_failed`) and a group rollout's verdict.
 
 | Severity | Error code | Trigger |
 |----------|------------|---------|
@@ -1127,6 +1131,7 @@ the only upgrade failure an event-driven alarm rule can ever see.
 | info | `upgrade_staged` | Tarball extracted, symlink swapped. Edge is about to drain flows + exit for systemd respawn. |
 | info | `upgrade_completed` | New binary booted + authenticated to manager + healthy for `boot_health_window_secs`. Status flipped to `stable`. Carries `healthy_seconds`. |
 | info | `upgrade_staged_manual` | `manual_only = true` — tarball is on disk under `versions/<v>/` but the symlink swap is deferred until a SIGUSR1. |
+| warning | `upgrade_preflight_failed` | The new binary did not start on this host, so it was not installed and the node stays on the version it runs (the `command_ack` code of the same name, below, says when and why). The message is the refusal's, quoting the loader. Carries `from_version`, `to_version`, `channel`, `arch`, `variant`. Raised by edges after v0.118.0. |
 | critical | `upgrade_rolled_back` | Boot watchdog reverted the symlink to `previous` after `max_boot_attempts` failed boots, **or** the new binary failed to authenticate within `boot_health_window_secs`. Carries `from_version`, `to_version`. |
 
 Up to v0.118.0 there was a seventh, a code-less Warning `Manager requested
@@ -1137,10 +1142,14 @@ now refused instead (`upgrade_arch_mismatch` below), and the Warning is gone.
 
 **Details**: `{ error_code, from_version, to_version, channel, arch, variant, … }` (fields populated according to the lifecycle stage).
 
-**`command_ack`-only error codes** — these are `UpgradeError` codes returned to
-the operator on the `command_ack` for `upgrade_binary`. **None of them is ever
-emitted as an event**, so a manager alarm rule keyed on one will never fire;
-they are visible on the command result and in the node's log, nowhere else.
+**`command_ack` error codes** — these are `UpgradeError` codes returned to
+the operator on the `command_ack` for `upgrade_binary`. **None of them but
+`upgrade_preflight_failed` is ever emitted as an event**, so a manager alarm
+rule keyed on another will never fire; they are visible on the command result
+and in the node's log, nowhere else — and since the manager stops waiting for
+the ack after 10 s, the ones that come after the download (`upgrade_checksum_mismatch`,
+`upgrade_extract_failed`, `upgrade_disk_full`, a tarball `upgrade_network_error`)
+usually only in its log.
 
 | Error code | Trigger |
 |------------|---------|
@@ -1155,7 +1164,7 @@ they are visible on the command result and in the node's log, nowhere else.
 | `upgrade_url_invalid` | Manifest tarball URL host is not in the upgrade host whitelist (`github.com` + the `*.githubusercontent.com` release-asset CDN). |
 | `upgrade_checksum_mismatch` | Downloaded tarball SHA-256 did not match the value in the verified manifest. |
 | `upgrade_extract_failed` | Tarball extracted but the binary couldn't be located, hoisted, or made executable. |
-| `upgrade_preflight_failed` | The staged binary was run once with `--help` before `current` moved, and did not exit 0 within 30 s: the kernel would not execute it (`ENOEXEC`, another CPU's binary; `ENOENT`, its dynamic loader absent), the loader refused it (a missing shared library such as `librockchip_mpp.so.1`, a `GLIBC_x.y` this host's glibc lacks — exit 127 / 1), it exited with any other status or a signal, or it hung. The message says which and quotes the first 512 characters of its stderr. Nothing was installed: the staging directory is removed, `current` is untouched and the node runs on. Edges up to v0.118.0 do not preflight; they switched to such a binary and stayed down on it, past the boot watchdog, which runs inside it (bilbycast-edge#216). |
+| `upgrade_preflight_failed` | The staged binary was run once with `--help` before `current` moved, and did not exit 0 within 30 s: the kernel would not execute it (`ENOEXEC`, another CPU's binary; `ENOENT`, its dynamic loader absent), the loader refused it (a missing shared library such as `librockchip_mpp.so.1`, a `GLIBC_x.y` this host's glibc lacks — exit 127 / 1), it exited with any other status or a signal, or it hung. The message says which and quotes the first 512 characters of its stderr. Nothing was installed: the staging directory is removed, `current` is untouched and the node runs on. Raised as a Warning event too (above). A check that could not be made at all — its stderr file not created, the child not waited on — is not this code but an ordinary staging failure, `upgrade_disk_full` for a full disk, else `upgrade_extract_failed`. Edges up to v0.118.0 do not preflight; they switched to such a binary and stayed down on it, past the boot watchdog, which runs inside it (bilbycast-edge#216). |
 | `upgrade_disk_full` | `ENOSPC` while extracting. |
 | `upgrade_network_error` | Manifest, bundle, or tarball fetch failed after retries — or Sigstore's trust root could not be loaded through its TUF repository (`tuf-repo-cdn.sigstore.dev` unreachable, or what it served did not verify), in which case the release itself was never checked and the message names the trust root. Edges up to v0.117.0 report a trust root that did not load as `upgrade_signature_invalid` (`Sigstore Fulcio + Rekor verification failed`); the code is the verifying edge's, the one being upgraded. |
 | `upgrade_arch_mismatch` | The command named a `target_arch` other than this node's own, or the manifest carries no artefact for the host's `(arch, variant)` tuple. A node installs only the build it runs: an override is refused before anything is fetched, a missing artefact once the manifest has verified. Up to v0.118.0 an arch override was installed, with the code-less Warning above. |
@@ -1166,9 +1175,9 @@ they are visible on the command result and in the node's log, nowhere else.
 **Source**: `src/upgrade/mod.rs::error_codes` for the strings
 (`check_requested_artefact` refuses an override; `apply.rs::preflight` runs the
 staged binary); the events come from `src/upgrade/mod.rs` (started /
-downloaded / staged / staged_manual) and `src/upgrade/watchdog.rs`
-(rolled_back / completed) only — `verify.rs`, `download.rs` and `apply.rs`
-emit nothing. The full operator-facing
+downloaded / staged / staged_manual, and `UpgradeCoordinator::staging_failed`
+for preflight_failed) and `src/upgrade/watchdog.rs` (rolled_back / completed)
+only — `verify.rs`, `download.rs` and `apply.rs` emit nothing. The full operator-facing
 trust model and runbook live in [`docs/upgrade.md`](upgrade.md).
 
 ### MXL (Media eXchange Layer) (`flow`)
@@ -1258,10 +1267,10 @@ These are generated server-side in `bilbycast-manager/crates/manager-server/src/
 | `bind_failed` | — | Every other bind failure (permission denied, no such device, multicast group rejected). Same section as `port_conflict` |
 | `display` | — | Local-display (HDMI / DisplayPort + ALSA) output lifecycle and runtime health. See [Display-output events](#display-output-events-display) |
 | `replay` | — | Replay-server recording + playback lifecycle, disk pressure, crash recovery, filmstrip. See [Replay-server events](#replay-server-events) |
-| `upgrade` | 6 | Remote binary upgrade lifecycle. See the [Remote upgrade section](#remote-upgrade-upgrade) — the failure codes there are `command_ack`-only, not events |
+| `upgrade` | 7 | Remote binary upgrade lifecycle. See the [Remote upgrade section](#remote-upgrade-upgrade) — of the failure codes there only `upgrade_preflight_failed` is an event as well as a `command_ack` code |
 | `cellular` | 6 | Cellular uplink telemetry (modem / RutOS). See [Cellular uplink events](#cellular-uplink-events-cellular) |
 | `starlink` | 6 | Starlink dish telemetry. See [Starlink dish events](#starlink-dish-events-starlink) |
-| **Total** | **247** | The numbered rows above; `flow`, `video_encode` and the rows marked — are not in it |
+| **Total** | **248** | The numbered rows above; `flow`, `video_encode` and the rows marked — are not in it |
 
 **What the Count column counts.** Each number was recounted against the code
 on 2026-10-31: the events this document's tables list for that category (a
