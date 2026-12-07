@@ -294,6 +294,14 @@ the setup wizard ship with auth disabled, and the edge's control plane is the
 the API from the LAN, set `server.listen_addrs` (or pass
 `--bind-addrs 0.0.0.0,[::]`) and enable `server.auth` at the same time.
 
+The listeners are bound once, at start: a change to `listen_addr`,
+`listen_addrs`, `listen_port` or `tls` lands on the next restart. What the node
+advertises for its API to NMOS controllers (IS-04 `/self`, its registry
+registration, its mDNS record) follows the listeners as bound — a wildcard bind
+names the host's interface addresses, and `https` when `tls` is set — not
+`listen_addr` while `listen_addrs` overrides it. See
+[`nmos.md`](nmos.md#where-the-node-says-its-api-is).
+
 ---
 
 ## TLS Configuration

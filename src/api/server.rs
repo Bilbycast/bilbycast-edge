@@ -75,6 +75,10 @@ pub struct AppState {
     /// Read non-blocking by the Prometheus `/metrics` handler so a scrape
     /// never has to do its own `ptp4l` round-trip.
     pub ptp_node_state: crate::engine::st2110::ptp::PtpStateHandle,
+    /// The API server's listeners as bound at start, which the IS-04 node
+    /// resource advertises (`api::listen`). Not the live config's `server`
+    /// block, which a push can change without rebinding anything.
+    pub api_listen: Arc<super::listen::ApiListen>,
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +794,10 @@ mod browser_origin_tests {
             token_rate_limiter: None,
             manager_link: crate::manager::link_state::ManagerLinkState::new(false),
             ptp_node_state: crate::engine::st2110::ptp::PtpStateHandle::new(0),
+            api_listen: Arc::new(
+                crate::api::listen::ApiListen::from_server(&Default::default())
+                    .expect("the default bind parses"),
+            ),
         }
     }
 
@@ -853,6 +861,12 @@ mod browser_origin_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let state = if auth_enabled { with_auth(state) } else { state };
+        (serve_state(state, nmos_browser_control).await, dir)
+    }
+
+    /// Bind the real router over `state` on an ephemeral loopback port and
+    /// return its base URL.
+    async fn serve_state(state: AppState, nmos_browser_control: &[String]) -> String {
         let router = build_router(state, nmos_browser_control);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -865,7 +879,7 @@ mod browser_origin_tests {
             )
             .await;
         });
-        (format!("http://{addr}"), dir)
+        format!("http://{addr}")
     }
 
     fn header(resp: &reqwest::Response, name: &str) -> Option<String> {
@@ -984,6 +998,66 @@ mod browser_origin_tests {
         assert!(
             methods.contains("GET"),
             "NMOS GET preflight must succeed, got '{methods}'"
+        );
+    }
+
+    // ── IS-04 /self names the API where it really listens ──
+
+    /// `/self` names every address the API was bound to, with the scheme TLS
+    /// gives it, and is the very resource the registration client posts
+    /// (`nmos::build_node_value`). The live config's `server` block is not
+    /// consulted: here it holds a legacy `listen_addr` of 127.0.0.1 on plain
+    /// HTTP, as a push changing `server` would leave it until the restart.
+    /// `/self` used to report exactly that — `listen_addr`, `http` — whatever
+    /// the bind list and TLS said.
+    #[tokio::test]
+    async fn nmos_self_names_the_bound_addresses_and_scheme() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = test_state(dir.path());
+        let bound = crate::config::models::ServerConfig {
+            listen_addr: "127.0.0.1".into(),
+            listen_addrs: Some(vec!["192.0.2.10".into(), "[2001:db8::10]".into()]),
+            listen_port: 8443,
+            tls: Some(crate::config::models::TlsConfig {
+                cert_path: "/etc/bilbycast/cert.pem".into(),
+                key_path: "/etc/bilbycast/key.pem".into(),
+            }),
+            ..Default::default()
+        };
+        state.api_listen = Arc::new(
+            crate::api::listen::ApiListen::from_server(&bound).expect("bind list"),
+        );
+        {
+            let mut config = state.config.write().await;
+            config.server.listen_addr = "127.0.0.1".into();
+            config.server.listen_addrs = None;
+            config.server.listen_port = 8080;
+            config.server.tls = None;
+        }
+        let base = serve_state(state.clone(), &[]).await;
+        let body: serde_json::Value = reqwest::get(format!("{base}/x-nmos/node/v1.3/self"))
+            .await
+            .expect("request")
+            .json()
+            .await
+            .expect("json");
+
+        let scheme = if cfg!(feature = "tls") { "https" } else { "http" };
+        assert_eq!(body["href"], format!("{scheme}://192.0.2.10:8443/x-nmos/node/v1.3/"));
+        assert_eq!(
+            body["api"]["endpoints"],
+            serde_json::json!([
+                { "host": "192.0.2.10", "port": 8443, "protocol": scheme },
+                { "host": "2001:db8::10", "port": 8443, "protocol": scheme },
+            ])
+        );
+
+        let version = body["version"].as_str().expect("version").to_owned();
+        let config = state.config.read().await;
+        assert_eq!(
+            body,
+            nmos::build_node_value(&config, &version, &state.api_listen.advertised()),
+            "/self and the registration body come from one builder"
         );
     }
 

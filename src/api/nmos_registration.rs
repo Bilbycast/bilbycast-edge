@@ -33,6 +33,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use crate::api::listen::{AdvertisedApi, ApiListen};
 use crate::api::nmos;
 use crate::config::models::{AppConfig, NmosRegistrationConfig};
 use crate::manager::events::EventSender;
@@ -71,22 +72,16 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    /// Build a snapshot from the live config. `listen_host` / `listen_port` /
-    /// `https` are the values to advertise on the node `href` — typically the
-    /// edge's actual reachable address (resolved by `main.rs`), not the
-    /// `0.0.0.0` bind address.
-    fn build(
-        config: &AppConfig,
-        listen_host: &str,
-        listen_port: u16,
-        https: bool,
-    ) -> Self {
+    /// Build a snapshot from the live config. `api` is what the node resource
+    /// gives out for the API (`href`, `api.endpoints`): the addresses it
+    /// listens on, as `ApiListen::advertised` finds them at this tick.
+    fn build(config: &AppConfig, api: &AdvertisedApi) -> Self {
         // Build content first with a stable placeholder version so the hash is
         // independent of timestamps. Then re-stamp with a fresh version once we
         // know the snapshot needs to be sent.
         const PLACEHOLDER: &str = "0:0";
         let node_id = nmos::node_uuid_from_config(config).to_string();
-        let node = nmos::build_node_value(config, PLACEHOLDER, listen_host, listen_port, https);
+        let node = nmos::build_node_value(config, PLACEHOLDER, api);
         let device = nmos::build_device_value(config, PLACEHOLDER);
         let sources = nmos::build_source_values(config, PLACEHOLDER);
         let flows = nmos::build_flow_values(config, PLACEHOLDER);
@@ -151,13 +146,13 @@ impl Snapshot {
 }
 
 /// Public entry point — spawned once from `main.rs` after the manager-client
-/// setup. Returns when `cancel` fires.
+/// setup. `api` is the API server's listeners, whose addresses the node
+/// resource names, looked up on the host's interfaces at every tick so a
+/// change of address re-registers the node. Returns when `cancel` fires.
 pub async fn run(
     config: Arc<RwLock<AppConfig>>,
     reg_cfg: NmosRegistrationConfig,
-    listen_host: String,
-    listen_port: u16,
-    https: bool,
+    api: Arc<ApiListen>,
     events: EventSender,
     cancel: CancellationToken,
 ) {
@@ -183,9 +178,10 @@ pub async fn run(
 
     loop {
         // Build a snapshot of the current config.
+        let advertised = api.advertised();
         let mut snapshot = {
             let cfg = config.read().await;
-            Snapshot::build(&cfg, &listen_host, listen_port, https)
+            Snapshot::build(&cfg, &advertised)
         };
 
         let needs_registration = match last_registered_hash {
@@ -465,15 +461,15 @@ mod tests {
     #[test]
     fn snapshot_hash_is_stable_across_rebuilds() {
         let cfg = min_config_with_one_flow();
-        let s1 = Snapshot::build(&cfg, "10.0.0.1", 8080, false);
-        let s2 = Snapshot::build(&cfg, "10.0.0.1", 8080, false);
+        let s1 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
+        let s2 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
         assert_eq!(s1.content_hash, s2.content_hash);
     }
 
     #[test]
     fn snapshot_hash_changes_when_a_flow_is_added() {
         let cfg = min_config_with_one_flow();
-        let s1 = Snapshot::build(&cfg, "10.0.0.1", 8080, false);
+        let s1 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
 
         // Add a second flow + output via JSON re-build so we don't depend on
         // any per-protocol struct shape.
@@ -494,15 +490,15 @@ mod tests {
             "output_ids": ["out2"]
         }));
         let cfg2: AppConfig = serde_json::from_value(bigger).unwrap();
-        let s2 = Snapshot::build(&cfg2, "10.0.0.1", 8080, false);
+        let s2 = Snapshot::build(&cfg2, &api(&["10.0.0.1"], 8080, false));
         assert_ne!(s1.content_hash, s2.content_hash);
     }
 
     #[test]
     fn snapshot_hash_excludes_version_so_it_is_stable_under_stamping() {
         let cfg = min_config_with_one_flow();
-        let mut s1 = Snapshot::build(&cfg, "10.0.0.1", 8080, false);
-        let mut s2 = Snapshot::build(&cfg, "10.0.0.1", 8080, false);
+        let mut s1 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
+        let mut s2 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
         s1.stamp_version("100:0");
         s2.stamp_version("999:42");
         // The recorded content_hash was taken before stamping and must not
@@ -515,7 +511,7 @@ mod tests {
     #[test]
     fn snapshot_orders_resources_for_dependency_safety() {
         let cfg = min_config_with_one_flow();
-        let s = Snapshot::build(&cfg, "10.0.0.1", 8080, false);
+        let s = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
         // Node and device are singletons per node.
         assert!(s.node["id"].is_string());
         assert_eq!(s.device["node_id"], s.node["id"]);
@@ -534,17 +530,55 @@ mod tests {
     #[test]
     fn snapshot_node_advertises_listen_host_and_https_flag() {
         let cfg = min_config_with_one_flow();
-        let s_http = Snapshot::build(&cfg, "10.1.2.3", 8080, false);
+        let s_http = Snapshot::build(&cfg, &api(&["10.1.2.3"], 8080, false));
         assert!(s_http.node["href"]
             .as_str()
             .unwrap()
             .starts_with("http://10.1.2.3:8080/"));
 
-        let s_https = Snapshot::build(&cfg, "10.1.2.3", 8443, true);
+        let s_https = Snapshot::build(&cfg, &api(&["10.1.2.3"], 8443, true));
         assert!(s_https.node["href"]
             .as_str()
             .unwrap()
             .starts_with("https://10.1.2.3:8443/"));
         assert_eq!(s_https.node["api"]["endpoints"][0]["protocol"], "https");
+    }
+
+    /// The registration names every address the API listens on, one
+    /// endpoint each with its scheme, an IPv6 one bare in `host` and in
+    /// brackets in `href` — never the default route's address when the
+    /// bind does not hold it (it used to name that whatever the bind).
+    #[test]
+    fn snapshot_node_names_every_bound_address() {
+        let cfg = min_config_with_one_flow();
+        let s = Snapshot::build(&cfg, &api(&["fd00::5", "192.168.1.10"], 8443, true));
+        assert_eq!(s.node["href"], "https://[fd00::5]:8443/x-nmos/node/v1.3/");
+        assert_eq!(
+            s.node["api"]["endpoints"],
+            serde_json::json!([
+                { "host": "fd00::5", "port": 8443, "protocol": "https" },
+                { "host": "192.168.1.10", "port": 8443, "protocol": "https" },
+            ])
+        );
+    }
+
+    /// A change of the advertised addresses is a change of the resource
+    /// set, so the next tick re-registers the node.
+    #[test]
+    fn snapshot_hash_changes_when_an_address_does() {
+        let cfg = min_config_with_one_flow();
+        let s1 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
+        let s2 = Snapshot::build(&cfg, &api(&["10.0.0.2"], 8080, false));
+        assert_ne!(s1.content_hash, s2.content_hash);
+    }
+
+    /// What a node whose API is bound to `bind` on `port` advertises.
+    fn api(bind: &[&str], port: u16, https: bool) -> AdvertisedApi {
+        ApiListen {
+            ips: bind.iter().map(|ip| ip.parse().unwrap()).collect(),
+            port,
+            https,
+        }
+        .advertise_on(&[], &[])
     }
 }

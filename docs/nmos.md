@@ -74,6 +74,54 @@ can render the channel layout.
 Bounds: at most 1024 outputs per map, at most 64 channels per output. A
 controller exceeding these returns 413 PAYLOAD_TOO_LARGE.
 
+## Where the node says its API is
+
+The IS-04 node resource names the Node API twice: `href`, one URL, and
+`api.endpoints`, one `{host, port, protocol}` entry per address.
+`GET /x-nmos/node/v1.3/self` and the registration client (below) build
+it with the same function (`api::nmos::build_node_value`), so the two
+cannot disagree, from the addresses the API server listens on
+(`api::listen`): its bind list as it was bound at start
+(`server.listen_addrs`, else `server.listen_addr`, after any `--bind` /
+`--bind-addrs` override), `server.listen_port`, and `https` when
+`server.tls` is set on a build with the `tls` feature, `http` otherwise.
+
+| API bind address | Endpoints |
+|---|---|
+| `0.0.0.0` | every IPv4 address of every interface that is up |
+| `[::]` | every IPv6 address of every interface that is up, except link-local (`fe80::/10`) addresses |
+| any other address, loopback included | that address |
+
+A loopback address (`127.0.0.0/8`, `::1`) is left out whenever any other
+address is left, since a controller on another host cannot use it: a
+bind of `127.0.0.1` and `0.0.0.0` names the LAN addresses alone, and
+only a bind to loopback alone, such as the default `127.0.0.1` and
+`[::1]`, names loopback. The source address of the host's default route,
+IPv4 then IPv6, comes first when it is among them, and `href` names the
+first entry (an IPv6 address in brackets). Unlike the mDNS record below,
+the endpoints take in addresses on point-to-point links, since a
+controller can reach the API across a VPN; and should the host's
+interfaces not be listable, a wildcard bind names its family's loopback
+address. The addresses are looked up on the host each time: on every
+`GET /self`, and at every registration heartbeat, where a change of
+address re-registers the node.
+
+The listeners are never rebound, so a change to the `server` block (a
+manager push, `PUT /api/v1/config`, the setup wizard) lands on the next
+restart, and until then the node goes on naming where it listens, not
+what its config now says. Each listener logs
+`Edge API server listening on <address>:<port>` as it binds.
+
+Up to v0.118.0 `/self` named `server.listen_addr` over `http` whatever
+the bind list and TLS said: on a node with the default
+`listen_addr: "127.0.0.1"` and `listen_addrs: ["0.0.0.0"]`, the mDNS
+record led a controller to the LAN address and `/self` then told it the
+API was at `http://127.0.0.1`. The registration named the default
+route's IPv4 address, or `127.0.0.1` without one, whatever the bind (its
+scheme was right), and the startup line
+`API server listening on <listen_addr>:<port>` named the legacy field
+too; that line is gone.
+
 ## mDNS-SD registration
 
 On startup the edge calls
@@ -194,12 +242,16 @@ Configuration (in `config.json`):
 - **Resource UUIDs are deterministic** — UUID v5 values rooted at the
   persisted `node_id`. Re-POSTing the same set updates the registry
   record in place; restarts do not orphan resources.
+- **Node address** — the node resource posted is the one `GET /self`
+  serves, naming every address the API listens on (see
+  [Where the node says its API is](#where-the-node-says-its-api-is)),
+  looked up again at every tick.
 - **Change detection** — the task hashes the (versionless) resource set
   on every heartbeat tick. When the hash differs from the
   last-registered hash, every resource is re-POSTed with a fresh
   `version` stamp; otherwise only the heartbeat is sent. A typical
   busy edge re-POSTs only when an operator adds / removes / edits a
-  flow.
+  flow, or an address the API listens on comes or goes.
 - **Heartbeat** — POSTs to
   `<registry>/x-nmos/registration/v1.3/health/nodes/{node_id}` every
   `heartbeat_interval_secs`. A non-2xx response (typically `404`
