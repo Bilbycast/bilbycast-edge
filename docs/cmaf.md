@@ -1322,14 +1322,19 @@ floors `gop_size` at 1 and the wrapper passes the value straight to
 wrapper's open (`gop_size: 1` → `avctx.gop_size = 0` on the NVENC backends
 only — not a 0 accepted in validation, which resolves before the backend is
 known and means something different on every other encoder), and it is
-unverified on hardware. Forcing an IDR per frame is *not* the route:
-`VideoEncoder::force_next_keyframe` sets `AVFrame.pict_type =
-AV_PICTURE_TYPE_I`, which NVENC treats as a forced *intra* picture
-(`NV_ENC_PIC_FLAG_FORCEINTRA`), not an IDR, unless the encoder's `forced-idr`
-private option is set — and the wrapper does not set it. Only an IDR gets
-`AV_PKT_FLAG_KEY`, so through the wrapper today every such frame reports
-`keyframe = false`; the segmenter marks sync samples at NVENC's natural IDR
-cadence and the rendition jogs only there. Either way: anything that silently
+unverified on hardware. Forcing an IDR per frame is the other route, and it
+was closed until ffmpeg-video-rs#7: `VideoEncoder::force_next_keyframe` sets
+`AVFrame.pict_type = AV_PICTURE_TYPE_I`, which NVENC treats as a forced
+*intra* picture (`NV_ENC_PIC_FLAG_FORCEINTRA`), not an IDR, unless the
+encoder's `forced-idr` private option is set. Only an IDR gets
+`AV_PKT_FLAG_KEY`, so every such frame reported `keyframe = false` (1 keyframe
+in 75 forced frames on the z440), and the segmenter, which marks sync samples
+on IDRs, saw NVENC's natural IDR cadence alone. The wrapper now opens NVENC
+with `forced-idr` set, so a forced frame is an IDR; but nothing in the edge
+forces one on every frame of a long-GOP NVENC encode — CMAF forces one per GOP
+boundary of the configured `gop_size`, and `gop_size: 1`, which would make that
+every frame, is the open NVENC refuses — so the route would still have to be
+built, and it is unmeasured as a proxy. Either way: anything that silently
 accepted `gop_size: 1` on NVENC and produced a long-GOP stream would give a
 rendition that plays perfectly and cannot be jogged, which is the failure the
 manager's DVR page exists to make visible — it shows the proxy encoder each

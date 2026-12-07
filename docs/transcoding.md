@@ -20,7 +20,7 @@ applicable / by design.
 | **RIST**   | ✅              | ✅ (requires `audio_encode`) | ✅ | TS-carrying; same plumbing as SRT/UDP/RTP. |
 | **RTMP**   | ✅              | ✅ (requires `audio_encode`) | ✅ | H.264 target rides classic FLV; HEVC target rides [Enhanced RTMP v2](https://veovera.org/docs/enhanced/enhanced-rtmp-v2) with FourCC `hvc1`. Transcode disables the same-codec AAC passthrough fast-path. Re-encoded AAC goes out as raw access units, the encoder's ADTS header removed, under a sequence header naming the format that header does — for HE-AAC its core, SBR / PS signalled implicitly (edge#210). HEVC passthrough (no `video_encode` set) also emits E-RTMP tags. An MP2 / AC-3 / E-AC-3 source's `audio_encode` is opened at the format the source decodes to (it waited for an AAC config such a source never has, and dropped the audio unless `silent_fallback` was set). An MPEG-2 video source is decoded and re-encoded with `video_encode` (it was dropped whatever the config said); without `video_encode` — or an MP2 / AC-3 / E-AC-3 source without `audio_encode` — the essence is dropped and a Warning `codec_needs_encode` says so once per connection. |
 | **HLS**    | ✅              | ✅ (in-process remux only) | ⏳ | `media-codecs` feature required for transcode; subprocess fallback ignores it with a warning. |
-| **WebRTC** | ✅              | ✅ (`transcode.channels` overrides Opus channel count; unset keeps source) | ✅ | H.264 target only (browsers do not decode HEVC); SPS/PPS emitted in-band on every IDR via `global_header = false`. HEVC sources are decoded and re-encoded to H.264 when `video_encode` is set, and so are MPEG-2 sources (dropped until 2026-09). Without `video_encode` an MPEG-2 or HEVC source's picture is dropped with a Warning `codec_needs_encode` once per session (the HEVC case from edge 0.113.0), and so — edge 0.113.0+ — is the audio of an AAC-LC / MP2 / AC-3 / E-AC-3 / AAC-LATM source with no `audio_encode` on a session that carries audio. An MP2 / AC-3 / E-AC-3 source's Opus encoder is opened at the format the source decodes to (it waited for an AAC config such a source never has). An Opus-in-TS source passes through untouched without `audio_encode` and is decoded and re-encoded with it (both since 2026-10 — it was dropped either way); a multistream Opus layout is dropped with a Warning `opus_layout_unsupported`. No scaling / no force-IDR on PLI yet (encoder GOP cadence drives keyframes). |
+| **WebRTC** | ✅              | ✅ (`transcode.channels` overrides Opus channel count; unset keeps source) | ✅ | H.264 target only (browsers do not decode HEVC); SPS/PPS emitted in-band on every IDR via `global_header = false`. HEVC sources are decoded and re-encoded to H.264 when `video_encode` is set, and so are MPEG-2 sources (dropped until 2026-09). Without `video_encode` an MPEG-2 or HEVC source's picture is dropped with a Warning `codec_needs_encode` once per session (the HEVC case from edge 0.113.0), and so — edge 0.113.0+ — is the audio of an AAC-LC / MP2 / AC-3 / E-AC-3 / AAC-LATM source with no `audio_encode` on a session that carries audio. An MP2 / AC-3 / E-AC-3 source's Opus encoder is opened at the format the source decodes to (it waited for an AAC config such a source never has). An Opus-in-TS source passes through untouched without `audio_encode` and is decoded and re-encoded with it (both since 2026-10 — it was dropped either way); a multistream Opus layout is dropped with a Warning `opus_layout_unsupported`. No scaling. A viewer's PLI / FIR forces an IDR on libx264, NVENC, QSV and VAAPI (NVENC and QSV since ffmpeg-video-rs#7); on RKMPP, and for passed-through H.264, the GOP cadence drives keyframes. |
 | **ST 2110-30 / `rtp_audio`** | ✅ (auto via compressed-audio bridge) | ✅ (native PCM transcode, bit-depth + SRC + shuffle) | ❌ | Uncompressed PCM outputs; transcode is first-class here. |
 | **ST 2110-31** | ✅ | ❌ (AES3 opaque — channel labels inside SMPTE 337M payload, not addressable from the pipeline) | ❌ | |
 | **ST 2110-40** | ❌ | ❌ | ❌ | Ancillary data — no codec concept. |
@@ -116,13 +116,17 @@ When a multi-input flow switches to an input that has `video_encode`
 (ingress transcoding), the switch forwarder sets a one-shot
 `Arc<AtomicBool>` that the target input's `TsVideoReplacer` consumes
 before its next `VideoEncoder::encode_frame` call. The replacer then
-sets `AVFrame.pict_type = AV_PICTURE_TYPE_I`, which libx264 / libx265
-honour by emitting an IDR for that frame. **NVENC does not**: it codes a
-forced *intra* picture (`NV_ENC_PIC_FLAG_FORCEINTRA`), not an IDR, unless
-the encoder's `forced-idr` private option is set, which the wrapper does
-not do — and only an IDR gets `AV_PKT_FLAG_KEY`, so the frame comes back
-`keyframe = false` and a receiver still resyncs on NVENC's next natural
-IDR.
+sets `AVFrame.pict_type = AV_PICTURE_TYPE_I`, which libx264, libx265,
+NVENC, QSV and VAAPI code as an IDR for that frame. **RKMPP does not**: it
+ignores the request (see [codec-matrix.md](codec-matrix.md)), so a receiver
+resyncs on its next natural IDR. Before ffmpeg-video-rs#7 neither did NVENC,
+QSV or libx265: the wrapper opened them without their `forced-idr`
+(`forced_idr` on QSV) private option, so NVENC coded a forced *intra*
+picture (`NV_ENC_PIC_FLAG_FORCEINTRA`), QSV a non-IDR I frame and libx265 a
+non-IDR I picture — none of them got `AV_PKT_FLAG_KEY`. The wrapper now sets
+the option and opens libx265 closed-GOP (under x265's default open GOP every
+keyframe after the first, a forced one included, is a CRA), which also makes
+libx265's natural keyframes IDRs.
 
 Without this hook, downstream decoders had to wait for the next natural
 keyframe from the ingress re-encoder, which at the default
@@ -2268,7 +2272,8 @@ commit message or release note and delete the bullet.
      partial GOP late (on Sky Sports, 3.2 s and 3.56 s segments among the
      2 s ones). Scene-cut IDRs in between stay; they cost bits, never a
      boundary. (The RKMPP encoders ignore a forced IDR — see
-     `force_next_keyframe` in the sibling crate.) Measured: Sky Sports
+     `force_next_keyframe` in the sibling crate — and until
+     ffmpeg-video-rs#7 neither NVENC nor QSV coded it as an IDR.) Measured: Sky Sports
      with 2 s segments — 30 of 30 segments `EXTINF:2.0`, 50 frames each,
      every one opening on an IDR, `#EXT-X-TARGETDURATION:2` (before:
      2.0-4.36 s, target 4); the 29.97 fps source — 29 of 29 at 2.002 s,
@@ -2357,12 +2362,14 @@ plugs in via those paths rather than the TS-stream replacer.
   NAL units out of every IDR and large P slice and decoded nothing from
   them — the frame loss a WHIP loopback showed in 2026-09. A receiver's
   PLI / FIR (a viewer that lost packets, or one back from an outage) makes
-  the encoder's next frame an IDR (`force_video_keyframe`) on libx264 and
-  VAAPI. NVENC and QSV would code a non-IDR intra picture, which a browser
-  does not take as a keyframe, and RKMPP ignores the request (see
-  [codec-matrix.md](codec-matrix.md)), so on those — as everywhere until
-  2026-10 — the viewer waits out the configured GOP (default two seconds). Passed-through H.264 still waits for the
-  source's next IDR.
+  the encoder's next frame an IDR (`force_video_keyframe`) on libx264,
+  NVENC, QSV and VAAPI. RKMPP ignores the request (see
+  [codec-matrix.md](codec-matrix.md)), so there — as everywhere until
+  2026-10 — the viewer waits out the configured GOP (default two seconds).
+  NVENC and QSV were left to it too until ffmpeg-video-rs#7, which opens
+  them with their forced-IDR option: before it they coded a non-IDR intra
+  picture, which a browser does not take as a keyframe. Passed-through
+  H.264 still waits for the source's next IDR.
 
 ### The `webrtc_compatible` output flag (browser-safe H.264)
 

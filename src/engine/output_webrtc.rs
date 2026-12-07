@@ -354,19 +354,16 @@ fn open_webrtc_video_active(
 /// packets, or one back from an outage, whose decoder waits for an IDR —
 /// by making the encoder's next frame one, where the backend can.
 ///
-/// libx264 and VAAPI code a forced picture as an IDR. NVENC and QSV code a
-/// non-IDR intra picture (the wrapper sets neither encoder's `forced-idr`),
-/// which a browser does not take as a keyframe, and RKMPP ignores the
-/// request — so on those, forcing would cost a full intra picture per PLI
-/// and end no wait; they are left to their next natural IDR, as before.
 /// `false` when nothing here can make one: passed-through H.264 waits for
-/// the source's next IDR. An encoder not open yet starts on an IDR anyway.
+/// the source's next IDR, and an RKMPP encoder for its own
+/// (`forced_keyframe_is_an_idr`). An encoder not open yet starts on an IDR
+/// anyway.
 #[cfg(feature = "webrtc")]
 fn force_video_keyframe(video_state: &mut WebrtcVideoEncoderState) -> bool {
     match video_state {
         #[cfg(feature = "media-codecs")]
         WebrtcVideoEncoderState::Active(active) => match active.pipeline.opened_codec() {
-            Some(video_codec::VideoEncoderCodec::X264 | video_codec::VideoEncoderCodec::H264Vaapi) => {
+            Some(codec) if forced_keyframe_is_an_idr(codec) => {
                 active.pipeline.force_next_keyframe();
                 true
             }
@@ -375,6 +372,23 @@ fn force_video_keyframe(video_state: &mut WebrtcVideoEncoderState) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether `codec` codes a forced keyframe as an IDR — what a browser takes
+/// as one. libx264 and VAAPI do, and NVENC and QSV since ffmpeg-video-rs#7,
+/// whose encoder opens them with their `forced-idr` / `forced_idr` option;
+/// before it they coded a non-IDR intra picture, so this was libx264 and
+/// VAAPI only and an NVENC or QSV viewer waited out the GOP.
+/// RKMPP ignores the request (`rkmppenc.c` has no input-side forced-IDR
+/// path), so forcing there would end no wait. (ffmpeg-video-rs's
+/// `VideoEncoderCodec::honours_forced_keyframe` says the same; this keeps
+/// its own list so the edge builds against a sibling checkout without it.)
+#[cfg(all(feature = "webrtc", feature = "media-codecs"))]
+fn forced_keyframe_is_an_idr(codec: video_codec::VideoEncoderCodec) -> bool {
+    !matches!(
+        codec,
+        video_codec::VideoEncoderCodec::H264Rkmpp | video_codec::VideoEncoderCodec::HevcRkmpp
+    )
 }
 
 /// Concatenate source NAL units (no start codes) back into an Annex-B
@@ -3914,6 +3928,30 @@ mod rate_tests {
 mod needs_encode_tests {
     use super::*;
     use crate::engine::ts_demux::{DemuxedFrame, TsDemuxer};
+
+    /// A peer's keyframe request forces an IDR on every backend that codes a
+    /// forced frame as one — NVENC and QSV too since ffmpeg-video-rs#7, where
+    /// it used to be libx264 and VAAPI alone — and not on RKMPP, which
+    /// ignores the request.
+    #[test]
+    fn a_keyframe_request_is_forced_on_every_backend_but_rkmpp() {
+        use video_codec::VideoEncoderCodec as C;
+        for codec in [
+            C::X264,
+            C::X265,
+            C::H264Nvenc,
+            C::HevcNvenc,
+            C::H264Qsv,
+            C::HevcQsv,
+            C::H264Vaapi,
+            C::HevcVaapi,
+        ] {
+            assert!(forced_keyframe_is_an_idr(codec), "{codec:?}");
+        }
+        for codec in [C::H264Rkmpp, C::HevcRkmpp] {
+            assert!(!forced_keyframe_is_an_idr(codec), "{codec:?}");
+        }
+    }
 
     /// `codec_needs_encode` on WebRTC is output-scoped with the flow in
     /// `details` — the shape RTMP raises it in (it was flow-scoped, the
