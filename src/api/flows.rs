@@ -1390,6 +1390,10 @@ mod whole_config_tests {
             token_rate_limiter: None,
             manager_link: crate::manager::link_state::ManagerLinkState::new(false),
             ptp_node_state: crate::engine::st2110::ptp::PtpStateHandle::new(0),
+            api_listen: Arc::new(
+                crate::api::listen::ApiListen::from_server(&Default::default())
+                    .expect("the default bind parses"),
+            ),
         };
         (state, events)
     }

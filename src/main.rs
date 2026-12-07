@@ -658,11 +658,6 @@ async fn real_main() -> anyhow::Result<()> {
         );
     }
 
-    let listen_addr = format!(
-        "{}:{}",
-        app_config.server.listen_addr, app_config.server.listen_port
-    );
-
     // Detect thumbnail generation capability
     let ffmpeg_available = engine::thumbnail::check_thumbnail_available();
     if ffmpeg_available {
@@ -989,6 +984,18 @@ async fn real_main() -> anyhow::Result<()> {
         event_sender.clone(),
     );
 
+    // The API server's listeners: the effective bind list
+    // (`server.listen_addrs`, else the legacy single-address
+    // `server.listen_addr`), after the CLI overrides above, the port and the
+    // TLS state. A fresh config binds loopback only (`127.0.0.1`, `[::1]`).
+    // Taken once, here, because the listeners are never rebound: what the
+    // node advertises for its API (IS-04 `/self`, its registration, the mDNS
+    // record) follows this, not a later push to `server`.
+    let api_listen = Arc::new(
+        api::listen::ApiListen::from_server(&app_config.server)
+            .map_err(|e| anyhow::anyhow!("server bind addresses: {e}"))?,
+    );
+
     let state = AppState {
         config: Arc::new(RwLock::new(app_config.clone())),
         config_path: cli.config.clone(),
@@ -1013,6 +1020,7 @@ async fn real_main() -> anyhow::Result<()> {
         token_rate_limiter,
         manager_link: manager_link.clone(),
         ptp_node_state,
+        api_listen: api_listen.clone(),
     };
 
     // Start all enabled flows from config
@@ -1083,7 +1091,6 @@ async fn real_main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_default();
     let router = build_router(state.clone(), &nmos_browser_control);
-    tracing::info!("API server listening on {listen_addr}");
 
     // Cellular uplink telemetry — auto-detects ModemManager modems and polls
     // any configured RutOS routers, off the data path. The cache is shared with
@@ -1238,16 +1245,12 @@ async fn real_main() -> anyhow::Result<()> {
         let cfg_handle = state.config.clone();
         let events = event_sender.clone();
         let cancel = shutdown_token.clone();
-        let listen_host = resolve_local_ip();
-        let listen_port = app_config.server.listen_port;
-        let https = app_config.server.tls.is_some();
+        let api = api_listen.clone();
         tokio::spawn(async move {
             api::nmos_registration::run(
                 cfg_handle,
                 reg_cfg,
-                listen_host,
-                listen_port,
-                https,
+                move || api.advertised(),
                 events,
                 cancel,
             )
@@ -1286,19 +1289,10 @@ async fn real_main() -> anyhow::Result<()> {
         });
     }
 
-    // Resolve effective bind list. `server.listen_addrs` (when set) takes
-    // precedence over the legacy single-address `server.listen_addr`.
-    // A fresh config binds loopback only (`127.0.0.1`, `[::1]`); v6
+    // One listener per entry of the bind list (`api_listen` above); v6
     // listeners get IPV6_V6ONLY=1 so they coexist with the v4 listener on
     // the same port.
-    let bind_entries = app_config.server.effective_listen_addrs();
-    let bind_ips = config::validation::parse_listen_addrs(&bind_entries, "server")
-        .map_err(|e| anyhow::anyhow!("server bind addresses: {e}"))?;
-    let listen_port = app_config.server.listen_port;
-    let bind_addrs: Vec<std::net::SocketAddr> = bind_ips
-        .iter()
-        .map(|ip| std::net::SocketAddr::new(*ip, listen_port))
-        .collect();
+    let bind_addrs = api_listen.socket_addrs();
 
     // Best-effort NMOS mDNS-SD registration, naming the addresses the API
     // server is about to listen on (see `api::nmos_mdns`). Kept alive for the
@@ -1310,13 +1304,12 @@ async fn real_main() -> anyhow::Result<()> {
             .node_id
             .clone()
             .unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".into());
-        let https = app_config.server.tls.is_some();
         api::nmos_mdns::spawn_nmos_node_advertisement(
             &node_id,
             api::nmos::node_hostname(),
-            listen_port,
-            https,
-            &bind_ips,
+            api_listen.port,
+            api_listen.https,
+            &api_listen.ips,
         )
     };
 
@@ -1477,21 +1470,12 @@ async fn stats_publisher_loop(
     }
 }
 
-/// Resolve the machine's actual LAN IP address by connecting a UDP socket
-/// to an external address (no actual traffic is sent). Falls back to 127.0.0.1.
+/// Resolve the machine's actual LAN IP address: the source address of its
+/// IPv4 default route (no traffic is sent). Falls back to 127.0.0.1.
 fn resolve_local_ip() -> String {
-    // UDP connect trick — works on Mac and Linux without extra crates.
-    // Connecting a UDP socket to a public IP sets the OS routing table
-    // source address without sending any packets.
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("8.8.8.8:80").is_ok()
-            && let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip().to_string();
-                if ip != "0.0.0.0" {
-                    return ip;
-                }
-            }
-    "127.0.0.1".to_string()
+    api::listen::default_route_source_v4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 /// Build a `std::net::TcpListener` with the dual-stack contract applied:

@@ -91,7 +91,7 @@ fn record_host(hostname: &str) -> String {
 
 /// What the record names for one part of the API server's bind list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnnouncedAddr {
+pub(super) enum AnnouncedAddr {
     /// Every IPv4 address of every interface that is up: a `0.0.0.0` bind.
     AllV4,
     /// Every IPv6 address of every interface that is up but a link-local
@@ -121,7 +121,7 @@ impl AnnouncedAddr {
 /// addresses to an interface by prefix, and every interface's link-local
 /// address shares `fe80::/64`, so a link-local address named would go out
 /// on every IPv6 interface, where only its own link can reach it.
-fn wildcard_v6_names(ip: IpAddr) -> bool {
+pub(super) fn wildcard_v6_names(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v6) if !v6.is_unicast_link_local())
 }
 
@@ -139,7 +139,7 @@ impl fmt::Display for AnnouncedAddr {
 /// family's unspecified address stands for every address of that family,
 /// and so takes in any other address of it the list holds; every other
 /// address stands for itself.
-fn announced_addrs(bind_ips: &[IpAddr]) -> Vec<AnnouncedAddr> {
+pub(super) fn announced_addrs(bind_ips: &[IpAddr]) -> Vec<AnnouncedAddr> {
     let all_v4 = bind_ips.contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let all_v6 = bind_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
     let mut out = Vec::with_capacity(bind_ips.len());

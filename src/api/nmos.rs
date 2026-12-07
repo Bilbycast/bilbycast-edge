@@ -16,6 +16,7 @@ use axum::{Json, Router};
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::listen::AdvertisedApi;
 use super::server::AppState;
 use crate::config::models::{InputConfig, OutputConfig};
 
@@ -454,22 +455,6 @@ fn output_name(output: &OutputConfig) -> &str {
 // ── NMOS Resource Types ──
 
 #[derive(Serialize)]
-struct NmosNode {
-    id: String,
-    version: String,
-    label: String,
-    description: String,
-    tags: serde_json::Value,
-    href: String,
-    hostname: String,
-    caps: serde_json::Value,
-    api: serde_json::Value,
-    services: Vec<serde_json::Value>,
-    clocks: Vec<serde_json::Value>,
-    interfaces: Vec<serde_json::Value>,
-}
-
-#[derive(Serialize)]
 struct NmosDevice {
     id: String,
     version: String,
@@ -554,57 +539,13 @@ async fn node_root() -> Json<Vec<&'static str>> {
     ])
 }
 
-async fn node_self(State(state): State<AppState>) -> Json<NmosNode> {
+/// The IS-04 node resource, built as the registration client builds it
+/// (`build_node_value`), so the two cannot disagree, with the addresses the
+/// API listens on as they are now.
+async fn node_self(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let api = state.api_listen.advertised();
     let config = state.config.read().await;
-    let nid = node_uuid(&config);
-    let version = nmos_version();
-    let hostname = node_hostname().to_owned();
-    let listen = format!(
-        "{}:{}",
-        config.server.listen_addr, config.server.listen_port
-    );
-
-    // Advertise PTP clock(s) when any flow declares a `clock_domain`. The
-    // manager UI gates the ST 2110 PTP card on the presence of this list,
-    // and external NMOS controllers use it to validate IS-04 sources whose
-    // `clock_name` references one of the entries below.
-    let mut clocks: Vec<serde_json::Value> = Vec::new();
-    let mut seen_domains: std::collections::HashSet<u8> = std::collections::HashSet::new();
-    for flow in &config.flows {
-        if let Some(d) = flow.clock_domain
-            && seen_domains.insert(d) {
-                clocks.push(serde_json::json!({
-                    "name": "clk0",
-                    "ref_type": "ptp",
-                    "traceable": true,
-                    "version": "IEEE1588-2008",
-                    "gmid": "00-00-00-00-00-00-00-00",
-                    "locked": false
-                }));
-            }
-    }
-
-    Json(NmosNode {
-        id: nid.to_string(),
-        version,
-        label: hostname.clone(),
-        description: format!("bilbycast-edge v{}", env!("CARGO_PKG_VERSION")),
-        tags: serde_json::json!({}),
-        href: format!("http://{listen}/x-nmos/node/v1.3/"),
-        hostname,
-        caps: serde_json::json!({}),
-        api: serde_json::json!({
-            "versions": ["v1.3"],
-            "endpoints": [{
-                "host": config.server.listen_addr,
-                "port": config.server.listen_port,
-                "protocol": "http"
-            }]
-        }),
-        services: vec![],
-        clocks,
-        interfaces: vec![],
-    })
+    Json(build_node_value(&config, &nmos_version(), &api))
 }
 
 async fn list_devices(State(state): State<AppState>) -> Json<Vec<NmosDevice>> {
@@ -889,21 +830,34 @@ async fn list_receivers(State(state): State<AppState>) -> Json<Vec<NmosReceiver>
 // one `version` per change-detected snapshot so all resources in a single
 // re-registration carry the same stamp.
 
-/// Build the IS-04 `/self` node resource as a JSON value. `listen_host` /
-/// `listen_port` / `https` come from the live server config so the registry
-/// publishes the URL controllers should connect to.
+/// Build the IS-04 node resource as a JSON value: what `GET /self` serves
+/// and what the registration client posts. `href` and `api.endpoints` name
+/// `api`, the addresses the API listens on as `ApiListen::advertised` gives
+/// them out, one endpoint each, with its scheme (module docs of
+/// `api::listen`).
 pub fn build_node_value(
     config: &crate::config::models::AppConfig,
     version: &str,
-    listen_host: &str,
-    listen_port: u16,
-    https: bool,
+    api: &AdvertisedApi,
 ) -> serde_json::Value {
     let nid = node_uuid(config);
     let hostname = node_hostname();
-    let proto = if https { "https" } else { "http" };
-    let listen = format!("{listen_host}:{listen_port}");
+    let endpoints: Vec<serde_json::Value> = api
+        .hosts()
+        .iter()
+        .map(|host| {
+            serde_json::json!({
+                "host": host.to_string(),
+                "port": api.port(),
+                "protocol": api.protocol(),
+            })
+        })
+        .collect();
 
+    // Advertise PTP clock(s) when any flow declares a `clock_domain`. The
+    // manager UI gates the ST 2110 PTP card on the presence of this list,
+    // and external NMOS controllers use it to validate IS-04 sources whose
+    // `clock_name` references one of the entries below.
     let mut clocks: Vec<serde_json::Value> = Vec::new();
     let mut seen_domains: std::collections::HashSet<u8> = std::collections::HashSet::new();
     for flow in &config.flows {
@@ -926,16 +880,12 @@ pub fn build_node_value(
         "label": hostname,
         "description": format!("bilbycast-edge v{}", env!("CARGO_PKG_VERSION")),
         "tags": {},
-        "href": format!("{proto}://{listen}/x-nmos/node/v1.3/"),
+        "href": api.node_api_href(),
         "hostname": hostname,
         "caps": {},
         "api": {
             "versions": ["v1.3"],
-            "endpoints": [{
-                "host": listen_host,
-                "port": listen_port,
-                "protocol": proto,
-            }]
+            "endpoints": endpoints,
         },
         "services": [],
         "clocks": clocks,
