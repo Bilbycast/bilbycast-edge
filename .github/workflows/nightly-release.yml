@@ -796,6 +796,30 @@ jobs:
           fi
           echo "OK: multiviewer compiled in, mv-compositor advertised (encoder backend resolved)"
 
+          echo "=== Upgrade preflight: --help exits 0 ==="
+          # A node installs a release only if the new binary, run once as
+          # `bilbycast-edge --help` before `current` is swapped to it, exits 0
+          # (src/upgrade/apply.rs PREFLIGHT_ARGS). An artefact that does not
+          # is refused by every node that runs the check, so prove it here on
+          # the binary actually shipped, features and all, with no environment
+          # and from an empty directory that must stay empty
+          # (tests/preflight_contract.rs runs the same on the CI build).
+          BINARY_ABS="$(realpath "${BINARY}")"
+          PREFLIGHT_CWD="$(mktemp -d)"
+          if ! (cd "${PREFLIGHT_CWD}" && env -i "${BINARY_ABS}" --help > /dev/null < /dev/null); then
+            echo "ERROR: '${BINARY} --help' did not exit 0."
+            echo "  Every node after v0.118.0 would refuse this release (upgrade_preflight_failed)."
+            echo "  Cli::parse() must stay first in real_main, ahead of anything with an effect."
+            exit 1
+          fi
+          if [ -n "$(ls -A "${PREFLIGHT_CWD}")" ]; then
+            echo "ERROR: '${BINARY} --help' wrote into its working directory:"
+            ls -A "${PREFLIGHT_CWD}"
+            exit 1
+          fi
+          rmdir "${PREFLIGHT_CWD}"
+          echo "OK: --help exits 0 and writes nothing"
+
           echo "=== MXL ==="
           # MXL uses dlopen (libloading) at runtime — no link-time dep.
           # The `mxl-not-built` feature skips the cmake C++ build; the

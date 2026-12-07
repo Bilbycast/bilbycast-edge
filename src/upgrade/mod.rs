@@ -6,7 +6,10 @@
 //! High-level flow (driven from `manager/client.rs::execute_command` arm
 //! `upgrade_binary`):
 //!
-//! 1. Manager sends `upgrade_binary { version, channel, target_arch?, variant? }`.
+//! 1. Manager sends `upgrade_binary { version, channel }`. A `target_arch`
+//!    or `variant` is refused unless it names what this node already runs
+//!    ([`check_requested_artefact`]): the node installs only its own
+//!    artefact, which it picks itself.
 //! 2. [`UpgradeCoordinator::stage`] validates against [`UpgradeConfig`],
 //!    rejects with one of the structured `error_code` values from
 //!    [`error_codes`] when policy denies the request.
@@ -18,8 +21,10 @@
 //!    allowlist, then downloads the matching tarball with streaming
 //!    SHA-256 verification.
 //! 4. [`apply::stage_new_version`] extracts to `versions/<new>/`,
-//!    `chmod 0755` the binary, fsyncs, then atomically swaps the
-//!    `current` symlink. State persists via [`state::StateFile`] under
+//!    `chmod 0755` the binary, runs it once to prove this host can start
+//!    it (`upgrade_preflight_failed` otherwise, with `current` untouched,
+//!    raised as an `upgrade` event as well as on the ack), fsyncs, then
+//!    atomically swaps the `current` symlink. State persists via [`state::StateFile`] under
 //!    a `flock(2)` so concurrent staging is impossible (single-flight
 //!    enforced both in-process and on-disk).
 //! 5. The coordinator emits `upgrade_staged` then asks the caller to
@@ -83,6 +88,7 @@ pub mod error_codes {
     pub const UPGRADE_MANIFEST_INVALID: &str = "upgrade_manifest_invalid";
     pub const UPGRADE_VARIANT_MISMATCH: &str = "upgrade_variant_mismatch";
     pub const UPGRADE_ARCH_MISMATCH: &str = "upgrade_arch_mismatch";
+    pub const UPGRADE_PREFLIGHT_FAILED: &str = "upgrade_preflight_failed";
     pub const UPGRADE_ROLLED_BACK: &str = "upgrade_rolled_back";
     pub const UPGRADE_COMPLETED: &str = "upgrade_completed";
 }
@@ -169,7 +175,7 @@ impl UpgradeCoordinator {
         version: &str,
         channel: &str,
         target_arch: Option<&str>,
-        variant: Option<&str>,
+        variant_override: Option<&str>,
     ) -> Result<StagedUpgrade, UpgradeError> {
         // ── Single-flight guard ──
         let mut g = match self.in_flight.try_lock() {
@@ -221,25 +227,12 @@ impl UpgradeCoordinator {
             UpgradeError::new(error_codes::UPGRADE_VERSION_TOO_OLD, e.to_string())
         })?;
 
-        // Resolve arch + variant.
-        let arch = target_arch
-            .map(|s| s.to_string())
-            .unwrap_or_else(detect_arch);
-        let variant = variant.unwrap_or(default_variant()).to_string();
-
-        // Refuse cross-arch installs unless the operator explicitly asked
-        // for one (e.g. provisioning a fleet snapshot from a control node).
-        // The default-arch path always matches.
-        if arch != detect_arch() && target_arch.is_some() {
-            self.events.emit(
-                EventSeverity::Warning,
-                category::UPGRADE,
-                format!(
-                    "Manager requested cross-arch install: arch={arch}, host={}",
-                    detect_arch()
-                ),
-            );
-        }
+        // The node installs only the artefact it runs, before anything is
+        // fetched: an override naming another one is refused, one naming its
+        // own changes nothing.
+        let arch = detect_arch();
+        let variant = default_variant().to_string();
+        check_requested_artefact(target_arch, variant_override, &arch, &variant)?;
 
         // ── Construct + verify URLs ──
         let release_base = manifest::derive_release_base_url(version)
@@ -361,10 +354,27 @@ impl UpgradeCoordinator {
             ));
         }
 
-        // ── Extract + atomic symlink swap ──
-        let install_dir =
-            apply::stage_new_version(&cfg.install_root, version, &tarball_bytes, &manifest)
-                .map_err(map_apply_error)?;
+        // ── Extract + preflight + atomic symlink swap ──
+        //
+        // Off the async workers: extraction is blocking file I/O, and the
+        // preflight waits up to `apply::PREFLIGHT_TIMEOUT` for the new binary
+        // to answer.
+        let install_dir = {
+            let install_root = cfg.install_root.clone();
+            let new_version = version.to_string();
+            let manifest = manifest.clone();
+            tokio::task::spawn_blocking(move || {
+                apply::stage_new_version(&install_root, &new_version, &tarball_bytes, &manifest)
+            })
+            .await
+            .map_err(|e| {
+                UpgradeError::new(
+                    error_codes::UPGRADE_EXTRACT_FAILED,
+                    format!("staging task did not finish: {e}"),
+                )
+            })?
+            .map_err(|e| self.staging_failed(e, version, channel, &arch, &variant))?
+        };
 
         // Persist new state — pending_health, boot_attempts = 0, sequence
         // bumped. The boot watchdog reads this on next start.
@@ -415,6 +425,44 @@ impl UpgradeCoordinator {
             install_dir,
         })
     }
+
+    /// The [`UpgradeError`] for a failed extract-preflight-swap
+    /// ([`map_apply_error`]), raised as an `upgrade` event as well when the new
+    /// binary did not start (`upgrade_preflight_failed`).
+    ///
+    /// That refusal comes after the download, and the manager waits 10 s for
+    /// the `command_ack`, which a download outlasts on most links: it has
+    /// answered the operator `requested` and only logs an ack that comes
+    /// later. The event is what reaches it — its ingest records the node's
+    /// upgrade as `failed` with this code, and a group rollout pauses on it —
+    /// with the loader's words in the message.
+    fn staging_failed(
+        &self,
+        e: anyhow::Error,
+        to_version: &str,
+        channel: &str,
+        arch: &str,
+        variant: &str,
+    ) -> UpgradeError {
+        let failed = map_apply_error(e);
+        if failed.code == error_codes::UPGRADE_PREFLIGHT_FAILED {
+            self.events.emit_with_details(
+                EventSeverity::Warning,
+                category::UPGRADE,
+                failed.message.clone(),
+                None,
+                serde_json::json!({
+                    "error_code": failed.code,
+                    "from_version": self.current_version,
+                    "to_version": to_version,
+                    "channel": channel,
+                    "arch": arch,
+                    "variant": variant,
+                }),
+            );
+        }
+        failed
+    }
 }
 
 /// 30 s is more than enough for a tiny manifest fetch on any link with > 64 kbps.
@@ -447,8 +495,9 @@ pub fn detect_arch() -> String {
 /// Detect the running build's variant tag based on compiled-in features.
 ///
 /// The tag is matched against the signed manifest's per-artefact `variant`
-/// field (`manifest::pick_artefact`), so a node only ever auto-selects an
-/// artefact built with the same feature class it is running.
+/// field (`manifest::pick_artefact`), so a node only ever selects an
+/// artefact built with the same feature class it is running — and
+/// [`check_requested_artefact`] refuses a request naming any other.
 fn default_variant() -> &'static str {
     // Checked FIRST: a build carrying the Rockchip RKMPP encoder reports its
     // own `rockchip` variant so only real RK3568/RK3588 nodes select the
@@ -502,7 +551,60 @@ fn map_download_error(e: anyhow::Error) -> UpgradeError {
     UpgradeError::new(code, s)
 }
 
+/// Refuse a `target_arch` or `variant` the command names when it is not the
+/// node's own (`host_arch` from [`detect_arch`], `host_variant` from
+/// [`default_variant`]), before anything is downloaded.
+///
+/// A node can run only the artefact it was built as. Another arch is not a
+/// program its CPU runs, and another variant can need libraries the host lacks:
+/// the `rockchip` binary has `librockchip_mpp` and `librga` as NEEDED entries a
+/// generic aarch64 host does not have, and the `full` one needs `libva`, which a
+/// Rockchip BSP rootfs may not. Obeying such an override installed a binary the
+/// dynamic loader refuses, and the boot watchdog that would roll it back runs
+/// inside that binary, so the node stayed down until someone repointed
+/// `current` by hand (bilbycast-edge#216). An override naming the node's own
+/// arch or variant is accepted: it asks for what the node picks anyway. There
+/// is no way to ask for another artefact — not from the manager, not locally.
+fn check_requested_artefact(
+    target_arch: Option<&str>,
+    variant: Option<&str>,
+    host_arch: &str,
+    host_variant: &str,
+) -> Result<(), UpgradeError> {
+    if let Some(requested) = target_arch
+        && requested != host_arch
+    {
+        return Err(UpgradeError::new(
+            error_codes::UPGRADE_ARCH_MISMATCH,
+            format!(
+                "the upgrade asked for the {requested:?} build, but this node is {host_arch:?} \
+                 and installs only its own build; send the upgrade without target_arch — \
+                 the node picks its own artefact"
+            ),
+        ));
+    }
+    if let Some(requested) = variant
+        && requested != host_variant
+    {
+        return Err(UpgradeError::new(
+            error_codes::UPGRADE_VARIANT_MISMATCH,
+            format!(
+                "the upgrade asked for the {requested:?} variant, but this node runs the \
+                 {host_variant:?} build and installs only that; send the upgrade without \
+                 variant — the node picks its own artefact"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The `error_code` for a failed extract-preflight-swap. A binary the host
+/// cannot start is named by its type ([`apply::PreflightRefused`]); the rest
+/// by the words of the I/O error.
 fn map_apply_error(e: anyhow::Error) -> UpgradeError {
+    if let Some(refused) = e.downcast_ref::<apply::PreflightRefused>() {
+        return UpgradeError::new(error_codes::UPGRADE_PREFLIGHT_FAILED, refused.to_string());
+    }
     let s = e.to_string();
     let code = if s.contains("No space left") || s.contains("disk full") || s.contains("ENOSPC") {
         error_codes::UPGRADE_DISK_FULL
@@ -598,4 +700,155 @@ pub fn global_coordinator() -> Option<&'static UpgradeCoordinator> {
 #[allow(unused)]
 fn _ensure_anyhow_in_scope() -> Result<()> {
     Err(anyhow!("placeholder"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No override, or one naming what the node runs, is the ordinary
+    /// request; anything else is refused with the code for the field.
+    #[test]
+    fn only_the_nodes_own_arch_and_variant_are_accepted() {
+        let ok = |arch, variant| check_requested_artefact(arch, variant, "aarch64-linux", "full");
+        assert!(ok(None, None).is_ok());
+        assert!(ok(Some("aarch64-linux"), None).is_ok());
+        assert!(ok(None, Some("full")).is_ok());
+        assert!(ok(Some("aarch64-linux"), Some("full")).is_ok());
+
+        let code = |arch, variant| ok(arch, variant).unwrap_err().code;
+        // A generic aarch64 node sent the Rockchip artefact, whose binary
+        // needs librockchip_mpp and librga.
+        assert_eq!(code(None, Some("rockchip")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(Some("aarch64-linux"), Some("default")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(None, Some("")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(None, Some("FULL")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(Some("x86_64-linux"), None), error_codes::UPGRADE_ARCH_MISMATCH);
+        assert_eq!(code(Some("x86_64-linux"), Some("rockchip")), error_codes::UPGRADE_ARCH_MISMATCH);
+        assert_eq!(code(Some(""), Some("full")), error_codes::UPGRADE_ARCH_MISMATCH);
+
+        let refused = ok(None, Some("rockchip")).unwrap_err().message;
+        assert!(refused.contains("\"rockchip\""), "{refused}");
+        assert!(refused.contains("\"full\""), "{refused}");
+        assert!(refused.contains("picks its own artefact"), "{refused}");
+        let refused = ok(Some("x86_64-linux"), None).unwrap_err().message;
+        assert!(refused.contains("\"x86_64-linux\""), "{refused}");
+        assert!(refused.contains("\"aarch64-linux\""), "{refused}");
+    }
+
+    fn not_starting() -> apply::PreflightRefused {
+        apply::PreflightRefused {
+            version: "0.119.0".into(),
+            reason: "`bilbycast-edge --help` exited with status 127: librga.so.2: cannot open \
+                     shared object file"
+                .into(),
+        }
+    }
+
+    /// A binary that does not start reaches the ack as
+    /// `upgrade_preflight_failed`, in the refusal's words, also when the error
+    /// carries context; the manager's messages and docs key on that code.
+    #[test]
+    fn a_binary_that_does_not_start_is_named_on_the_ack() {
+        for e in [anyhow::Error::from(not_starting()), anyhow::Error::from(not_starting()).context("staging")] {
+            let refused = map_apply_error(e);
+            assert_eq!(refused.code, error_codes::UPGRADE_PREFLIGHT_FAILED, "{refused}");
+            assert!(refused.message.contains("bilbycast-edge 0.119.0 does not start on this host"), "{refused}");
+            assert!(refused.message.contains("librga.so.2: cannot open shared object file"), "{refused}");
+        }
+    }
+
+    /// A preflight that could not be made is classified like any other
+    /// staging failure, by the I/O error's words: a full disk is not a
+    /// release that cannot start.
+    #[test]
+    fn a_preflight_that_cannot_be_made_is_not_named_a_binary_that_does_not_start() {
+        let full = apply::PreflightFailure::Setup(format!(
+            "could not create /opt/bilbycast/edge/versions/0.119.0.partial/.preflight-stderr: {}",
+            std::io::Error::from_raw_os_error(libc::ENOSPC)
+        ));
+        let failed = map_apply_error(full.into_error("0.119.0"));
+        assert_eq!(failed.code, error_codes::UPGRADE_DISK_FULL, "{failed}");
+        let wait = apply::PreflightFailure::Setup("could not wait for `bilbycast-edge --help`: EINTR".into());
+        assert_eq!(map_apply_error(wait.into_error("0.119.0")).code, error_codes::UPGRADE_EXTRACT_FAILED);
+        let refused = apply::PreflightFailure::Refused("exited with status 127".into());
+        assert_eq!(map_apply_error(refused.into_error("0.119.0")).code, error_codes::UPGRADE_PREFLIGHT_FAILED);
+    }
+
+    /// A binary that does not start is refused after the download, when the
+    /// manager has normally stopped waiting for the ack, so it is raised as an
+    /// event too — exactly one, carrying what the manager's ingest reads. Any
+    /// other staging failure stays on the ack.
+    #[test]
+    fn a_binary_that_does_not_start_is_raised_as_an_event() {
+        let (events, mut emitted) = crate::manager::events::event_channel();
+        let coordinator = UpgradeCoordinator::new(UpgradeConfig::default(), events, "0.118.0".into());
+
+        let refused =
+            coordinator.staging_failed(not_starting().into(), "0.119.0", "stable", "aarch64-linux", "full");
+        assert_eq!(refused.code, error_codes::UPGRADE_PREFLIGHT_FAILED);
+        let event = emitted.try_recv().expect("the refusal is raised");
+        assert_eq!(event.severity, EventSeverity::Warning);
+        assert_eq!(event.category, category::UPGRADE);
+        assert_eq!(event.message, refused.message);
+        assert_eq!(event.flow_id, None);
+        assert_eq!(
+            event.details,
+            Some(serde_json::json!({
+                "error_code": "upgrade_preflight_failed",
+                "from_version": "0.118.0",
+                "to_version": "0.119.0",
+                "channel": "stable",
+                "arch": "aarch64-linux",
+                "variant": "full",
+            }))
+        );
+        assert!(emitted.try_recv().is_err(), "one event");
+
+        let other = coordinator.staging_failed(
+            anyhow!("unpacking bilbycast-edge: No space left on device (os error 28)"),
+            "0.119.0",
+            "stable",
+            "aarch64-linux",
+            "full",
+        );
+        assert_eq!(other.code, error_codes::UPGRADE_DISK_FULL);
+        assert!(emitted.try_recv().is_err(), "no event for another staging failure");
+    }
+
+    /// Through the coordinator: the refusal comes before anything is fetched,
+    /// so not even `upgrade_started` is raised — the node never asks GitHub
+    /// for the release, let alone installs it.
+    #[tokio::test]
+    async fn stage_refuses_another_artefact_before_any_download() {
+        let root = tempfile::tempdir().unwrap();
+        let (events, mut emitted) = crate::manager::events::event_channel();
+        let coordinator = UpgradeCoordinator::new(
+            UpgradeConfig {
+                enabled: true,
+                install_root: root.path().to_path_buf(),
+                ..UpgradeConfig::default()
+            },
+            events,
+            "0.118.0".into(),
+        );
+        let other_arch = if detect_arch() == "x86_64-linux" { "aarch64-linux" } else { "x86_64-linux" };
+        let other_variant = if default_variant() == "rockchip" { "full" } else { "rockchip" };
+        for (arch, variant, code) in [
+            (Some(other_arch), None, error_codes::UPGRADE_ARCH_MISMATCH),
+            (None, Some(other_variant), error_codes::UPGRADE_VARIANT_MISMATCH),
+        ] {
+            let refused = coordinator
+                .stage("0.119.0", "stable", arch, variant)
+                .await
+                .expect_err("another artefact is refused");
+            assert_eq!(refused.code, code, "{refused}");
+        }
+        assert!(emitted.try_recv().is_err(), "no upgrade_started: nothing was fetched");
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "nothing was written under the install root"
+        );
+    }
 }
