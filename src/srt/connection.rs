@@ -1216,18 +1216,11 @@ pub fn build_group_builder(p: &SrtConnectionParams, mode: GroupMode) -> SrtGroup
 /// group member, with its source (`local_addr`, else the address of the
 /// NIC named by `interface_binding`, resolved afresh on every attempt), its
 /// libsrt weight and its index as the member token — see
-/// [`crate::srt::bond_supervisor`]. With automatic retry on transient errors.
-pub async fn connect_srt_group(
-    p: &SrtConnectionParams<'_>,
-    bond: &SrtBondingConfig,
-    cancel: &CancellationToken,
-) -> Result<Arc<SrtGroup>> {
-    connect_srt_group_observed(p, bond, cancel, &mut |_, _| {}).await
-}
-
-/// Like [`connect_srt_group`], with the per-attempt failure observer
-/// (see [`connect_srt_with_retry_observed`]) so a never-connecting bonded
-/// caller can surface `connect_failed` state + the latched Critical event.
+/// [`crate::srt::bond_supervisor`]. Retries until it connects or `cancel`
+/// fires, calling `on_attempt_failed` after each failed attempt (see
+/// [`connect_srt_with_retry_observed`]) so a bond that never connects can
+/// surface `connect_failed` state and its Critical event: both callers, the
+/// bonded caller input and output, pass one.
 pub async fn connect_srt_group_observed(
     p: &SrtConnectionParams<'_>,
     bond: &SrtBondingConfig,
