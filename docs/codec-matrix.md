@@ -137,14 +137,19 @@ the encoder for an immediate keyframe (`force_next_keyframe()` →
 `AVFrame.pict_type = AV_PICTURE_TYPE_I`). libx264, libx265, NVENC, QSV and
 VAAPI code it as an IDR. NVENC, QSV and libx265 do so only since
 ffmpeg-video-rs#7, which opens them with their wrapper's `forced-idr`
-(`forced_idr` on QSV) option set and libx265 closed-GOP: before it NVENC coded
-a forced intra picture (`NV_ENC_PIC_FLAG_FORCEINTRA`), QSV a non-IDR I frame
-and libx265 a non-IDR I picture, none flagged a keyframe, so each resynced on
-its next natural IDR (measured on an Arrow Lake iGPU for QSV and with x265
-4.1; NVENC from the issue, on a GTX 1080 Ti). libx265 needs the closed GOP as
-well as the option, because under x265's default open GOP every keyframe after
-the first, a forced one included, is a CRA; closed, its natural keyframes are
-IDRs too. The Rockchip MPP encoders do **not** honour the
+(`forced_idr` on QSV) option set and libx265 closed-GOP. Before it NVENC coded
+a forced intra picture (`NV_ENC_PIC_FLAG_FORCEINTRA`) and QSV a non-IDR I
+frame, neither flagged a keyframe, so each resynced on its next natural IDR.
+libx265 coded a non-IDR `TRAIL` I picture, not flagged a keyframe, when the
+request came within x265's `min-keyint` of the last keyframe (min(fps, GOP /
+10) frames: 5 at the default two-second GOP at 25 fps), and past it a CRA: a
+random-access point flagged a keyframe, whose leading pictures still reference
+the pictures before it. At that default most forced frames were CRAs already,
+and its natural keyframes after the first were CRAs too. (Measured on an
+Arrow Lake iGPU for QSV and with x265 4.1; NVENC from the issue, on a GTX
+1080 Ti.) libx265 needs both settings: the option makes a request inside
+`min-keyint` a keyframe, and the closed GOP makes every keyframe, forced or
+natural, an IDR rather than a CRA. The Rockchip MPP encoders do **not** honour the
 request — upstream `rkmppenc.c` has no input-side forced-IDR path (it needs the
 out-of-band `MPP_ENC_SET_IDR_FRAME` control call). So on RKMPP an input switch
 resyncs on the encoder's next GOP IDR instead of instantly. Mitigation: keep `gop_size`

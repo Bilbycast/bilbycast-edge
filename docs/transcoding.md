@@ -122,8 +122,11 @@ ignores the request (see [codec-matrix.md](codec-matrix.md)), so a receiver
 resyncs on its next natural IDR. Before ffmpeg-video-rs#7 neither did NVENC,
 QSV or libx265: the wrapper opened them without their `forced-idr`
 (`forced_idr` on QSV) private option, so NVENC coded a forced *intra*
-picture (`NV_ENC_PIC_FLAG_FORCEINTRA`), QSV a non-IDR I frame and libx265 a
-non-IDR I picture — none of them got `AV_PKT_FLAG_KEY`. The wrapper now sets
+picture (`NV_ENC_PIC_FLAG_FORCEINTRA`) and QSV a non-IDR I frame, neither
+with `AV_PKT_FLAG_KEY`. libx265 coded a non-IDR I picture without it within
+x265's `min-keyint` of the last keyframe (5 frames at the default two-second
+GOP at 25 fps), and past it a CRA: a keyframe, but one whose leading
+pictures still reference the pictures before it. The wrapper now sets
 the option and opens libx265 closed-GOP (under x265's default open GOP every
 keyframe after the first, a forced one included, is a CRA), which also makes
 libx265's natural keyframes IDRs.
