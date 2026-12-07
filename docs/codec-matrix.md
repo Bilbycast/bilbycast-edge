@@ -132,15 +132,27 @@ needs a Rockchip BSP kernel exposing the MPP driver (`/dev/mpp_service`), the
 BSP's `librockchip_mpp.so`, and the running user in the `video` group.
 
 **Known RKMPP limitation — on-demand forced IDR.** The seamless-input-switch
-path asks the encoder for an immediate keyframe (`force_next_keyframe()` →
-`AVFrame.pict_type = AV_PICTURE_TYPE_I`). QSV / VAAPI / libx264 / libx265
-honour that; NVENC codes a forced intra picture rather than an IDR unless
-`forced-idr` is set (the wrapper does not set it), so it reports
-`keyframe = false` and resyncs on its natural IDR — see
-`transcoding.md`; the Rockchip MPP encoders do **not** — upstream
-`rkmppenc.c` has no input-side forced-IDR path (it needs the out-of-band
-`MPP_ENC_SET_IDR_FRAME` control call). So on RKMPP an input switch resyncs on
-the encoder's next GOP IDR instead of instantly. Mitigation: keep `gop_size`
+path, a WebRTC viewer's keyframe request (PLI / FIR) and CMAF's GOP tiling ask
+the encoder for an immediate keyframe (`force_next_keyframe()` →
+`AVFrame.pict_type = AV_PICTURE_TYPE_I`). libx264, libx265, NVENC, QSV and
+VAAPI code it as an IDR. NVENC, QSV and libx265 do so only since
+ffmpeg-video-rs#7, which opens them with their wrapper's `forced-idr`
+(`forced_idr` on QSV) option set and libx265 closed-GOP. Before it NVENC coded
+a forced intra picture (`NV_ENC_PIC_FLAG_FORCEINTRA`) and QSV a non-IDR I
+frame, neither flagged a keyframe, so each resynced on its next natural IDR.
+libx265 coded a non-IDR `TRAIL` I picture, not flagged a keyframe, when the
+request came within x265's `min-keyint` of the last keyframe (min(fps, GOP /
+10) frames: 5 at the default two-second GOP at 25 fps), and past it a CRA: a
+random-access point flagged a keyframe, whose leading pictures still reference
+the pictures before it. At that default most forced frames were CRAs already,
+and its natural keyframes after the first were CRAs too. (Measured on an
+Arrow Lake iGPU for QSV and with x265 4.1; NVENC from the issue, on a GTX
+1080 Ti.) libx265 needs both settings: the option makes a request inside
+`min-keyint` a keyframe, and the closed GOP makes every keyframe, forced or
+natural, an IDR rather than a CRA. The Rockchip MPP encoders do **not** honour the
+request — upstream `rkmppenc.c` has no input-side forced-IDR path (it needs the
+out-of-band `MPP_ENC_SET_IDR_FRAME` control call). So on RKMPP an input switch
+resyncs on the encoder's next GOP IDR instead of instantly. Mitigation: keep `gop_size`
 modest on Rockchip flows that switch inputs often. A vendored `rkmppenc`
 patch to wire the forced-IDR control is tracked as a hardware-verified
 follow-up.
