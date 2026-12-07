@@ -3429,11 +3429,26 @@ mod tests {
     /// `connect_failed` and raises `srt_bond_connect_failed` within its
     /// first five attempts (~4 s), its error naming the sources. Gate 4b
     /// (2026-10-30) saw it read `waiting` for 150 s with no event.
+    ///
+    /// It needs the kernel to refuse those binds, so it first checks that
+    /// it does: a host with `net.ipv4.ip_nonlocal_bind=1` (common where
+    /// VRRP runs), or one holding a TEST-NET-1 address, opens the members,
+    /// and the output would then simply time out waiting, reading like a
+    /// regression rather than the host.
     #[tokio::test]
     async fn a_bonded_caller_output_pinned_to_absent_sources_reads_connect_failed() {
+        const SOURCES: [&str; 2] = ["192.0.2.1:0", "192.0.2.2:0"];
+        for source in SOURCES {
+            assert!(
+                std::net::UdpSocket::bind(source).is_err(),
+                "this host lets a socket bind {source}, so the bonded output's members open \
+                 and nothing here can fail: the test needs net.ipv4.ip_nonlocal_bind=0 and \
+                 no TEST-NET-1 (192.0.2.0/24) address assigned"
+            );
+        }
         let config = bonded_caller_output(serde_json::json!([
-            { "addr": "127.0.0.1:9000", "local_addr": "192.0.2.1:0" },
-            { "addr": "127.0.0.1:9001", "local_addr": "192.0.2.2:0" },
+            { "addr": "127.0.0.1:9000", "local_addr": SOURCES[0] },
+            { "addr": "127.0.0.1:9001", "local_addr": SOURCES[1] },
         ]));
         let stats = Arc::new(OutputStatsAccumulator::new("o1".into(), "o1".into(), "srt".into()));
         let cancel = CancellationToken::new();
@@ -3448,7 +3463,7 @@ mod tests {
         assert_eq!(details["error_code"], "srt_bond_connect_failed");
         let error = details["error"].as_str().expect("error text");
         assert!(
-            error.contains("192.0.2.1:0") && error.contains("192.0.2.2:0"),
+            SOURCES.iter().all(|source| error.contains(source)),
             "names each source: {error}"
         );
         assert!(stats.connect_failures.load(Ordering::Relaxed) >= 5);
