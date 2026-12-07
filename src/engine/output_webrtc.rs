@@ -356,14 +356,14 @@ fn open_webrtc_video_active(
 ///
 /// `false` when nothing here can make one: passed-through H.264 waits for
 /// the source's next IDR, and an RKMPP encoder for its own
-/// (`forced_keyframe_is_an_idr`). An encoder not open yet starts on an IDR
-/// anyway.
+/// (`VideoEncoderCodec::honours_forced_keyframe`). An encoder not open yet
+/// starts on an IDR anyway.
 #[cfg(feature = "webrtc")]
 fn force_video_keyframe(video_state: &mut WebrtcVideoEncoderState) -> bool {
     match video_state {
         #[cfg(feature = "media-codecs")]
         WebrtcVideoEncoderState::Active(active) => match active.pipeline.opened_codec() {
-            Some(codec) if forced_keyframe_is_an_idr(codec) => {
+            Some(codec) if codec.honours_forced_keyframe() => {
                 active.pipeline.force_next_keyframe();
                 true
             }
@@ -372,23 +372,6 @@ fn force_video_keyframe(video_state: &mut WebrtcVideoEncoderState) -> bool {
         },
         _ => false,
     }
-}
-
-/// Whether `codec` codes a forced keyframe as an IDR — what a browser takes
-/// as one. libx264 and VAAPI do, and NVENC and QSV since ffmpeg-video-rs#7,
-/// whose encoder opens them with their `forced-idr` / `forced_idr` option;
-/// before it they coded a non-IDR intra picture, so this was libx264 and
-/// VAAPI only and an NVENC or QSV viewer waited out the GOP.
-/// RKMPP ignores the request (`rkmppenc.c` has no input-side forced-IDR
-/// path), so forcing there would end no wait. (ffmpeg-video-rs's
-/// `VideoEncoderCodec::honours_forced_keyframe` says the same; this keeps
-/// its own list so the edge builds against a sibling checkout without it.)
-#[cfg(all(feature = "webrtc", feature = "media-codecs"))]
-fn forced_keyframe_is_an_idr(codec: video_codec::VideoEncoderCodec) -> bool {
-    !matches!(
-        codec,
-        video_codec::VideoEncoderCodec::H264Rkmpp | video_codec::VideoEncoderCodec::HevcRkmpp
-    )
 }
 
 /// Concatenate source NAL units (no start codes) back into an Annex-B
@@ -3946,10 +3929,10 @@ mod needs_encode_tests {
             C::H264Vaapi,
             C::HevcVaapi,
         ] {
-            assert!(forced_keyframe_is_an_idr(codec), "{codec:?}");
+            assert!(codec.honours_forced_keyframe(), "{codec:?}");
         }
         for codec in [C::H264Rkmpp, C::HevcRkmpp] {
-            assert!(!forced_keyframe_is_an_idr(codec), "{codec:?}");
+            assert!(!codec.honours_forced_keyframe(), "{codec:?}");
         }
     }
 
