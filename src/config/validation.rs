@@ -5136,9 +5136,10 @@ impl RtspInputRepairs {
         for t in &self.timeouts {
             let message = format!(
                 "input '{}': timeout_secs {} is outside 1-300, so set to {}, the most time the bound \
-                 allows. It now bounds the RTSP session setup (connection, DESCRIBE, SETUP, PLAY), \
-                 past which the input retries; earlier releases read it nowhere. Set another value if \
-                 that is not the one wanted.",
+                 allows. It now bounds the RTSP session setup (connection, DESCRIBE, SETUP, PLAY) and, \
+                 once the session plays, the wait for each video or audio frame, past which the input \
+                 retries; earlier releases read it nowhere. Set another value if that is not the one \
+                 wanted.",
                 t.input_id, t.was, t.now
             );
             tracing::warn!("{message}");
@@ -16308,9 +16309,10 @@ mod tests {
         assert!(err.to_string().contains("must start with rtsp://"), "{err}");
     }
 
-    /// `timeout_secs` bounds the session setup: 1..=300, the manager form's
-    /// range. 0 would give up on every attempt before it began. A whole
-    /// config has it repaired first (`repair_rtsp_inputs`).
+    /// `timeout_secs` bounds the session setup and the wait for media:
+    /// 1..=300, the manager form's range. 0 would give up on every attempt
+    /// before it began. A whole config has it repaired first
+    /// (`repair_rtsp_inputs`).
     #[test]
     fn rtsp_input_timeout_secs_is_bounded() {
         for secs in [1, 10, 300] {

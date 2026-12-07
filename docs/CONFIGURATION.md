@@ -546,7 +546,7 @@ Pulls H.264 or H.265/HEVC video and AAC audio from RTSP sources (IP cameras, med
 | `username`            | `string?`| `null`   | Username for RTSP authentication                 |
 | `password`            | `string?`| `null`   | Password for RTSP authentication                 |
 | `transport`           | `string` | `"tcp"`  | `"tcp"` (interleaved, default) or `"udp"`        |
-| `timeout_secs`        | `u64`    | `10`     | 1–300. Bound on a session's setup (connect, DESCRIBE, SETUP, PLAY); past it the input retries. An edit refuses a value outside the range; a whole config has it set to 300 (0, which bounded nothing, and above 300 alike) and warns. Earlier releases read it nowhere, so a low value (1–3 s) that was harmless now applies |
+| `timeout_secs`        | `u64`    | `10`     | 1–300. Bound on a session's setup (connect, DESCRIBE, SETUP, PLAY) and, once it plays, on the wait for its first video or audio frame and each one after (the receive watchdog: one Warning `rtsp_no_media` per episode); past it the input retries. An edit refuses a value outside the range; a whole config has it set to 300 (0, which bounded nothing, and above 300 alike) and warns. Earlier releases read it nowhere, so a low value (1–3 s) that was harmless now applies |
 | `reconnect_delay_secs`| `u64`    | `5`      | Delay between reconnection attempts              |
 
 ### WebRTC/WHIP Input (`"type": "webrtc"`)
