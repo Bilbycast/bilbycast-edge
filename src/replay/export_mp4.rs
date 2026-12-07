@@ -1431,70 +1431,31 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "video-encoder-x264", feature = "video-encoder-x265"))]
+/// Needs x264 for the all-intra re-encode alone: the HEVC source is a
+/// vendored stream, decoded by `media-codecs`, so edge CI's
+/// `video-encoder-x264` job runs it.
+#[cfg(all(test, feature = "video-encoder-x264"))]
 mod open_gop_tests {
     use super::*;
-    use video_codec::{VideoEncoderCodec, VideoEncoderConfig, VideoPreset};
 
-    /// HEVC decode-order access units `(pts, NAL units, IRAP)` from x265
-    /// with B-frames and its default open GOP: every GOP after the first
-    /// opens on a CRA followed, in decode order, by leading pictures shown
-    /// before it.
-    fn open_gop_hevc(frames: usize) -> Vec<(u64, Vec<Vec<u8>>, bool)> {
-        let (w, h) = (320usize, 240usize);
-        let mut enc = video_engine::VideoEncoder::open(&VideoEncoderConfig {
-            codec: VideoEncoderCodec::X265,
-            width: w as u32,
-            height: h as u32,
-            fps_num: 25,
-            fps_den: 1,
-            gop_size: 12,
-            max_b_frames: 3,
-            // `zerolatency` would turn the B-frames off.
-            tune: String::new(),
-            preset: VideoPreset::Veryfast,
-            global_header: false,
-            ..VideoEncoderConfig::default()
-        })
-        .unwrap();
-        let mut coded = Vec::new();
-        for i in 0..frames {
-            // A still gradient with a small block moving across it — nothing
-            // a scene-cut decision would start a GOP early on.
-            let y: Vec<u8> = (0..w * h)
-                .map(|k| {
-                    let (x, row) = (k % w, k / w);
-                    if (100..116).contains(&row) && (4 * i..4 * i + 16).contains(&x) {
-                        235
-                    } else {
-                        (40 + x / 2) as u8
-                    }
-                })
-                .collect();
-            let c = vec![128u8; w / 2 * h / 2];
-            coded.extend(enc.encode_frame(&y, w, &c, w / 2, &c, w / 2, Some(i as i64)).unwrap());
-        }
-        coded.extend(enc.flush().unwrap());
-        coded
-            .into_iter()
-            .map(|f| {
-                let nalus = crate::engine::ts_demux::split_annex_b_nalus(&f.data);
-                let irap = nalus.iter().any(|n| matches!((n[0] >> 1) & 0x3F, 16..=21));
-                (900_000 + f.pts as u64 * 3_600, nalus, irap)
-            })
-            .collect()
-    }
-
-    fn hevc_demux() -> TsDemuxer {
-        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
-        let mut demux = TsDemuxer::new(None);
-        let pmt = pmt_section(1, 0, 0x100, &[], &[(STREAM_TYPE_H265, 0x100, &[])]);
-        let mut ts = pat_packet(&[(1, 0x1000)], 0, 0).to_vec();
-        ts.extend_from_slice(&packetize_sections(0x1000, &[&pmt], 0)[0]);
-        let _ = demux.demux(&ts);
-        assert_eq!(demux.video_stream_type(), STREAM_TYPE_H265);
-        demux
-    }
+    /// 40 pictures of open-GOP HEVC in MPEG-TS (13.5 kB): a white box moving
+    /// across grey at 176x144, 25 fps, GOP 12, 3 B-frames, with no scene cut
+    /// to start a GOP early. Every GOP after the first opens on a CRA
+    /// followed, in decode order, by three RASL pictures shown before it.
+    /// Made with x265 4.1:
+    ///
+    /// ```text
+    /// ffmpeg -f lavfi -i "color=c=gray:size=176x144:rate=25,
+    ///   drawbox=x=100*t:y=60:w=16:h=16:color=white:t=fill" -frames:v 40
+    ///   -c:v libx265 -preset veryfast -g 12 -bf 3
+    ///   -x265-params open-gop=1:scenecut=0:info=0 -f mpegts
+    /// ```
+    ///
+    /// Vendored rather than encoded at test time through
+    /// `video_engine::VideoEncoder`, which opens libx265 closed-GOP since
+    /// ffmpeg-video-rs#7 and so writes no CRA at all.
+    const OPEN_GOP_HEVC_TS: &[u8] =
+        include_bytes!("../engine/testdata/hevc_176x144_25p_open_gop_40f.ts");
 
     /// A clip that opens on a CRA: its leading pictures reference the GOP
     /// before the cut, and the decoder drops them. Every frame that comes
@@ -1503,8 +1464,23 @@ mod open_gop_tests {
     /// dropped — the whole clip, and the audio aligned against it.
     #[test]
     fn an_open_gop_clip_keeps_every_frame_on_its_own_pts() {
-        let aus = open_gop_hevc(40);
+        // Demuxed as an export demuxes a recording: decode-order access
+        // units `(pts, NAL units, IRAP)`.
+        let mut demux = TsDemuxer::new(None);
+        let aus: Vec<(u64, Vec<Vec<u8>>, bool)> = demux
+            .demux(OPEN_GOP_HEVC_TS)
+            .into_iter()
+            .filter_map(|f| match f {
+                DemuxedFrame::H265 { nalus, pts, is_keyframe, .. } => Some((pts, nalus, is_keyframe)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(demux.video_stream_type(), STREAM_TYPE_H265);
         let cra = aus.iter().skip(1).position(|f| f.2).expect("a second GOP") + 1;
+        assert!(
+            aus[cra].1.iter().any(|n| (n[0] >> 1) & 0x3F == 21),
+            "fixture: the second GOP opens on a CRA"
+        );
         let cra_pts = aus[cra].0;
         let clip = &aus[cra..];
         let leading = clip.iter().filter(|f| f.0 < cra_pts).count();
@@ -1513,10 +1489,10 @@ mod open_gop_tests {
             codec: CmafVideoCodec::H265,
             param_sets: ParamSets::default(),
             timescale: 90_000,
-            width: 320,
-            height: 240,
+            width: 176,
+            height: 144,
         };
-        let (out, _) = reencode_all_intra(clip, &track, &hevc_demux(), usize::MAX).unwrap();
+        let (out, _) = reencode_all_intra(clip, &track, &demux, usize::MAX).unwrap();
         let mut want: Vec<u64> = clip.iter().map(|f| f.0).filter(|p| *p >= cra_pts).collect();
         want.sort_unstable();
         let got: Vec<u64> = out.iter().map(|f| f.0).collect();
