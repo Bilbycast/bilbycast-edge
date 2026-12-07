@@ -8,8 +8,11 @@
 //! The original DeckLink Quad is the exception for idle ports: a port with no
 //! open capture reports `signal_locked: false` and no `detected_mode` even with
 //! a live source plugged in, so on that card an idle port's "no signal" is not
-//! an answer (#170). The `false` is the card's own and is passed through as
-//! given. The Quad 2 on `bilby-z440` reports idle ports as described above.
+//! an answer (#170). That `false` is withheld — `signal_locked` goes out
+//! absent, with `signal_status_unavailable: "idle_port"` saying why — whenever
+//! an idle port's record is thinner than the one the Quad 2 on `bilby-z440`
+//! gives, which reports idle ports as described above. The rule, and why it
+//! cannot go by the device name, is [`super::idle_signal`].
 //!
 //! A full 8-device sweep measures ~25 ms on a DeckLink Quad 2 (each
 //! `device_status` call walks the SDK's device iterator). That is far too much
@@ -26,6 +29,8 @@ use arc_swap::ArcSwap;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use super::idle_signal::{self, PortRecord, SignalStatusUnavailable};
+
 /// Re-probe cadence. A little faster than the ~15 s health tick so a fresh
 /// snapshot is usually waiting when the tick reads it, and fast enough that an
 /// operator patching a cable sees it within one cycle.
@@ -35,7 +40,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 ///
 /// Every status field is `Option` and omitted from the wire when absent: the
 /// card answers per-field, and an unlocked port genuinely does not know its
-/// raster or colorimetry. **`None` means "the card did not say", never "no".**
+/// raster or colorimetry. **`None` means "the card did not say", never "no"** —
+/// or, for `signal_locked` alone, that the edge withheld a `false` the card
+/// could not stand behind, which `signal_status_unavailable` then names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SdiDeviceStatus {
     /// Enumeration index, as used by `SdiInputConfig.device` when numeric.
@@ -49,6 +56,11 @@ pub struct SdiDeviceStatus {
     /// Input is locked to an SDI signal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal_locked: Option<bool>,
+    /// Why `signal_locked` is absent although the card answered it: set only
+    /// when the edge withheld the card's `false` for an idle port it cannot
+    /// trust (`"idle_port"`, [`super::idle_signal`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal_status_unavailable: Option<SignalStatusUnavailable>,
     /// Locked to house reference (genlock).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_locked: Option<bool>,
@@ -118,11 +130,20 @@ fn probe_all() -> Vec<SdiDeviceStatus> {
         .into_iter()
         .map(|d| {
             let s = decklink_rs::device_status(d.index).ok();
+            let (signal_locked, signal_status_unavailable) =
+                idle_signal::reported_signal(&PortRecord {
+                    busy: s.as_ref().and_then(|s| s.busy),
+                    signal_locked: s.as_ref().and_then(|s| s.signal_locked),
+                    ancillary_locked: s.as_ref().and_then(|s| s.ancillary_locked),
+                    pcie_link_speed: s.as_ref().and_then(|s| s.pcie_link_speed),
+                    pcie_link_width: s.as_ref().and_then(|s| s.pcie_link_width),
+                });
             SdiDeviceStatus {
                 index: d.index,
                 name: d.name,
                 sdi_channel: d.sdi_channel,
-                signal_locked: s.as_ref().and_then(|s| s.signal_locked),
+                signal_locked,
+                signal_status_unavailable,
                 reference_locked: s.as_ref().and_then(|s| s.reference_locked),
                 ancillary_locked: s.as_ref().and_then(|s| s.ancillary_locked),
                 busy: s.as_ref().and_then(|s| s.busy),

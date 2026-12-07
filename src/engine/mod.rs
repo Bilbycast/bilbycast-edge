@@ -417,9 +417,10 @@ pub mod output_mxl_video;
 /// `docs/sdi.md` and `bilbycast-decklink-rs/CLAUDE.md`.
 ///
 /// Also compiled under `test`: its `nodes` submodule (the boot-time
-/// `/dev/blackmagic` diagnosis) is plain std + libc, so the default
-/// `cargo test` / `cargo clippy --all-targets` cover it. `domain` and `status`
-/// need the SDK crate and stay behind the feature.
+/// `/dev/blackmagic` diagnosis) is plain std + libc, and `idle_signal` (when
+/// an idle port's "no signal" is withheld) plain std + serde, so the default
+/// `cargo test` / `cargo clippy --all-targets` cover them. `domain` and
+/// `status` need the SDK crate and stay behind the feature.
 #[cfg(any(test, feature = "sdi-decklink"))]
 pub mod decklink;
 #[cfg(feature = "sdi-decklink")]
