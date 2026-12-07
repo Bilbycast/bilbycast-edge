@@ -25,8 +25,9 @@
 //!   addresses the mDNS record names for the same bind (`api::nmos_mdns`).
 //!   Unlike the record it takes in point-to-point links too: a controller
 //!   can reach the API across a VPN, where multicast does not go. Should the
-//!   lookup find none, the family's loopback address stands in, which the
-//!   bind does serve;
+//!   lookup find none (the host's interfaces cannot be listed, say), the
+//!   source address of the family's default route stands in, and without
+//!   one the family's loopback address, both of which the bind serves;
 //! - any other bind address gives itself, loopback included;
 //! - a loopback address is left out when any other address is left, since
 //!   a controller on another host cannot use it, so only a bind to loopback
@@ -36,6 +37,7 @@
 //!   address the host reaches the rest of the network from.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::nmos_mdns::{AnnouncedAddr, announced_addrs, wildcard_v6_names};
 use crate::config::models::ServerConfig;
@@ -101,6 +103,15 @@ impl ApiListen {
             for ip in interface.iter().copied().filter(|ip| in_family(*ip)) {
                 add_once(&mut hosts, ip);
                 found = true;
+            }
+            if !found {
+                // Nothing listed: the default route's source address is one
+                // the wildcard serves, and a better stand-in than loopback,
+                // which a controller on another host cannot use.
+                for ip in preferred.iter().copied().filter(|ip| in_family(*ip)) {
+                    add_once(&mut hosts, ip);
+                    found = true;
+                }
             }
             if !found {
                 add_once(&mut hosts, loopback);
@@ -169,19 +180,52 @@ impl AdvertisedApi {
 /// The addresses of the host's interfaces that are up, in the order the
 /// host lists them; none when they cannot be listed.
 fn interface_addrs() -> Vec<IpAddr> {
+    // Every `GET /self` and every registration tick lists them, so a failure
+    // that lasts is warned of once, not at each of those.
+    static LISTING: FailureLatch = FailureLatch::new();
     match if_addrs::get_if_addrs() {
-        Ok(interfaces) => interfaces
-            .into_iter()
-            .filter(|interface| interface.is_oper_up())
-            .map(|interface| interface.ip())
-            .collect(),
+        Ok(interfaces) => {
+            if LISTING.succeeded() {
+                tracing::info!("the host's interface addresses can be listed again");
+            }
+            interfaces
+                .into_iter()
+                .filter(|interface| interface.is_oper_up())
+                .map(|interface| interface.ip())
+                .collect()
+        }
         Err(e) => {
-            tracing::warn!(
-                "cannot list the host's interface addresses ({e}); a wildcard API bind \
-                 advertises its loopback address"
-            );
+            if LISTING.failed() {
+                tracing::warn!(
+                    "cannot list the host's interface addresses ({e}); a wildcard API \
+                     bind advertises the source address of its family's default route, \
+                     else its loopback address, until they can be"
+                );
+            } else {
+                tracing::debug!("cannot list the host's interface addresses ({e})");
+            }
             Vec::new()
         }
+    }
+}
+
+/// Whether the last attempt at something failed, so that a failure that
+/// lasts is reported once rather than at every attempt.
+struct FailureLatch(AtomicBool);
+
+impl FailureLatch {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Record a failure: true when it is the first since the last success.
+    fn failed(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+
+    /// Record a success: true when it ends a run of failures.
+    fn succeeded(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -282,6 +326,55 @@ mod tests {
                 .hosts(),
             ips(&["192.168.1.10"])
         );
+    }
+
+    /// With the interfaces not listed (a failed `getifaddrs`), a wildcard
+    /// names the source address of its family's default route, which it
+    /// serves, rather than loopback: a host bound to `0.0.0.0` must not tell
+    /// a registry its API is at `127.0.0.1` for want of a listing.
+    #[test]
+    fn a_wildcard_with_nothing_listed_names_its_default_route_source() {
+        assert_eq!(
+            listen(&["0.0.0.0"]).advertise_on(&[], &ips(&["192.168.1.10"])).hosts(),
+            ips(&["192.168.1.10"])
+        );
+        let both = listen(&["0.0.0.0", "::"]);
+        assert_eq!(
+            both.advertise_on(&[], &ips(&["192.168.1.10", "2001:db8::5"])).hosts(),
+            ips(&["192.168.1.10", "2001:db8::5"])
+        );
+        // Each family takes its own route's source: a host with no IPv6
+        // default route keeps `::1` for `[::]`, which is then left out beside
+        // the IPv4 address.
+        assert_eq!(
+            both.advertise_on(&[], &ips(&["192.168.1.10"])).hosts(),
+            ips(&["192.168.1.10"])
+        );
+        assert_eq!(
+            listen(&["::"]).advertise_on(&[], &ips(&["192.168.1.10"])).hosts(),
+            ips(&["::1"])
+        );
+        // A listing that holds the family wins over the route.
+        assert_eq!(
+            listen(&["0.0.0.0"])
+                .advertise_on(&ips(&["10.20.0.5"]), &ips(&["192.168.1.10"]))
+                .hosts(),
+            ips(&["10.20.0.5"])
+        );
+    }
+
+    /// A lasting failure is reported at its first attempt and again only
+    /// after a success has ended it.
+    #[test]
+    fn a_failure_latch_reports_each_run_of_failures_once() {
+        let latch = FailureLatch::new();
+        assert!(!latch.succeeded());
+        assert!(latch.failed());
+        assert!(!latch.failed());
+        assert!(!latch.failed());
+        assert!(latch.succeeded());
+        assert!(!latch.succeeded());
+        assert!(latch.failed());
     }
 
     #[test]

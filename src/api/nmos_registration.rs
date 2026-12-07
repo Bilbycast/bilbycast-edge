@@ -14,7 +14,10 @@
 //! Resource UUIDs are deterministic UUID v5 values rooted at the persisted
 //! `node_id` (see [`crate::api::nmos`]) — re-POSTing the same set updates the
 //! registry record in place, with `version` advanced only when the live
-//! `AppConfig` actually changes.
+//! `AppConfig` actually changes. A change to the node resource alone — an
+//! address the API listens on coming or going — re-POSTs the node alone, so
+//! the registry's senders and receivers keep their versions and a
+//! controller watching them sees no change.
 //!
 //! The task is the single registration-driven contact with the registry; the
 //! IS-04 GET endpoints on this node continue to serve directly via Axum and
@@ -33,7 +36,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::listen::{AdvertisedApi, ApiListen};
+use crate::api::listen::AdvertisedApi;
 use crate::api::nmos;
 use crate::config::models::{AppConfig, NmosRegistrationConfig};
 use crate::manager::events::EventSender;
@@ -55,9 +58,11 @@ fn client(timeout: Duration) -> reqwest::Client {
         .clone()
 }
 
-/// Resource snapshot used for change detection. Hashed once per heartbeat tick;
-/// when the hash differs from the last successfully-registered hash, the client
-/// re-POSTs every resource with a fresh `version` stamp.
+/// Resource snapshot used for change detection. Hashed once per heartbeat tick
+/// and compared with what the registry last accepted
+/// ([`Snapshot::changed_since`]): a changed node alone is re-POSTed alone,
+/// any other change re-POSTs every resource, each with a fresh `version`
+/// stamp.
 struct Snapshot {
     node_id: String,
     node: serde_json::Value,
@@ -66,9 +71,29 @@ struct Snapshot {
     flows: Vec<serde_json::Value>,
     senders: Vec<serde_json::Value>,
     receivers: Vec<serde_json::Value>,
-    /// Hash of the (versionless) JSON content. Stable across calls when the
-    /// underlying config has not changed.
-    content_hash: u64,
+    /// Hashes of the (versionless) JSON content. Stable across calls when
+    /// the underlying config and the API's addresses have not changed.
+    hashes: Hashes,
+}
+
+/// Hashes of a snapshot's versionless content: the node resource, which
+/// names the API's addresses, and every other resource, which do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hashes {
+    node: u64,
+    rest: u64,
+}
+
+/// What a tick has to POST to the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Changed {
+    /// Nothing: the registry holds this set.
+    Nothing,
+    /// The node resource alone: an address the API listens on came or went.
+    Node,
+    /// Every resource: the first registration, a re-registration after the
+    /// registry dropped the node, or a change to anything but the node.
+    All,
 }
 
 impl Snapshot {
@@ -90,6 +115,9 @@ impl Snapshot {
 
         let mut hasher = DefaultHasher::new();
         node.to_string().hash(&mut hasher);
+        let node_hash = hasher.finish();
+
+        let mut hasher = DefaultHasher::new();
         device.to_string().hash(&mut hasher);
         for v in &sources {
             v.to_string().hash(&mut hasher);
@@ -103,7 +131,7 @@ impl Snapshot {
         for v in &receivers {
             v.to_string().hash(&mut hasher);
         }
-        let content_hash = hasher.finish();
+        let rest_hash = hasher.finish();
 
         Snapshot {
             node_id,
@@ -113,7 +141,22 @@ impl Snapshot {
             flows,
             senders,
             receivers,
-            content_hash,
+            hashes: Hashes {
+                node: node_hash,
+                rest: rest_hash,
+            },
+        }
+    }
+
+    /// What has to be POSTed for the registry, which last accepted
+    /// `registered` (`None`: nothing yet, or it has dropped the node), to
+    /// hold this snapshot.
+    fn changed_since(&self, registered: Option<Hashes>) -> Changed {
+        match registered {
+            None => Changed::All,
+            Some(was) if was.rest != self.hashes.rest => Changed::All,
+            Some(was) if was.node != self.hashes.node => Changed::Node,
+            Some(_) => Changed::Nothing,
         }
     }
 
@@ -146,13 +189,16 @@ impl Snapshot {
 }
 
 /// Public entry point — spawned once from `main.rs` after the manager-client
-/// setup. `api` is the API server's listeners, whose addresses the node
-/// resource names, looked up on the host's interfaces at every tick so a
-/// change of address re-registers the node. Returns when `cancel` fires.
+/// setup. `advertise` gives the addresses the node resource names for the
+/// API, and is called at every tick, so that a change of address re-POSTs
+/// the node: `main.rs` passes the API server's listeners' own
+/// [`ApiListen::advertised`](crate::api::listen::ApiListen::advertised),
+/// which looks them up on the host's interfaces.
+/// Returns when `cancel` fires.
 pub async fn run(
     config: Arc<RwLock<AppConfig>>,
     reg_cfg: NmosRegistrationConfig,
-    api: Arc<ApiListen>,
+    advertise: impl Fn() -> AdvertisedApi + Send,
     events: EventSender,
     cancel: CancellationToken,
 ) {
@@ -169,40 +215,56 @@ pub async fn run(
         heartbeat.as_secs()
     );
 
-    // State: last successfully-registered content hash, and the node id of
-    // that registration (so we know which id to DELETE on shutdown).
-    let mut last_registered_hash: Option<u64> = None;
+    // State: the hashes of the set the registry last accepted, and the node
+    // id of that registration (so we know which id to DELETE on shutdown).
+    let mut registered: Option<Hashes> = None;
     let mut last_node_id: Option<String> = None;
     let mut backoff = Duration::from_secs(1);
     const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
     loop {
-        // Build a snapshot of the current config.
-        let advertised = api.advertised();
+        // Build a snapshot of the current config and of the API's addresses
+        // as they are now.
+        let advertised = advertise();
         let mut snapshot = {
             let cfg = config.read().await;
             Snapshot::build(&cfg, &advertised)
         };
 
-        let needs_registration = match last_registered_hash {
-            Some(prev) => prev != snapshot.content_hash,
-            None => true,
-        };
-
-        if needs_registration {
+        let changed = snapshot.changed_since(registered);
+        if changed != Changed::Nothing {
             let version = nmos::fresh_version();
-            snapshot.stamp_version(&version);
-            match post_all(&http, &registry_base, &api_version, bearer.as_deref(), &snapshot).await
-            {
+            let posted = if changed == Changed::Node {
+                Snapshot::set_version(&mut snapshot.node, &version);
+                post_resource(
+                    &http,
+                    &registry_base,
+                    &api_version,
+                    bearer.as_deref(),
+                    "node",
+                    &snapshot.node,
+                )
+                .await
+            } else {
+                snapshot.stamp_version(&version);
+                post_all(&http, &registry_base, &api_version, bearer.as_deref(), &snapshot).await
+            };
+            match posted {
                 Ok(()) => {
-                    let first_time = last_registered_hash.is_none();
-                    last_registered_hash = Some(snapshot.content_hash);
+                    let first_time = registered.is_none();
+                    registered = Some(snapshot.hashes);
                     last_node_id = Some(snapshot.node_id.clone());
                     backoff = Duration::from_secs(1);
                     if first_time {
                         events.emit_nmos_registered(&registry_base, &snapshot.node_id);
                         tracing::info!(
                             "NMOS registration: posted node {} to {registry_base}",
+                            snapshot.node_id
+                        );
+                    } else if changed == Changed::Node {
+                        tracing::debug!(
+                            "NMOS registration: refreshed the node resource of node {} \
+                             (its API addresses changed)",
                             snapshot.node_id
                         );
                     } else {
@@ -241,7 +303,7 @@ pub async fn run(
 
         // Heartbeat phase — only fires when we have a successful registration
         // to refresh.
-        if last_registered_hash.is_some() {
+        if registered.is_some() {
             match heartbeat_once(
                 &http,
                 &registry_base,
@@ -259,7 +321,7 @@ pub async fn run(
                     tracing::info!(
                         "NMOS heartbeat: registry returned HTTP {status} — re-registering on next tick"
                     );
-                    last_registered_hash = None;
+                    registered = None;
                 }
                 Err(HeartbeatError::Network(err)) => {
                     events.emit_nmos_registry_unreachable(&registry_base, &err);
@@ -426,6 +488,7 @@ async fn heartbeat_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::listen::ApiListen;
     use crate::config::models::AppConfig;
 
     fn min_config_with_one_flow() -> AppConfig {
@@ -463,7 +526,8 @@ mod tests {
         let cfg = min_config_with_one_flow();
         let s1 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
         let s2 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
-        assert_eq!(s1.content_hash, s2.content_hash);
+        assert_eq!(s1.hashes, s2.hashes);
+        assert_eq!(s2.changed_since(Some(s1.hashes)), Changed::Nothing);
     }
 
     #[test]
@@ -491,7 +555,8 @@ mod tests {
         }));
         let cfg2: AppConfig = serde_json::from_value(bigger).unwrap();
         let s2 = Snapshot::build(&cfg2, &api(&["10.0.0.1"], 8080, false));
-        assert_ne!(s1.content_hash, s2.content_hash);
+        assert_ne!(s1.hashes.rest, s2.hashes.rest);
+        assert_eq!(s2.changed_since(Some(s1.hashes)), Changed::All);
     }
 
     #[test]
@@ -501,9 +566,9 @@ mod tests {
         let mut s2 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
         s1.stamp_version("100:0");
         s2.stamp_version("999:42");
-        // The recorded content_hash was taken before stamping and must not
-        // be perturbed by version differences.
-        assert_eq!(s1.content_hash, s2.content_hash);
+        // The recorded hashes were taken before stamping and must not be
+        // perturbed by version differences.
+        assert_eq!(s1.hashes, s2.hashes);
         assert_eq!(s1.node["version"], "100:0");
         assert_eq!(s2.node["version"], "999:42");
     }
@@ -562,18 +627,187 @@ mod tests {
         );
     }
 
-    /// A change of the advertised addresses is a change of the resource
-    /// set, so the next tick re-registers the node.
+    /// A change of the advertised addresses is a change of the node
+    /// resource alone, so the next tick re-POSTs the node and nothing else.
     #[test]
     fn snapshot_hash_changes_when_an_address_does() {
         let cfg = min_config_with_one_flow();
         let s1 = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
         let s2 = Snapshot::build(&cfg, &api(&["10.0.0.2"], 8080, false));
-        assert_ne!(s1.content_hash, s2.content_hash);
+        assert_ne!(s1.hashes.node, s2.hashes.node);
+        assert_eq!(s1.hashes.rest, s2.hashes.rest);
+        assert_eq!(s2.changed_since(Some(s1.hashes)), Changed::Node);
+    }
+
+    /// Nothing registered yet (or a registry that dropped the node) takes
+    /// the whole set, as does any change past the node, the node's own
+    /// included.
+    #[test]
+    fn changed_since_posts_the_node_alone_only_when_it_alone_changed() {
+        let cfg = min_config_with_one_flow();
+        let s = Snapshot::build(&cfg, &api(&["10.0.0.1"], 8080, false));
+        let Hashes { node, rest } = s.hashes;
+        assert_eq!(s.changed_since(None), Changed::All);
+        assert_eq!(s.changed_since(Some(s.hashes)), Changed::Nothing);
+        let other_node = Hashes { node: node ^ 1, rest };
+        assert_eq!(s.changed_since(Some(other_node)), Changed::Node);
+        let other_rest = Hashes { node, rest: rest ^ 1 };
+        assert_eq!(s.changed_since(Some(other_rest)), Changed::All);
+        let both = Hashes { node: node ^ 1, rest: rest ^ 1 };
+        assert_eq!(s.changed_since(Some(both)), Changed::All);
+    }
+
+    /// What a fake registry has been sent: `{"post": body}` per resource
+    /// POST, `{"heartbeat": node_id}` per heartbeat and `{"delete": node_id}`
+    /// per DELETE, in order.
+    type RegistryLog = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// A registry answering the registration API on 127.0.0.1, recording
+    /// what it is sent; its base URL and its server task.
+    async fn fake_registry(log: RegistryLog) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use axum::routing::{delete, post};
+
+        let record = |log: &RegistryLog, entry: serde_json::Value| {
+            log.lock().unwrap().push(entry);
+        };
+        let app = axum::Router::new()
+            .route(
+                "/x-nmos/registration/v1.3/resource",
+                post({
+                    let log = log.clone();
+                    move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        record(&log, serde_json::json!({ "post": body }));
+                        StatusCode::CREATED
+                    }
+                }),
+            )
+            .route(
+                "/x-nmos/registration/v1.3/health/nodes/{id}",
+                post({
+                    let log = log.clone();
+                    move |Path(id): Path<String>| async move {
+                        record(&log, serde_json::json!({ "heartbeat": id }));
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/x-nmos/registration/v1.3/resource/nodes/{id}",
+                delete(move |Path(id): Path<String>| async move {
+                    record(&log, serde_json::json!({ "delete": id }));
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, server)
+    }
+
+    /// The log once `done` holds of it, within 10 s.
+    async fn wait_for(
+        log: &RegistryLog,
+        what: &str,
+        done: impl Fn(&[serde_json::Value]) -> bool,
+    ) -> Vec<serde_json::Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = log.lock().unwrap().clone();
+            if done(&seen) {
+                return seen;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no {what}: {seen:#?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The run loop looks the API's addresses up again at every tick, and
+    /// an address that changes re-POSTs the node resource alone, with a new
+    /// version: the registry's other resources keep theirs, so a controller
+    /// watching its senders and receivers sees nothing change.
+    #[tokio::test]
+    async fn an_address_change_re_posts_the_node_alone() {
+        let log = RegistryLog::default();
+        let (registry_url, server) = fake_registry(log.clone()).await;
+        let address = Arc::new(std::sync::Mutex::new("10.0.0.1"));
+        let advertise = {
+            let address = address.clone();
+            move || api(&[*address.lock().unwrap()], 8080, false)
+        };
+        let reg_cfg = NmosRegistrationConfig {
+            enabled: true,
+            registry_url,
+            api_version: "v1.3".into(),
+            heartbeat_interval_secs: 1,
+            request_timeout_secs: 5,
+            bearer_token: None,
+        };
+        let (events, _events_rx) = crate::manager::events::event_channel();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run(
+            Arc::new(RwLock::new(min_config_with_one_flow())),
+            reg_cfg,
+            advertise,
+            events,
+            cancel.clone(),
+        ));
+
+        // The first tick registers the whole set, then heartbeats.
+        let first = wait_for(&log, "first heartbeat", |log| {
+            log.iter().any(|e| e.get("heartbeat").is_some())
+        })
+        .await;
+        let types: Vec<&str> = first
+            .iter()
+            .filter_map(|e| e["post"]["type"].as_str())
+            .collect();
+        assert_eq!(types, ["node", "device", "source", "flow", "sender", "receiver"]);
+        let node = &first[0]["post"]["data"];
+        assert_eq!(node["href"], "http://10.0.0.1:8080/x-nmos/node/v1.3/");
+
+        // The API's address changes: a later tick re-POSTs the node, and
+        // its heartbeat follows whatever else that tick POSTed.
+        *address.lock().unwrap() = "10.0.0.2";
+        let later = wait_for(&log, "node re-POSTed with the new address", |log| {
+            log.iter()
+                .position(|e| {
+                    e["post"]["data"]["href"] == "http://10.0.0.2:8080/x-nmos/node/v1.3/"
+                })
+                .is_some_and(|at| log[at..].iter().any(|e| e.get("heartbeat").is_some()))
+        })
+        .await;
+        let first_heartbeat = later
+            .iter()
+            .position(|e| e.get("heartbeat").is_some())
+            .unwrap();
+        let reposted: Vec<&serde_json::Value> = later[first_heartbeat..]
+            .iter()
+            .filter_map(|e| e.get("post"))
+            .collect();
+        assert_eq!(reposted.len(), 1, "only the node is re-POSTed: {reposted:#?}");
+        assert_eq!(reposted[0]["type"], "node");
+        assert_eq!(reposted[0]["data"]["id"], node["id"]);
+        assert_eq!(
+            reposted[0]["data"]["api"]["endpoints"],
+            serde_json::json!([{ "host": "10.0.0.2", "port": 8080, "protocol": "http" }])
+        );
+        assert_ne!(reposted[0]["data"]["version"], node["version"]);
+
+        // On shutdown the node is DELETEd.
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(
+            log.lock().unwrap().last().unwrap(),
+            &serde_json::json!({ "delete": node["id"] })
+        );
+        server.abort();
     }
 
     /// What a node whose API is bound to `bind` on `port` advertises.
     fn api(bind: &[&str], port: u16, https: bool) -> AdvertisedApi {
+
         ApiListen {
             ips: bind.iter().map(|ip| ip.parse().unwrap()).collect(),
             port,

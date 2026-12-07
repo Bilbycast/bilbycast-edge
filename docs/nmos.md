@@ -100,11 +100,13 @@ only a bind to loopback alone, such as the default `127.0.0.1` and
 IPv4 then IPv6, comes first when it is among them, and `href` names the
 first entry (an IPv6 address in brackets). Unlike the mDNS record below,
 the endpoints take in addresses on point-to-point links, since a
-controller can reach the API across a VPN; and should the host's
-interfaces not be listable, a wildcard bind names its family's loopback
-address. The addresses are looked up on the host each time: on every
-`GET /self`, and at every registration heartbeat, where a change of
-address re-registers the node.
+controller can reach the API across a VPN. Should the host's interfaces
+not be listable (a failed `getifaddrs`, warned of once until a listing
+succeeds again), a wildcard bind names the source address of its
+family's default route, which it serves, and without one its family's
+loopback address. The addresses are looked up on the host each time: on
+every `GET /self`, and at every registration heartbeat, where a change
+of address re-POSTs the node resource.
 
 The listeners are never rebound, so a change to the `server` block (a
 manager push, `PUT /api/v1/config`, the setup wizard) lands on the next
@@ -247,11 +249,15 @@ Configuration (in `config.json`):
   [Where the node says its API is](#where-the-node-says-its-api-is)),
   looked up again at every tick.
 - **Change detection** — the task hashes the (versionless) resource set
-  on every heartbeat tick. When the hash differs from the
-  last-registered hash, every resource is re-POSTed with a fresh
-  `version` stamp; otherwise only the heartbeat is sent. A typical
-  busy edge re-POSTs only when an operator adds / removes / edits a
-  flow, or an address the API listens on comes or goes.
+  on every heartbeat tick, the node resource apart from the rest. When
+  anything but the node differs from what was last registered, every
+  resource is re-POSTed with a fresh `version` stamp; when the node
+  alone differs — an address the API listens on came or went — the
+  node alone is re-POSTed with a fresh `version`, and the device,
+  sources, flows, senders and receivers keep theirs, so a controller
+  watching them sees no change; otherwise only the heartbeat is sent. A
+  typical busy edge re-POSTs only when an operator adds / removes /
+  edits a flow, or an address the API listens on comes or goes.
 - **Heartbeat** — POSTs to
   `<registry>/x-nmos/registration/v1.3/health/nodes/{node_id}` every
   `heartbeat_interval_secs`. A non-2xx response (typically `404`

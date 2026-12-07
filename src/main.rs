@@ -1247,7 +1247,14 @@ async fn real_main() -> anyhow::Result<()> {
         let cancel = shutdown_token.clone();
         let api = api_listen.clone();
         tokio::spawn(async move {
-            api::nmos_registration::run(cfg_handle, reg_cfg, api, events, cancel).await;
+            api::nmos_registration::run(
+                cfg_handle,
+                reg_cfg,
+                move || api.advertised(),
+                events,
+                cancel,
+            )
+            .await;
         });
     }
 
