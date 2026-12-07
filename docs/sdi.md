@@ -516,21 +516,35 @@ anything thinner, the edge sends no `signal_locked` and sets
 unknown*. The card name cannot tell the two apart — the Quad 2 enumerates as
 `DeckLink Quad (n)` as well — so the test is the record, and it errs towards
 unknown on any card whose idle record has not been seen: an unknown sends nobody
-to the rack, a false "no signal" does. A port held open (by this edge or by
-another process), a port whose busy state the card does not report, and a
-`true` are all passed through as the card gives them. Open the port in an
-enabled flow to get an answer. The rule is `engine::decklink::idle_signal`.
+to the rack, a false "no signal" does. The reason is therefore inferred from
+what the record leaves out, not measured: the manager's wording ("this card only
+reports signal while the input is running in a flow") is true of the original
+Quad, and a card not yet seen that does report idle ports but leaves out any one
+of those three fields reads *Signal unknown* too, losing its idle "no signal"
+until a capture opens the port. A port held open (by this edge or by another
+process), a port whose busy state the card does not report, and a `true` are
+all passed through as the card gives them. The card answers once the input runs
+in an enabled flow — but a capture opened before its source is patched keeps
+smeared thumbnails until it is restarted
+([#169](https://github.com/Bilbycast/bilbycast-edge/issues/169)), so restart
+such a flow once its source arrives. The rule is
+`engine::decklink::idle_signal`.
 
 `bilby-voyager`'s Quad 2 in its `2dhd` profile was commissioned on the same
 assumption ([#169](https://github.com/Bilbycast/bilbycast-edge/issues/169)),
 and [#175](https://github.com/Bilbycast/bilbycast-edge/issues/175) suspects
 the behaviour depends on whether the sub-device is active in the current
-profile rather than on the card model. **Not verified on hardware**: which
-record voyager's idle ports give in that profile (a full one there would still
-show an idle port's `false` as "no signal"), and the original Quad's idle
-record beyond what #170 reported. The rule is unit-tested against those two
-records, the original Quad's as #170 describes it and `bilby-z440`'s as its
-health reported it.
+profile rather than on the card model. That card is where the 2026-10-21
+report behind
+[bilbycast-manager#118](https://github.com/Bilbycast/bilbycast-manager/issues/118)
+came from — six idle inputs on `DeckLink Quad (1)` to `(6)` reading "no
+signal" with live sources patched — so whether this rule reaches that report
+depends on the record those idle ports give. **Not
+verified on hardware**: which record voyager's idle ports give in that profile
+(a full one there would still show an idle port's `false` as "no signal"), and
+the original Quad's idle record beyond what #170 reported. The rule is
+unit-tested against those two records, the original Quad's as #170 describes it
+and `bilby-z440`'s as its health reported it.
 
 **Capability** — `sdi-decklink` on `HealthPayload.capabilities`, advertised
 only while the boot probe reached the SDK **and** `sdi_devices` holds at least

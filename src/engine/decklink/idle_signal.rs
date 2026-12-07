@@ -32,8 +32,10 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum SignalStatusUnavailable {
     /// No process holds the port, and the card's record for it is thinner than
-    /// one that can say "no signal": the card reports signal only while a
-    /// capture has the port open.
+    /// one verified to say "no signal". Inferred from what the record leaves
+    /// out, not measured: true of the original Quad, which reports signal only
+    /// while a capture has the port open, and assumed of any card not yet seen
+    /// that leaves a field out.
     IdlePort,
 }
 

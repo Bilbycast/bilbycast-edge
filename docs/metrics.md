@@ -869,9 +869,11 @@ sends no `signal_locked` and `signal_status_unavailable: "idle_port"`,
 which the manager shows as *Signal unknown*. The card's name cannot tell
 the two cards apart — both enumerate as `DeckLink Quad (n)`. A busy port,
 a port whose busy state the card does not report, and a `true` pass
-through as given (`engine::decklink::idle_signal`). Not verified on
-hardware beyond the two records the unit tests carry; see
-[`sdi.md`](sdi.md) for what is not.
+through as given (`engine::decklink::idle_signal`). The reason is
+inferred from what the record leaves out, not measured, so a card not
+yet seen that reports idle ports but leaves out any one of the three
+fields reads unknown too. Not verified on hardware beyond the two
+records the unit tests carry; see [`sdi.md`](sdi.md) for what is not.
 
 ### Capability
 
