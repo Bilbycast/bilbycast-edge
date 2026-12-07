@@ -1530,9 +1530,13 @@ way back (`transport: "udp"` through NAT or a firewall), or RTP whose payload
 type differs from the SDP's `rtpmap` with no `ssrc` in the SETUP reply, which
 the client drops — and one that stops sending while it keeps the session
 open. The RTSP client's own keepalives catch only a camera that stops
-answering. The watchdog is per session, not per stream: a session whose
-video stops while its audio still arrives, or the reverse, carries on. Such a camera is reported once per episode, not once per attempt:
-one Warning `rtsp` event `rtsp_no_media` (`details.media_received` says
+answering. A frame counts once it has reached the input, so an input kept
+busy past `timeout_secs` — an ingress transcode opening its encoder on the
+first IDR — does not give up a session whose frames are waiting for it. The
+watchdog is per session, not per stream: a session whose video stops while
+its audio still arrives, or the reverse, carries on. Such a camera is
+reported once per episode, not once per attempt: one Warning `rtsp` event
+`rtsp_no_media` (`details.media_received` says
 whether the session had delivered any frame), and the attempts after it are
 not reported until a session delivers a frame, which raises Info
 `rtsp_media_restored` — see [events-and-alarms.md](events-and-alarms.md#rtsp-rtsp).

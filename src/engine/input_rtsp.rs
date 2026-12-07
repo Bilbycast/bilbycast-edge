@@ -269,7 +269,7 @@ impl LinkEvents<'_> {
         };
         let silent_secs = since.elapsed().as_secs();
         let message = format!(
-            "RTSP input '{}': media from {} resumed after {silent_secs}s without",
+            "RTSP input '{}': media from {} resumed after {silent_secs}s without video or audio",
             self.input_id, self.shown
         );
         tracing::info!("{message}");
@@ -415,22 +415,18 @@ async fn run_rtsp_session(
 
     // Receive loop
     let ended: anyhow::Result<()> = loop {
-        let item = tokio::select! {
-            _ = cancel.cancelled() => break Ok(()),
-            () = &mut watchdog => {
+        let item = match next_or_due(cancel, &mut demuxed, watchdog.as_mut()).await {
+            Next::Cancelled => break Ok(()),
+            Next::Item(Some(Ok(item))) => item,
+            Next::Item(Some(Err(e))) => break Err(e.into()),
+            Next::Item(None) => break Err(anyhow::anyhow!("RTSP stream ended")),
+            Next::Due => {
                 let due = last_frame + budget;
                 if due > tokio::time::Instant::now() {
                     watchdog.as_mut().reset(due);
                     continue;
                 }
                 break Err(NoMedia { timeout_secs: config.timeout_secs, since: last_frame, had_media }.into());
-            }
-            item = demuxed.next() => {
-                match item {
-                    Some(Ok(item)) => item,
-                    Some(Err(e)) => break Err(e.into()),
-                    None => break Err(anyhow::anyhow!("RTSP stream ended")),
-                }
             }
         };
         if matches!(item, CodecItem::VideoFrame(_) | CodecItem::AudioFrame(_)) {
@@ -525,6 +521,37 @@ async fn run_rtsp_session(
     };
     *carried_cc = Some(ts_muxer.current_cc());
     ended
+}
+
+/// What the receive loop of [`run_rtsp_session`] takes next.
+enum Next<T> {
+    Cancelled,
+    /// The stream's next item, `None` when it ended.
+    Item(Option<T>),
+    /// The receive watchdog's deadline passed with no item ready.
+    Due,
+}
+
+/// The receive loop's next step: cancelled, the stream's next item, or the
+/// watchdog's deadline — in that order when more than one is ready
+/// (`biased`). An item already received is taken before the watchdog is
+/// judged, so it measures the camera's silence and not the loop's. An
+/// iteration can outlast `timeout_secs` — the ingress transcode runs
+/// inline (`block_in_place`), an encoder's open on the first IDR included
+/// — and then the passed deadline and the frames queued behind it are
+/// ready together: picked at random, the watchdog could be taken and end
+/// a healthy session.
+async fn next_or_due<S: futures_util::Stream + Unpin>(
+    cancel: &CancellationToken,
+    items: &mut S,
+    watchdog: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> Next<S::Item> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Next::Cancelled,
+        item = items.next() => Next::Item(item),
+        () = watchdog => Next::Due,
+    }
 }
 
 /// Connect, DESCRIBE, then SETUP and PLAY every H.264 / H.265 / AAC stream
@@ -1233,7 +1260,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum AfterPlay {
         /// Send this many access units — an IDR, then non-IDR slices — at
-        /// once, and hang up.
+        /// once, and hang up. `0` hangs up straight after PLAY.
         Frames(u16),
         /// Send this many, one every 40 ms, then no media the client keeps —
         /// an RTCP sender report every 200 ms, and between them RTP of a
@@ -1389,26 +1416,52 @@ mod tests {
     /// Run an input against a [`camera`] serving `sessions` sessions of
     /// five frames each, until it has reported the last hang-up.
     async fn run_against_camera(rtsp_url: impl Fn(std::net::SocketAddr) -> String, sessions: usize) -> CameraRun {
-        run_against_playing_camera(rtsp_url, 5, vec![AfterPlay::Frames(5); sessions]).await
+        run_against_playing_camera(rtsp_url, 5, vec![AfterPlay::Frames(5); sessions], 0).await
     }
 
     /// Run an input with `timeout_secs` against a [`camera`] serving
-    /// `plays`, the last of them [`AfterPlay::Frames`], until it
-    /// has reported as many hang-ups as `plays` holds of those.
+    /// `plays`, the last of them [`AfterPlay::Frames`], until it has
+    /// reported as many hang-ups as `plays` holds of those that send a
+    /// frame. One that sends none (`Frames(0)`) raises its hang-up only
+    /// outside a no-media episode, so it is not counted: use one inside an
+    /// episode only.
+    ///
+    /// `stalls` times, once the input has published its first packet, the
+    /// input's runtime is blocked for `timeout_secs` + 200 ms, 100 ms
+    /// apart, as an ingress transcode's inline work can block its loop. The
+    /// camera runs on a thread and runtime of its own, so it sends on
+    /// meanwhile.
     async fn run_against_playing_camera(
         rtsp_url: impl Fn(std::net::SocketAddr) -> String,
         timeout_secs: u64,
         plays: Vec<AfterPlay>,
+        stalls: u32,
     ) -> CameraRun {
-        let hang_ups = plays.iter().filter(|p| matches!(p, AfterPlay::Frames(_))).count();
-        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_ups = plays.iter().filter(|p| matches!(p, AfterPlay::Frames(n) if *n > 0)).count();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
         let cfg = config(serde_json::json!({
             "rtsp_url": rtsp_url(server.local_addr().unwrap()),
             "timeout_secs": timeout_secs,
             "reconnect_delay_secs": 1
         }));
-        let camera = tokio::spawn(camera(server, plays));
+        let (served, camera_done) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let requests = runtime.block_on(async { camera(tokio::net::TcpListener::from_std(server).unwrap(), plays).await });
+            let _ = served.send(requests);
+        });
         let (tx, mut rx) = broadcast::channel(1024);
+        let mut published = tx.subscribe();
+        let stall = tokio::spawn(async move {
+            if stalls > 0 {
+                let _ = published.recv().await;
+            }
+            for _ in 0..stalls {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                std::thread::sleep(std::time::Duration::from_millis(timeout_secs * 1_000 + 200));
+            }
+        });
         let stats = Arc::new(FlowStatsAccumulator::new("f".into(), "flow".into(), "rtsp".into()));
         let cancel = CancellationToken::new();
         let (events, mut raised) = crate::manager::events::event_channel();
@@ -1421,17 +1474,20 @@ mod tests {
             events.iter().filter(|e| e.message.starts_with("RTSP input disconnected")).count()
         };
         while hung_up(&events) < hang_ups {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(10), raised.recv())
+            let event = tokio::time::timeout(std::time::Duration::from_secs(20), raised.recv())
                 .await
                 .unwrap_or_else(|_| panic!("the input reports each hang-up; it raised {events:?}"))
                 .expect("the event channel stays open");
             events.push(event);
             arrived.push(tokio::time::Instant::now());
         }
-        let requests = tokio::time::timeout(std::time::Duration::from_secs(10), camera)
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(10), camera_done)
             .await
             .expect("the camera served every session")
-            .unwrap();
+            .expect("the camera ran to the end");
+        // A session given up early has its hang-up reported mid-stall.
+        let stalled = std::time::Duration::from_secs(u64::from(stalls) * (timeout_secs + 1) + 2);
+        tokio::time::timeout(stalled, stall).await.expect("the stalls end").unwrap();
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(2), input).await.expect("a cancel ends the input").unwrap();
         for event in std::iter::from_fn(|| raised.try_recv().ok()) {
@@ -1458,7 +1514,7 @@ mod tests {
     #[tokio::test]
     async fn a_camera_that_plays_and_sends_no_media_is_retried_and_reported_once() {
         let plays = vec![AfterPlay::ThenSilent(0), AfterPlay::ThenSilent(0), AfterPlay::Frames(5)];
-        let run = run_against_playing_camera(|addr| format!("rtsp://admin:s3cret@{addr}/live"), 1, plays).await;
+        let run = run_against_playing_camera(|addr| format!("rtsp://admin:s3cret@{addr}/live"), 1, plays, 0).await;
         let describes = run.requests.iter().filter(|r| r.starts_with("DESCRIBE")).count();
         assert_eq!(describes, 3, "each silent session given up and retried: {:?}", run.requests);
         assert_eq!(run.video_pes(), 5, "the third session's five frames published");
@@ -1490,6 +1546,10 @@ mod tests {
         let details = restored.details.as_ref().unwrap();
         assert_eq!(details["error_code"], "rtsp_media_restored");
         assert_eq!(details["url"], shown.as_str());
+        assert_eq!(
+            restored.message,
+            format!("RTSP input 'in': media from {shown} resumed after {}s without video or audio", details["silent_secs"]),
+        );
         // From the first session's PLAY: two silent sessions of 1 s and two
         // 1 s back-offs.
         assert!(details["silent_secs"].as_u64().unwrap() >= 4, "{details}");
@@ -1508,7 +1568,7 @@ mod tests {
     #[tokio::test]
     async fn frames_hold_the_receive_watchdog_off_until_they_stop() {
         let plays = vec![AfterPlay::ThenSilent(60), AfterPlay::Frames(5)];
-        let run = run_against_playing_camera(|addr| format!("rtsp://{addr}/live"), 1, plays).await;
+        let run = run_against_playing_camera(|addr| format!("rtsp://{addr}/live"), 1, plays, 0).await;
         let describes = run.requests.iter().filter(|r| r.starts_with("DESCRIBE")).count();
         assert_eq!(describes, 2, "{:?}", run.requests);
         assert_eq!(run.video_pes(), 65, "all 60 frames of the first session and 5 of the second");
@@ -1532,6 +1592,106 @@ mod tests {
         assert!(played >= std::time::Duration::from_millis(3_000), "given up {played:?} after PLAY");
         assert_eq!(restored.details.as_ref().unwrap()["error_code"], "rtsp_media_restored");
         assert!(lost.message.starts_with("RTSP input disconnected"), "{said:#?}");
+    }
+
+    /// The receive loop takes what is ready in order: a cancel, then an
+    /// item, and the watchdog's deadline only when neither is. With the
+    /// deadline long passed and items ready, every call takes an item;
+    /// picked at random, the deadline was taken one call in three.
+    #[tokio::test]
+    async fn a_ready_item_is_taken_before_a_passed_deadline() {
+        let cancel = CancellationToken::new();
+        let watchdog = tokio::time::sleep(std::time::Duration::ZERO);
+        tokio::pin!(watchdog);
+        (&mut watchdog).await;
+        let mut items = futures_util::stream::iter(0..100);
+        for want in 0..100 {
+            let next = next_or_due(&cancel, &mut items, watchdog.as_mut()).await;
+            assert!(matches!(next, Next::Item(Some(got)) if got == want), "call {want} did not take the ready item");
+        }
+        let ended = next_or_due(&cancel, &mut items, watchdog.as_mut()).await;
+        assert!(matches!(ended, Next::Item(None)), "the stream's end is taken before the deadline");
+        let mut silent = futures_util::stream::pending::<i32>();
+        assert!(matches!(next_or_due(&cancel, &mut silent, watchdog.as_mut()).await, Next::Due));
+        cancel.cancel();
+        let cancelled = next_or_due(&cancel, &mut items, watchdog.as_mut()).await;
+        assert!(matches!(cancelled, Next::Cancelled), "a cancel is taken before the stream's end");
+    }
+
+    /// The watchdog judges the camera's silence, not the input loop's: a
+    /// frame already received is taken before the watchdog is. Six times
+    /// the input's runtime is blocked past `timeout_secs` while the camera
+    /// sends on — as an ingress transcode's inline work, an encoder's open
+    /// on the first IDR, can block the loop — so the passed deadline and
+    /// the frames queued behind it are ready together. Picked at random,
+    /// the watchdog could win and end a healthy session as `rtsp_no_media`,
+    /// losing the frames still to come; the session now ends only once the
+    /// camera stops, `timeout_secs` after its last frame.
+    #[tokio::test]
+    async fn frames_queued_behind_a_stalled_loop_hold_the_watchdog_off() {
+        // 230 frames 40 ms apart: 9.2 s, past six stalls of 1.2 s 100 ms apart.
+        let plays = vec![AfterPlay::ThenSilent(230), AfterPlay::Frames(5)];
+        let run = run_against_playing_camera(|addr| format!("rtsp://{addr}/live"), 1, plays, 6).await;
+        let describes = run.requests.iter().filter(|r| r.starts_with("DESCRIBE")).count();
+        assert_eq!(describes, 2, "{:?}", run.requests);
+        assert_eq!(run.video_pes(), 235, "every frame of the stalled session and 5 of the next");
+
+        let said: Vec<_> = run.events.iter().map(|e| (e.severity, e.message.as_str())).collect();
+        assert_eq!(run.events.len(), 4, "{said:#?}");
+        let [connected, no_media, restored, lost] = &run.events[..] else { unreachable!() };
+        assert!(connected.message.starts_with("RTSP connected to "), "{said:#?}");
+        let details = no_media.details.as_ref().unwrap();
+        assert_eq!((details["error_code"].as_str(), details["media_received"].as_bool()), (Some("rtsp_no_media"), Some(true)));
+        // The last of 230 frames 40 ms apart, then `timeout_secs`.
+        let played = run.arrived[1] - run.arrived[0];
+        assert!(played >= std::time::Duration::from_secs(9), "given up {played:?} after PLAY, while the camera sent");
+        assert_eq!(restored.details.as_ref().unwrap()["error_code"], "rtsp_media_restored");
+        assert!(lost.message.starts_with("RTSP input disconnected"), "{said:#?}");
+    }
+
+    /// A no-media episode ends when the media returns: a camera that goes
+    /// silent again later raises a second `rtsp_no_media`, and each return
+    /// one `rtsp_media_restored`, with nothing for the sessions between. A
+    /// session inside an episode that ends some other way — hung up
+    /// straight after PLAY — raises nothing either. Left open by the first
+    /// return, the episode would swallow the second silence and every later
+    /// `RTSP connected` for good.
+    #[tokio::test]
+    async fn a_camera_that_goes_silent_again_is_reported_again() {
+        let plays = vec![AfterPlay::ThenSilent(0), AfterPlay::Frames(0), AfterPlay::ThenSilent(5), AfterPlay::Frames(5)];
+        let run = run_against_playing_camera(|addr| format!("rtsp://{addr}/live"), 1, plays, 0).await;
+        let played = run.requests.iter().filter(|r| r.starts_with("PLAY")).count();
+        assert_eq!(played, 4, "{:?}", run.requests);
+        assert_eq!(run.video_pes(), 10, "the five frames of the third and fourth sessions");
+
+        let said: Vec<_> = run.events.iter().map(|e| (e.severity, e.message.as_str())).collect();
+        let raised: Vec<_> = run
+            .events
+            .iter()
+            .map(|e| {
+                let details = e.details.as_ref().unwrap();
+                (e.severity, details["error_code"].as_str(), details["media_received"].as_bool())
+            })
+            .collect();
+        assert_eq!(
+            raised,
+            [
+                (EventSeverity::Info, None, None),
+                (EventSeverity::Warning, Some("rtsp_no_media"), Some(false)),
+                (EventSeverity::Info, Some("rtsp_media_restored"), None),
+                (EventSeverity::Warning, Some("rtsp_no_media"), Some(true)),
+                (EventSeverity::Info, Some("rtsp_media_restored"), None),
+                (EventSeverity::Warning, None, None),
+            ],
+            "{said:#?}"
+        );
+        assert!(run.events[0].message.starts_with("RTSP connected to "), "{said:#?}");
+        assert!(run.events[5].message.starts_with("RTSP input disconnected: "), "{said:#?}");
+        // From the first session's PLAY: 1 s silent, two 1 s back-offs.
+        let silent = |at: usize| run.events[at].details.as_ref().unwrap()["silent_secs"].as_u64().unwrap();
+        assert!(silent(2) >= 3, "{said:#?}");
+        // From the third session's last frame: 1 s silent, a 1 s back-off.
+        assert!(silent(4) >= 2, "{said:#?}");
     }
 
     /// The session loop carries every PID's continuity counter from one
