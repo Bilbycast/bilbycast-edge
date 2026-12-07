@@ -4,8 +4,8 @@
 //! Where the API server listens, and the addresses the node gives out for it.
 //!
 //! The API server binds one listener per entry of its bind list
-//! (`server.listen_addrs`, else `server.listen_addr`, after any `--bind` /
-//! `--bind-addrs` override) on `server.listen_port`, and serves HTTPS when
+//! (`--bind-addrs`, else `server.listen_addrs`, else `--bind`, else
+//! `server.listen_addr`) on `server.listen_port`, and serves HTTPS when
 //! `server.tls` is set on a build with the `tls` feature. [`ApiListen`] is
 //! that, as bound at start. It is deliberately not read from the live
 //! config: the listeners are never rebound, so a change to the `server`

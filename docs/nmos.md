@@ -82,8 +82,8 @@ The IS-04 node resource names the Node API twice: `href`, one URL, and
 it with the same function (`api::nmos::build_node_value`), so the two
 cannot disagree, from the addresses the API server listens on
 (`api::listen`): its bind list as it was bound at start
-(`server.listen_addrs`, else `server.listen_addr`, after any `--bind` /
-`--bind-addrs` override), `server.listen_port`, and `https` when
+(`--bind-addrs`, else `server.listen_addrs`, else `--bind`, else
+`server.listen_addr`), `server.listen_port`, and `https` when
 `server.tls` is set on a build with the `tls` feature, `http` otherwise.
 
 | API bind address | Endpoints |
