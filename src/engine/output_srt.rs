@@ -14,15 +14,15 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::models::{SrtMode, SrtOutputConfig, SrtRedundancyConfig};
+use crate::config::models::{SrtBondingMode, SrtMode, SrtOutputConfig, SrtRedundancyConfig};
 use crate::manager::events::{EventSender, EventSeverity, category};
 use crate::srt::bond_supervisor::{
-    BondEventScope, BondEvents, BondHealthTracker, BondLatch, BondSupervisor, degrade_after,
-    final_member_report, plan_bond_members,
+    BondEventScope, BondEvents, BondHealthTracker, BondLatch, BondMemberPlan, BondSupervisor,
+    degrade_after, final_member_report, member_sources_json, plan_bond_members,
 };
 use crate::srt::connection::{
     accept_srt_connection, acquire_redundant_leg, bind_srt_listener_for_bonded_output,
-    bind_srt_listener_for_output, bind_srt_listener_for_redundancy, connect_srt_group,
+    bind_srt_listener_for_output, bind_srt_listener_for_redundancy, connect_srt_group_observed,
     connect_srt_output_observed, leg_release_bound, release_leg_acquire,
     spawn_srt_group_stats_poller, spawn_srt_socket_group_stats_poller, spawn_srt_stats_poller,
     LegAcquire, LegAcquired, SrtConnectionParams, LEG_REACQUIRE_DELAY,
@@ -2934,6 +2934,75 @@ fn srt_run_compressed_302m_step(
 // Native libsrt SRT bonding (socket group) output
 // ---------------------------------------------------------------------------
 
+/// How long a bonded caller output that still cannot open any member waits
+/// before raising `srt_bond_connect_failed` again: about the ~10 min the
+/// single-socket caller's every-20th-attempt rule gives at its 30 s retry
+/// cap. The group connect backs off only to 5 s, where every 20th attempt
+/// would repeat it every ~100 s.
+const BOND_CONNECT_FAILED_REPEAT: Duration = Duration::from_secs(600);
+
+/// The message of `srt_bond_connect_failed`.
+fn bond_connect_failed_message(output_id: &str, attempt: u32) -> String {
+    format!(
+        "SRT bonded output '{output_id}' cannot open any bonding member — {attempt} consecutive \
+         connection attempts failed, still retrying"
+    )
+}
+
+/// A bonded caller output's per-attempt connect observer, for
+/// [`connect_srt_group_observed`]. A whole-group connect fails only when no
+/// member can be started — every member's NIC missing, or libsrt opening
+/// none of their sources (an address this host does not have, a fixed
+/// source port in use) — and is retried forever, so this is the output's
+/// only report of it. It stores the connect's count of consecutive failed
+/// attempts on `connect_failures` (state `connect_failed` from
+/// [`CONNECT_FAILED_THRESHOLD`](crate::srt::connection::CONNECT_FAILED_THRESHOLD)
+/// on, as on the single-socket caller output), and raises a Critical
+/// `srt_bond_connect_failed` at the threshold, then again each time
+/// [`BOND_CONNECT_FAILED_REPEAT`] has passed since the last, naming each
+/// member's source as resolved at that moment. Build one per connect, so
+/// each episode raises it afresh.
+///
+/// Not `srt_output_peer_unreachable`: no peer was dialled — the members
+/// could not be opened on this host. Before, the bonded caller output passed
+/// no observer: it logged each failure and nothing else, reading `waiting`
+/// (or `idle`, had it sent before) for as long as it lasted (edge#215).
+fn bonded_output_connect_observer<'a>(
+    output_id: &'a str,
+    bonding_mode: SrtBondingMode,
+    plans: &'a [BondMemberPlan],
+    connect_failures: &'a AtomicU32,
+    events: &'a EventSender,
+) -> impl FnMut(u32, &anyhow::Error) + Send + 'a {
+    let mut last_raised: Option<Instant> = None;
+    move |attempt: u32, err: &anyhow::Error| {
+        connect_failures.store(attempt, Ordering::Relaxed);
+        if attempt < crate::srt::connection::CONNECT_FAILED_THRESHOLD {
+            return;
+        }
+        let now = Instant::now();
+        if last_raised.is_some_and(|at| now.duration_since(at) < BOND_CONNECT_FAILED_REPEAT) {
+            return;
+        }
+        last_raised = Some(now);
+        events.emit_output_with_details(
+            EventSeverity::Critical,
+            category::SRT,
+            bond_connect_failed_message(output_id, attempt),
+            output_id,
+            serde_json::json!({
+                "error_code": "srt_bond_connect_failed",
+                "output_id": output_id,
+                "mode": "caller-bonded",
+                "bonding_mode": format!("{bonding_mode:?}"),
+                "attempts": attempt,
+                "error": err.to_string(),
+                "members": member_sources_json(plans),
+            }),
+        );
+    }
+}
+
 /// Bonded SRT output (libsrt native socket group).
 ///
 /// Reuses the shared [`srt_output_forward_loop`] pipeline so `program_number`,
@@ -3089,7 +3158,21 @@ async fn srt_output_bonded_loop(
             );
             loop {
                 let params = SrtConnectionParams::from(config);
-                let group = match connect_srt_group(&params, &bond, &cancel).await {
+                let mut on_attempt_failed = bonded_output_connect_observer(
+                    &config.id,
+                    bond.mode,
+                    &plans,
+                    &stats.connect_failures,
+                    events,
+                );
+                let group = match connect_srt_group_observed(
+                    &params,
+                    &bond,
+                    &cancel,
+                    &mut on_attempt_failed,
+                )
+                .await
+                {
                     Ok(g) => g,
                     Err(e) => {
                         if cancel.is_cancelled() {
@@ -3102,6 +3185,7 @@ async fn srt_output_bonded_loop(
                         return Err(e);
                     }
                 };
+                stats.connect_failures.store(0, Ordering::Relaxed);
                 tracing::info!(
                     "SRT bonded output '{}' connected: mode=caller bonding={:?} endpoints={}",
                     config.id,
@@ -3226,6 +3310,201 @@ mod tests {
             { "addr": "127.0.0.1:9001" },
         ]));
         assert!(apply_srt_output_interface_bindings(&mut config).is_ok());
+    }
+
+    /// A bonded caller output whose connect cannot open any member counts
+    /// its failed attempts on the output's `connect_failures`, so it reads
+    /// `connect_failed` from the fifth, and raises a Critical
+    /// `srt_bond_connect_failed` there, naming each member's source; then
+    /// again only once [`BOND_CONNECT_FAILED_REPEAT`] has passed, by time
+    /// and not by attempt count, since the group connect retries every 5 s
+    /// at its cap. Each connect builds its own observer, which raises it
+    /// afresh. Before edge#215 the output passed no observer: the log said
+    /// it and nothing else did.
+    #[tokio::test(start_paused = true)]
+    async fn a_bonded_caller_output_that_opens_no_member_says_so() {
+        use crate::srt::connection::CONNECT_FAILED_THRESHOLD;
+        let config = bonded_caller_output(serde_json::json!([
+            { "addr": "127.0.0.1:9000", "local_addr": "192.0.2.1:0" },
+            { "addr": "127.0.0.1:9001", "local_addr": "192.0.2.2:0" },
+        ]));
+        let bond = config.bonding.clone().expect("bonding");
+        let plans = plan_bond_members(&bond).expect("plan");
+        let (events, mut events_rx) = crate::manager::events::event_channel();
+        let connect_failures = AtomicU32::new(0);
+        let failed = anyhow::anyhow!(
+            "could not open or bind a socket on source 192.0.2.1:0, 192.0.2.2:0 — is each \
+             address assigned to this host? (unable to create/configure SRT socket)"
+        );
+        let mut raised = || std::iter::from_fn(|| events_rx.try_recv().ok()).collect::<Vec<_>>();
+        let step = Duration::from_secs(5);
+
+        let mut observer =
+            bonded_output_connect_observer("o1", bond.mode, &plans, &connect_failures, &events);
+        for attempt in 1..CONNECT_FAILED_THRESHOLD {
+            observer(attempt, &failed);
+            tokio::time::advance(step).await;
+        }
+        assert_eq!(connect_failures.load(Ordering::Relaxed), CONNECT_FAILED_THRESHOLD - 1);
+        assert!(raised().is_empty(), "nothing before the threshold");
+
+        observer(CONNECT_FAILED_THRESHOLD, &failed);
+        let first = raised();
+        assert_eq!(first.len(), 1, "at the threshold");
+        let event = &first[0];
+        assert_eq!(event.severity, EventSeverity::Critical);
+        assert_eq!(event.category, category::SRT);
+        assert_eq!(event.output_id.as_deref(), Some("o1"));
+        assert_eq!(event.message, bond_connect_failed_message("o1", CONNECT_FAILED_THRESHOLD));
+        assert_eq!(
+            event.message,
+            "SRT bonded output 'o1' cannot open any bonding member — 5 consecutive connection \
+             attempts failed, still retrying"
+        );
+        let details = event.details.as_ref().expect("details");
+        assert_eq!(details["error_code"], "srt_bond_connect_failed");
+        assert_eq!(details["output_id"], "o1");
+        assert_eq!(details["mode"], "caller-bonded");
+        assert_eq!(details["bonding_mode"], "Broadcast");
+        assert_eq!(details["attempts"], CONNECT_FAILED_THRESHOLD);
+        assert_eq!(details["error"], failed.to_string());
+        assert_eq!(
+            details["members"],
+            serde_json::json!([
+                { "index": 0, "addr": "127.0.0.1:9000", "source": "192.0.2.1:0" },
+                { "index": 1, "addr": "127.0.0.1:9001", "source": "192.0.2.2:0" },
+            ])
+        );
+
+        // Retried every 5 s: nothing more until ten minutes have passed,
+        // where every 20th attempt would have raised it ~100 s on.
+        let mut attempt = CONNECT_FAILED_THRESHOLD;
+        let quiet = BOND_CONNECT_FAILED_REPEAT.as_secs() / step.as_secs() - 1;
+        for _ in 0..quiet {
+            tokio::time::advance(step).await;
+            attempt += 1;
+            observer(attempt, &failed);
+        }
+        assert_eq!(connect_failures.load(Ordering::Relaxed), attempt);
+        assert!(raised().is_empty(), "no repeat inside {BOND_CONNECT_FAILED_REPEAT:?}");
+        tokio::time::advance(step).await;
+        attempt += 1;
+        observer(attempt, &failed);
+        let repeat = raised();
+        assert_eq!(repeat.len(), 1, "repeated once {BOND_CONNECT_FAILED_REPEAT:?} on");
+        assert_eq!(repeat[0].details.as_ref().expect("details")["attempts"], attempt);
+
+        // The next connect's observer counts from 1 and raises at its own
+        // threshold, whatever the last one raised.
+        drop(observer);
+        let mut next =
+            bonded_output_connect_observer("o1", bond.mode, &plans, &connect_failures, &events);
+        for attempt in 1..=CONNECT_FAILED_THRESHOLD {
+            next(attempt, &failed);
+        }
+        assert_eq!(raised().len(), 1, "a new episode raises it again");
+    }
+
+    /// Run `config`'s bonded output loop, returning its task and its events.
+    fn spawn_bonded_output(
+        config: SrtOutputConfig,
+        stats: Arc<OutputStatsAccumulator>,
+        cancel: CancellationToken,
+    ) -> (JoinHandle<()>, tokio::sync::mpsc::Receiver<crate::manager::events::Event>) {
+        let (events, events_rx) = crate::manager::events::event_channel();
+        let output = tokio::spawn(async move {
+            let (tx, _rx) = broadcast::channel(16);
+            let active_input_rx = tokio::sync::watch::channel(String::new()).1;
+            srt_output_bonded_loop(
+                &config, &tx, stats, cancel, &events, "f1", None, false, None, active_input_rx,
+            )
+            .await
+            .expect("the bonded output runs");
+        });
+        (output, events_rx)
+    }
+
+    /// End to end, against libsrt: a bonded caller output whose every member
+    /// is pinned to a source this host does not have (TEST-NET-1) reads
+    /// `connect_failed` and raises `srt_bond_connect_failed` within its
+    /// first five attempts (~4 s), its error naming the sources. Gate 4b
+    /// (2026-10-30) saw it read `waiting` for 150 s with no event.
+    ///
+    /// It needs the kernel to refuse those binds, so it first checks that
+    /// it does: a host with `net.ipv4.ip_nonlocal_bind=1` (common where
+    /// VRRP runs), or one holding a TEST-NET-1 address, opens the members,
+    /// and the output would then simply time out waiting, reading like a
+    /// regression rather than the host.
+    #[tokio::test]
+    async fn a_bonded_caller_output_pinned_to_absent_sources_reads_connect_failed() {
+        const SOURCES: [&str; 2] = ["192.0.2.1:0", "192.0.2.2:0"];
+        for source in SOURCES {
+            assert!(
+                std::net::UdpSocket::bind(source).is_err(),
+                "this host lets a socket bind {source}, so the bonded output's members open \
+                 and nothing here can fail: the test needs net.ipv4.ip_nonlocal_bind=0 and \
+                 no TEST-NET-1 (192.0.2.0/24) address assigned"
+            );
+        }
+        let config = bonded_caller_output(serde_json::json!([
+            { "addr": "127.0.0.1:9000", "local_addr": SOURCES[0] },
+            { "addr": "127.0.0.1:9001", "local_addr": SOURCES[1] },
+        ]));
+        let stats = Arc::new(OutputStatsAccumulator::new("o1".into(), "o1".into(), "srt".into()));
+        let cancel = CancellationToken::new();
+        let (output, mut events_rx) = spawn_bonded_output(config, stats.clone(), cancel.clone());
+
+        let message = bond_connect_failed_message("o1", 5);
+        let mut events = Vec::new();
+        wait_for_event(&mut events_rx, &mut events, &message).await;
+        let event = events.iter().find(|e| e.message == message).expect("raised");
+        assert_eq!(event.severity, EventSeverity::Critical);
+        let details = event.details.as_ref().expect("details");
+        assert_eq!(details["error_code"], "srt_bond_connect_failed");
+        let error = details["error"].as_str().expect("error text");
+        assert!(
+            SOURCES.iter().all(|source| error.contains(source)),
+            "names each source: {error}"
+        );
+        assert!(stats.connect_failures.load(Ordering::Relaxed) >= 5);
+        assert_eq!(stats.snapshot().state, "connect_failed");
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), output)
+            .await
+            .expect("the output stops")
+            .expect("the output task does not panic");
+    }
+
+    /// A bonded caller output's group connect clears the count its failed
+    /// attempts left, so the output stops reading `connect_failed` once its
+    /// members open. The group connect returns as soon as libsrt has
+    /// started a member, so a peer that answers nothing is enough.
+    #[tokio::test]
+    async fn a_bonded_caller_output_clears_its_connect_failures_on_connect() {
+        // Held, answering nothing, so no other test takes the ports.
+        let holds: Vec<_> =
+            (0..2).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+        let endpoints: Vec<_> = holds
+            .iter()
+            .map(|h| serde_json::json!({ "addr": h.local_addr().unwrap().to_string() }))
+            .collect();
+        let config = bonded_caller_output(serde_json::Value::Array(endpoints));
+        let stats = Arc::new(OutputStatsAccumulator::new("o1".into(), "o1".into(), "srt".into()));
+        stats.connect_failures.store(9, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let (output, mut events_rx) = spawn_bonded_output(config, stats.clone(), cancel.clone());
+
+        let mut events = Vec::new();
+        wait_for_event(&mut events_rx, &mut events, "SRT bonded output 'o1' connected").await;
+        assert_eq!(stats.connect_failures.load(Ordering::Relaxed), 0);
+        assert_ne!(stats.snapshot().state, "connect_failed");
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), output)
+            .await
+            .expect("the output stops")
+            .expect("the output task does not panic");
     }
 
     fn item(bytes: usize) -> (Bytes, u64) {
