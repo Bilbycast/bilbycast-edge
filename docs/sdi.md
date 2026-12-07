@@ -503,16 +503,48 @@ the wire; **absent means "the card did not say", never "no"**.
 
 Idle-port status is not dependable on every card. On the original DeckLink
 Quad, at least, a port with no open capture reports `signal_locked: false` and
-no `detected_mode` even with a live source plugged in
-([#170](https://github.com/Bilbycast/bilbycast-edge/issues/170)). `bilby-voyager`'s
-Quad 2 in its `2dhd` profile was commissioned on the same assumption
-([#169](https://github.com/Bilbycast/bilbycast-edge/issues/169)), and
-[#175](https://github.com/Bilbycast/bilbycast-edge/issues/175) suspects the
-behaviour depends on whether the sub-device is active in the current profile
-rather than on the card model. The Quad 2 on `bilby-z440` is the one card
-verified to report idle ports as described above. Until #170 is fixed, treat an
-idle port's "no signal" as unknown rather than as an answer, and open the port
-in an enabled flow to get one.
+no `detected_mode` even with a live source plugged in, and the same cable reads
+locked the moment a capture opens the port
+([#170](https://github.com/Bilbycast/bilbycast-edge/issues/170)). The edge does
+not pass that `false` on as "no signal". For a port the card says nobody holds
+(`busy: false`), a `false` is trusted only from a record as full as the one the
+Quad 2 on `bilby-z440` gives — the one card verified to report idle ports —
+which answers the ancillary input lock and both PCIe link fields on every port,
+held or not; the original Quad answers none of the three on an idle one. Given
+anything thinner, the edge sends no `signal_locked` and sets
+`signal_status_unavailable: "idle_port"`, which the manager shows as *Signal
+unknown*. The card name cannot tell the two apart — the Quad 2 enumerates as
+`DeckLink Quad (n)` as well — so the test is the record, and it errs towards
+unknown on any card whose idle record has not been seen: an unknown sends nobody
+to the rack, a false "no signal" does. The reason is therefore inferred from
+what the record leaves out, not measured: the manager's wording ("this card only
+reports signal while the input is running in a flow") is true of the original
+Quad, and a card not yet seen that does report idle ports but leaves out any one
+of those three fields reads *Signal unknown* too, losing its idle "no signal"
+until a capture opens the port. A port held open (by this edge or by another
+process), a port whose busy state the card does not report, and a `true` are
+all passed through as the card gives them. The card answers once the input runs
+in an enabled flow — but a capture opened before its source is patched keeps
+smeared thumbnails until it is restarted
+([#169](https://github.com/Bilbycast/bilbycast-edge/issues/169)), so restart
+such a flow once its source arrives. The rule is
+`engine::decklink::idle_signal`.
+
+`bilby-voyager`'s Quad 2 in its `2dhd` profile was commissioned on the same
+assumption ([#169](https://github.com/Bilbycast/bilbycast-edge/issues/169)),
+and [#175](https://github.com/Bilbycast/bilbycast-edge/issues/175) suspects
+the behaviour depends on whether the sub-device is active in the current
+profile rather than on the card model. That card is where the 2026-10-21
+report behind
+[bilbycast-manager#118](https://github.com/Bilbycast/bilbycast-manager/issues/118)
+came from — six idle inputs on `DeckLink Quad (1)` to `(6)` reading "no
+signal" with live sources patched — so whether this rule reaches that report
+depends on the record those idle ports give. **Not
+verified on hardware**: which record voyager's idle ports give in that profile
+(a full one there would still show an idle port's `false` as "no signal"), and
+the original Quad's idle record beyond what #170 reported. The rule is
+unit-tested against those two records, the original Quad's as #170 describes it
+and `bilby-z440`'s as its health reported it.
 
 **Capability** — `sdi-decklink` on `HealthPayload.capabilities`, advertised
 only while the boot probe reached the SDK **and** `sdi_devices` holds at least
@@ -670,10 +702,12 @@ walking a live source along the connectors, and again whenever either changes.
 Two things make the walk harder than it sounds, and both are worth knowing
 before you start:
 
-* **An idle port can report no signal.** On the original DeckLink Quad, at
-  least, a port with no open capture reads `signal_locked: false` whatever is
-  plugged into it, so walking a source along the breakout shows nothing
-  ([#170](https://github.com/Bilbycast/bilbycast-edge/issues/170)). Make every
+* **An idle port may not report its signal.** On the original DeckLink Quad,
+  at least, a port with no open capture reads `signal_locked: false` whatever
+  is plugged into it; the edge reports such a port as signal unknown
+  (`signal_status_unavailable: "idle_port"`) rather than as no signal
+  ([#170](https://github.com/Bilbycast/bilbycast-edge/issues/170)), but either
+  way walking a source along the breakout shows nothing. Make every
   channel an input in an **enabled flow** first — an input in no flow, or in a
   stopped one, never opens the card — then walk. Those captures open dark, and
   a capture that opens dark keeps smeared thumbnails once the source arrives,

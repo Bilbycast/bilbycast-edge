@@ -841,7 +841,8 @@ process captures from the same port (`busy: true`).
 |---|---|
 | `index` / `name` | Enumeration index and SDK display name (`"DeckLink Quad (1)"`) — the `name` is what a config's `device` matches |
 | `sdi_channel` | Connector number parsed from the name |
-| `signal_locked` / `reference_locked` / `ancillary_locked` | Input locked to a signal / locked to house reference (genlock) / ANC stream locked. `ancillary_locked` is a **status bit only** — nothing extracts VANC |
+| `signal_locked` / `reference_locked` / `ancillary_locked` | Input locked to a signal / locked to house reference (genlock) / ANC stream locked. `ancillary_locked` is a **status bit only** — nothing extracts VANC. `signal_locked` is withheld on an idle port whose card cannot answer for it (below) |
+| `signal_status_unavailable` | Why `signal_locked` is absent although the card gave an answer. Only value: `"idle_port"` — the port is idle (`busy: false`) and its record is thinner than one that can say "no signal" (below). Absent otherwise, and never set beside a `signal_locked` |
 | `busy` | Device is held open by some process, this edge included |
 | `detected_mode` | Detected raster as a DeckLink mode FourCC (`"Hi50"`). The honest one — `CurrentVideoInputMode` returns a bogus `'ntsc'` default on an unlocked port and is deliberately not exposed |
 | `detected_colorspace` / `detected_field_dominance` | e.g. `"r709"` / `"uppr"` |
@@ -858,9 +859,21 @@ invent a fact the hardware refused to state.
 The original DeckLink Quad is the exception for idle ports: a port with
 no open capture reports `signal_locked: false` and no `detected_mode`
 even with a live source plugged in, so on that card an idle port's "no
-signal" is not an answer (#170). The card itself states the `false`, and
-the edge passes it through as given. The Quad 2 on `bilby-z440` reports
-idle ports as described above.
+signal" is not an answer (#170). The edge does not pass that `false` on.
+On a port the card says nobody holds (`busy: false`), it keeps a `false`
+only from a record carrying `ancillary_locked`, `pcie_link_speed` and
+`pcie_link_width` — what the Quad 2 on `bilby-z440`, the one card
+verified to report idle ports, answers on every port. From a thinner
+record (the original Quad answers none of the three on an idle port) it
+sends no `signal_locked` and `signal_status_unavailable: "idle_port"`,
+which the manager shows as *Signal unknown*. The card's name cannot tell
+the two cards apart — both enumerate as `DeckLink Quad (n)`. A busy port,
+a port whose busy state the card does not report, and a `true` pass
+through as given (`engine::decklink::idle_signal`). The reason is
+inferred from what the record leaves out, not measured, so a card not
+yet seen that reports idle ports but leaves out any one of the three
+fields reads unknown too. Not verified on hardware beyond the two
+records the unit tests carry; see [`sdi.md`](sdi.md) for what is not.
 
 ### Capability
 
