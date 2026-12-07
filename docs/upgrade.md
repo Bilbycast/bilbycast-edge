@@ -4,10 +4,11 @@ bilbycast-edge supports manager-driven remote upgrades. A customer's manager can
 
 1. Validate the request against operator-controlled policy (channel, version floor, rollback grace).
 2. Fetch a Sigstore-signed manifest from the hardcoded GitHub release URL and verify the keyless signature against a compiled-in identity allowlist.
-3. Download the matching tarball with streaming SHA-256 verification.
-4. Atomically swap the `current` symlink under `/opt/bilbycast/edge/`.
-5. Drain in-flight flows and exit for systemd respawn.
-6. If the new binary fails to authenticate to the manager within the configured health window, automatically roll the symlink back to the previous version.
+3. Download the tarball for its own arch and variant — the only one it will install — with streaming SHA-256 verification.
+4. Run the new binary once (`bilbycast-edge --help`) and refuse it unless it exits 0 within 30 s, so a build this host cannot load is never switched to.
+5. Atomically swap the `current` symlink under `/opt/bilbycast/edge/`.
+6. Drain in-flight flows and exit for systemd respawn.
+7. If the new binary fails to authenticate to the manager within the configured health window, automatically roll the symlink back to the previous version.
 
 > **Edges up to and including v0.114.0 cannot be upgraded from the manager.** v0.105.0 to v0.114.0 read the repository from the deprecated Fulcio extension (OID `1.3.6.1.4.1.57264.1.5`, which holds `Bilbycast/bilbycast-edge`) and compared it with an allowlist that holds `https://github.com/Bilbycast/bilbycast-edge`, so every genuine release was refused with `upgrade_identity_not_allowed`; older edges failed earlier, with `upgrade_signature_invalid`, because they could not parse the certificate encoding cosign writes. Both failed closed — nothing unverified was ever installed — but the fix lives in the new binary, so each such edge has to be moved to the first release after v0.114.0 **once** by hand. A plain re-run of `install-edge.sh` on an installed node changes nothing; pass `--upgrade-installer`, which installs the latest release and points `current` at it, then restart:
 >
@@ -105,6 +106,13 @@ Edge UpgradeCoordinator (src/upgrade/mod.rs)
     │        - version ≥ min_version
     │        - target.minor ≥ current.minor − rollback_grace
     │        - same major version (no auto-bump across major boundaries)
+    │        - a target_arch / variant on the command names this node's own
+    │          (src/upgrade/mod.rs::check_requested_artefact): the node
+    │          installs only the build it runs. Another one ⇒
+    │          upgrade_arch_mismatch / upgrade_variant_mismatch, before
+    │          anything is fetched. Up to v0.118.0 an arch override was
+    │          installed with a Warning and a variant override as given
+    │          (bilbycast-edge#216); the manager no longer sends either.
     │
     ├── 3. Construct release URL deterministically:
     │        https://github.com/Bilbycast/bilbycast-edge/releases/download/v<version>/...
@@ -147,7 +155,8 @@ Edge UpgradeCoordinator (src/upgrade/mod.rs)
     │        - manifest.channel == requested channel
     │        - manifest.device_type == "edge"
     │        - manifest.sequence > state.last_sequence  (replay defence)
-    │        - artefact for (host arch, variant) exists
+    │        - artefact for (host arch, variant) exists, else
+    │          upgrade_arch_mismatch
     │
     ├── 7. Stream-download tarball (capped at 512 MiB), accumulate
     │      streaming SHA-256, must match value inside the verified
@@ -158,7 +167,31 @@ Edge UpgradeCoordinator (src/upgrade/mod.rs)
     │      Tar entries with absolute paths or `..` segments rejected.
     │
     ├── 9. Hoist binary to versions/<new>.partial/<binary_name>,
-    │      chmod 0755, fsync the directory.
+    │      chmod 0755.
+    │
+    ├── 9a. Preflight (src/upgrade/apply.rs::preflight): run
+    │      versions/<new>.partial/bilbycast-edge --help once, stdin and
+    │      stdout /dev/null, stderr to a file in the staging directory.
+    │      Anything but exit 0 within 30 s ⇒ upgrade_preflight_failed, the
+    │      staging directory removed, `current` untouched, the node running
+    │      on. The message names the failure and quotes the first 512
+    │      characters of stderr — which is where the dynamic loader says
+    │      what it is missing:
+    │        - the kernel refuses it: ENOEXEC (another CPU's binary),
+    │          ENOENT (its program interpreter — the loader — is absent,
+    │          as for another arch or C library)
+    │        - the loader refuses it: a NEEDED library absent
+    │          ("librockchip_mpp.so.1: cannot open shared object file") or a
+    │          symbol version too new ("version `GLIBC_2.39' not found"),
+    │          exit 127 / 1
+    │        - it exits with any other status, is killed by a signal, or
+    │          has not exited after 30 s (then killed)
+    │      `--help` because every release has answered it with 0 before
+    │      touching anything (clap parses the command line first thing in
+    │      real_main, before config, logging or the boot watchdog), and a binary
+    │      that cannot answer it would not boot either. Exit 2 is not let
+    │      through: a shell running a file it cannot execute exits 2 too.
+    │      Then fsync the directory.
     │
     ├── 10. Atomic step A: rename(2) versions/<new>.partial/ → versions/<new>/
     │
@@ -180,7 +213,9 @@ Edge UpgradeCoordinator (src/upgrade/mod.rs)
             current symlink.
 ```
 
-### Boot watchdog (runs inside the new binary, before any other init)
+### Boot watchdog (runs inside the new binary, once it has loaded its config)
+
+The watchdog is code in the new binary, so it rolls back only a binary that runs that far. One the loader refuses, or one that cannot read its own command line, never reaches it; that is what the preflight (step 9a above) is for. Up to v0.118.0 there was no preflight, and a node told to install another arch's or variant's build stayed down on it, with `current` pointing at a binary that never started, until someone repointed the symlink by hand (bilbycast-edge#216).
 
 ```text
 read state.json
@@ -219,13 +254,14 @@ When both conditions hold the watchdog flips the status to `stable` and emits `u
 |---|---|
 | Compromised manager force-installs malicious code | Edge constructs URL deterministically from `(version, channel)`. Manager has no input on URL or hash. Manifest must verify against Sigstore's TUF-verified trust root and the compiled-in identity allowlist before any tarball is fetched. Worst a bad manager can do: install a real Bilbycast release. |
 | Compromised manager forces vulnerable old release | `min_version` + `rollback_grace` + `manifest.sequence > state.last_sequence` reject it. |
-| Compromised manager forces wrong channel / variant | `allowed_channels` config; manifest carries `channel`; per-(arch, variant) artefact lookup must succeed. |
+| Compromised manager forces wrong channel / variant | `allowed_channels` config; manifest carries `channel`; a `target_arch` / `variant` other than the node's own is refused before anything is fetched (`upgrade_arch_mismatch` / `upgrade_variant_mismatch`), so the node installs only the build it runs. Up to v0.118.0 both overrides were obeyed, and one naming a build the host cannot load took the node down past the boot watchdog (bilbycast-edge#216). |
+| A release that does not start on this host (another arch's or C library's build, a missing shared library, a glibc older than it was linked against) | Preflight: the staged binary must answer `--help` with exit 0 within 30 s before `current` moves (`upgrade_preflight_failed`, nothing installed, the loader's own complaint in the message). The boot watchdog cannot catch this — it runs inside the binary that does not start. |
 | MITM on download | TLS to GitHub via system rustls roots **plus** the Sigstore signature check — both layers must break. |
 | Tampered tarball at rest on GitHub | SHA-256 inside the signed manifest must match the streamed digest. Tampering invalidates the signature. |
 | Stolen GitHub PAT / rogue org admin overwrites a release | Bytes can be uploaded but no valid Sigstore signature can be produced without running a workflow on `Bilbycast/bilbycast-edge`. If that happens, the signing event is permanently logged in Rekor against a specific commit + tag — forensically detectable, never silent. |
 | Workflow run hijack (e.g. malicious PR triggering the release workflow) | Workflow gated on `on: push: tags: ['v*']` plus `workflow_dispatch` restricted to maintainers via GitHub `environments`. PR-triggered runs cannot reach the signing step. |
 | Sigstore Fulcio root or Rekor pubkey compromised / rotated | Not compiled in: the edge fetches Sigstore's `trusted_root.json` through Sigstore's TUF repository at every verification and trusts it only once TUF metadata — walked forward from the TUF root embedded in the binary — vouches for it, so Sigstore rotates or revokes a key there and deployed edges follow without a release. A network attacker cannot substitute keys (TUF signatures), and an unreachable TUF repository fails the upgrade closed. |
-| Crash-loop after upgrade | Boot watchdog reverts after `max_boot_attempts` (default 3) failed boots. |
+| Crash-loop after upgrade | Boot watchdog reverts after `max_boot_attempts` (default 3) failed boots — counted only by a binary that gets as far as running it (past command-line parsing and config load); one that exits before that loops without a rollback. |
 | New binary boots but never authenticates to manager | Periodic watchdog times out at `boot_health_window_secs` (default 120 s); state stays `pending_health`, manager UI surfaces it, operator can manually roll back. |
 | Power loss mid-stage | Atomic `rename(2)` for partial → final and current.tmp → current. fsync'd state.json + parent dir. Partial extractions live under `versions/<new>.partial/` and are GC'd on next boot. |
 | Two `upgrade_binary` commands in flight | In-process `Mutex<bool>` single-flight guard; on-disk `flock(2)` on state.json. Second command returns `upgrade_in_progress`. |

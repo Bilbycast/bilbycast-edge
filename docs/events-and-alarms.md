@@ -1112,7 +1112,7 @@ Requires `resource_limits` config block. When `critical_action` is `"gate_flows"
 Surface for the `upgrade_binary` lifecycle. Manager UI gates the per-node "Upgrade" button on the `"upgrade"` capability bit; older edges that predate this surface never see the controls.
 
 **Events** — the whole of what the `upgrade` category actually emits. Six
-lifecycle codes plus one code-less Warning. Five of the six are progress
+lifecycle codes. Five of the six are progress
 signals; the sixth, `upgrade_rolled_back`, is the one failure on the surface,
 and it comes from the boot watchdog after the fact. **No *staging* failure is
 emitted as an event**: the staging path turns every failure into an
@@ -1128,9 +1128,14 @@ the only upgrade failure an event-driven alarm rule can ever see.
 | info | `upgrade_completed` | New binary booted + authenticated to manager + healthy for `boot_health_window_secs`. Status flipped to `stable`. Carries `healthy_seconds`. |
 | info | `upgrade_staged_manual` | `manual_only = true` — tarball is on disk under `versions/<v>/` but the symlink swap is deferred until a SIGUSR1. |
 | critical | `upgrade_rolled_back` | Boot watchdog reverted the symlink to `previous` after `max_boot_attempts` failed boots, **or** the new binary failed to authenticate within `boot_health_window_secs`. Carries `from_version`, `to_version`. |
-| warning | *(none)* | `Manager requested cross-arch install: arch={arch}, host={host}` — the manager asked for an artefact whose arch is not the host's, and passed `target_arch` explicitly to say it meant it. Message-only: this event carries **no** `details` and therefore no `error_code`, so it is invisible to a code-keyed alarm rule. |
 
-**Details**: `{ error_code, from_version, to_version, channel, arch, variant, … }` (fields populated according to the lifecycle stage) — on the six coded rows only.
+Up to v0.118.0 there was a seventh, a code-less Warning `Manager requested
+cross-arch install: arch={arch}, host={host}`, raised as the node went on to
+install another arch's build because the command named it. That build never
+started, and the node stayed down on it (bilbycast-edge#216). The command is
+now refused instead (`upgrade_arch_mismatch` below), and the Warning is gone.
+
+**Details**: `{ error_code, from_version, to_version, channel, arch, variant, … }` (fields populated according to the lifecycle stage).
 
 **`command_ack`-only error codes** — these are `UpgradeError` codes returned to
 the operator on the `command_ack` for `upgrade_binary`. **None of them is ever
@@ -1150,21 +1155,20 @@ they are visible on the command result and in the node's log, nowhere else.
 | `upgrade_url_invalid` | Manifest tarball URL host is not in the upgrade host whitelist (`github.com` + the `*.githubusercontent.com` release-asset CDN). |
 | `upgrade_checksum_mismatch` | Downloaded tarball SHA-256 did not match the value in the verified manifest. |
 | `upgrade_extract_failed` | Tarball extracted but the binary couldn't be located, hoisted, or made executable. |
+| `upgrade_preflight_failed` | The staged binary was run once with `--help` before `current` moved, and did not exit 0 within 30 s: the kernel would not execute it (`ENOEXEC`, another CPU's binary; `ENOENT`, its dynamic loader absent), the loader refused it (a missing shared library such as `librockchip_mpp.so.1`, a `GLIBC_x.y` this host's glibc lacks — exit 127 / 1), it exited with any other status or a signal, or it hung. The message says which and quotes the first 512 characters of its stderr. Nothing was installed: the staging directory is removed, `current` is untouched and the node runs on. Edges up to v0.118.0 do not preflight; they switched to such a binary and stayed down on it, past the boot watchdog, which runs inside it (bilbycast-edge#216). |
 | `upgrade_disk_full` | `ENOSPC` while extracting. |
 | `upgrade_network_error` | Manifest, bundle, or tarball fetch failed after retries — or Sigstore's trust root could not be loaded through its TUF repository (`tuf-repo-cdn.sigstore.dev` unreachable, or what it served did not verify), in which case the release itself was never checked and the message names the trust root. Edges up to v0.117.0 report a trust root that did not load as `upgrade_signature_invalid` (`Sigstore Fulcio + Rekor verification failed`); the code is the verifying edge's, the one being upgraded. |
-| `upgrade_arch_mismatch` | Manifest carries no artefact for the host's `(arch, variant)` tuple. |
+| `upgrade_arch_mismatch` | The command named a `target_arch` other than this node's own, or the manifest carries no artefact for the host's `(arch, variant)` tuple. A node installs only the build it runs: an override is refused before anything is fetched, a missing artefact once the manifest has verified. Up to v0.118.0 an arch override was installed, with the code-less Warning above. |
+| `upgrade_variant_mismatch` | The command named a `variant` other than the one this build is (`rockchip`, `full`, or `default` for a build with neither RKMPP nor x264 / x265); refused before anything is fetched. Up to v0.118.0 nothing produced this code: a variant override was installed as given. The manager no longer sends `target_arch` or `variant` (it refuses both, `upgrade_override_unsupported`); an older manager, or any other client of the WS protocol, can. |
 | `upgrade_version_invalid` | The requested version — or the edge's own current version — did not parse as valid semver. |
 | `upgrade_manifest_invalid` | The fetched `manifest.json` was not valid JSON, or failed the `(version, channel, "edge")` cross-check. |
 
-`error_codes::UPGRADE_VARIANT_MISMATCH` (`"upgrade_variant_mismatch"`) is
-declared in the same module and has **no producer at all** — nothing returns it
-and nothing emits it. Deliberately not tabulated above; either wire it or
-delete the const.
-
-**Source**: `src/upgrade/mod.rs::error_codes` for the strings; the events come
-from `src/upgrade/mod.rs` (started / downloaded / staged / staged_manual /
-cross-arch) and `src/upgrade/watchdog.rs` (rolled_back / completed) only —
-`verify.rs`, `download.rs` and `apply.rs` emit nothing. The full operator-facing
+**Source**: `src/upgrade/mod.rs::error_codes` for the strings
+(`check_requested_artefact` refuses an override; `apply.rs::preflight` runs the
+staged binary); the events come from `src/upgrade/mod.rs` (started /
+downloaded / staged / staged_manual) and `src/upgrade/watchdog.rs`
+(rolled_back / completed) only — `verify.rs`, `download.rs` and `apply.rs`
+emit nothing. The full operator-facing
 trust model and runbook live in [`docs/upgrade.md`](upgrade.md).
 
 ### MXL (Media eXchange Layer) (`flow`)
@@ -1254,10 +1258,10 @@ These are generated server-side in `bilbycast-manager/crates/manager-server/src/
 | `bind_failed` | — | Every other bind failure (permission denied, no such device, multicast group rejected). Same section as `port_conflict` |
 | `display` | — | Local-display (HDMI / DisplayPort + ALSA) output lifecycle and runtime health. See [Display-output events](#display-output-events-display) |
 | `replay` | — | Replay-server recording + playback lifecycle, disk pressure, crash recovery, filmstrip. See [Replay-server events](#replay-server-events) |
-| `upgrade` | 7 | Remote binary upgrade lifecycle. See the [Remote upgrade section](#remote-upgrade-upgrade) — the failure codes there are `command_ack`-only, not events |
+| `upgrade` | 6 | Remote binary upgrade lifecycle. See the [Remote upgrade section](#remote-upgrade-upgrade) — the failure codes there are `command_ack`-only, not events |
 | `cellular` | 6 | Cellular uplink telemetry (modem / RutOS). See [Cellular uplink events](#cellular-uplink-events-cellular) |
 | `starlink` | 6 | Starlink dish telemetry. See [Starlink dish events](#starlink-dish-events-starlink) |
-| **Total** | **245** | The numbered rows above; `flow`, `video_encode` and the rows marked — are not in it |
+| **Total** | **247** | The numbered rows above; `flow`, `video_encode` and the rows marked — are not in it |
 
 **What the Count column counts.** Each number was recounted against the code
 on 2026-10-31: the events this document's tables list for that category (a
