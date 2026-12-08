@@ -8,9 +8,83 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use quinn::{ClientConfig, Endpoint, TransportConfig};
+use dashmap::DashMap;
+use quinn::{ClientConfig, Connection, Endpoint, TransportConfig, VarInt};
+
+use super::protocol::{CLOSE_SHUTTING_DOWN, EDGE_SHUTTING_DOWN};
+
+/// The QUIC connections the edge's tunnels are on, relayed and direct, each
+/// with its endpoint, so that a stopping edge can close them saying why
+/// ([`close`]).
+#[derive(Clone, Default)]
+pub struct Connections {
+    held: Arc<DashMap<u64, (Endpoint, Connection)>>,
+    next: Arc<AtomicU64>,
+}
+
+/// A connection's place in [`Connections`], given up when this is dropped:
+/// held for as long as the tunnel uses the connection.
+pub struct Held {
+    id: u64,
+    held: Arc<DashMap<u64, (Endpoint, Connection)>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.held.remove(&self.id);
+    }
+}
+
+impl Connections {
+    /// Hold `conn`, on `endpoint`, for as long as the answer is kept.
+    pub fn hold(&self, endpoint: &Endpoint, conn: &Connection) -> Held {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.held.insert(id, (endpoint.clone(), conn.clone()));
+        Held { id, held: self.held.clone() }
+    }
+
+    /// Every connection held now, with its endpoint. What is taken keeps each
+    /// connection open after its tunnel has let go of it: a connection whose
+    /// last handle is dropped is closed with code 0, which says nothing.
+    pub fn taken(&self) -> Vec<(Endpoint, Connection)> {
+        self.held.iter().map(|held| held.value().clone()).collect()
+    }
+}
+
+/// Close each of `connections` with [`CLOSE_SHUTTING_DOWN`], refuse new ones on
+/// their endpoints, and wait up to `within` for quinn to be done with them.
+///
+/// Nothing is waited for when there is nothing to close. The CONNECTION_CLOSE
+/// goes out with the endpoint's next transmit; what is waited for is quinn
+/// holding each closed connection for three probe timeouts, to send the close
+/// again to a peer that did not hear it — and before anything, for the endpoint
+/// to send it at all, which it would not do in a process that exits at once.
+pub async fn close(connections: Vec<(Endpoint, Connection)>, within: Duration) {
+    if connections.is_empty() {
+        return;
+    }
+    let code = VarInt::from_u32(CLOSE_SHUTTING_DOWN);
+    for (endpoint, _) in &connections {
+        endpoint.close(code, EDGE_SHUTTING_DOWN);
+    }
+    let idle = futures_util::future::join_all(connections.iter().map(|(endpoint, _)| endpoint.wait_idle()));
+    if tokio::time::timeout(within, idle).await.is_err() {
+        tracing::info!("tunnel connections still closing after {within:?}, stopping anyway");
+    }
+}
+
+/// Whether `conn` was closed by its peer because the peer is stopping, with
+/// [`CLOSE_SHUTTING_DOWN`]: a relay after v0.21.0 does, on SIGTERM or SIGINT.
+pub fn closed_by_stopping_peer(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code == VarInt::from_u32(CLOSE_SHUTTING_DOWN)
+    )
+}
 
 /// Create a QUIC client endpoint suitable for connecting to a relay or direct peer.
 ///
@@ -179,5 +253,79 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
             rustls::SignatureScheme::RSA_PKCS1_SHA384,
             rustls::SignatureScheme::RSA_PKCS1_SHA512,
         ]
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::tunnel::protocol::ALPN_RELAY;
+
+    /// A stopping edge's connection is sent its close before [`close`] returns,
+    /// although nothing runs on the edge after it: the edge leaves through
+    /// `_exit`. The peer hears it then, not at its 25 s idle timeout.
+    #[test]
+    fn the_close_is_sent_before_close_returns() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The peer lives on: a runtime of its own.
+        let peer = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let server = peer
+            .block_on(async { make_server_endpoint("127.0.0.1:0".parse().unwrap(), ALPN_RELAY, None, None) })
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (heard_tx, heard) = std::sync::mpsc::channel();
+        peer.spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let _ = heard_tx.send(conn.closed().await);
+        });
+
+        // Nothing runs on the edge's runtime but what it is blocked on.
+        let edge = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let connections = Connections::default();
+        let held = edge.block_on(async {
+            let endpoint = make_client_endpoint(ALPN_RELAY).unwrap();
+            let conn = connect(&endpoint, addr, "relay").await.unwrap();
+            connections.hold(&endpoint, &conn)
+        });
+        let since = std::time::Instant::now();
+        edge.block_on(close(connections.taken(), Duration::from_secs(1)));
+        assert!(since.elapsed() <= Duration::from_millis(1100), "{:?}", since.elapsed());
+        drop(held);
+        edge.shutdown_background();
+
+        match heard.recv_timeout(Duration::from_secs(10)).expect("the peer was not told") {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, VarInt::from_u32(CLOSE_SHUTTING_DOWN));
+                assert_eq!(&close.reason[..], EDGE_SHUTTING_DOWN);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Nothing to close is no wait.
+    #[tokio::test]
+    async fn nothing_to_close_takes_no_time() {
+        let since = tokio::time::Instant::now();
+        close(Connections::default().taken(), Duration::from_secs(5)).await;
+        assert!(since.elapsed() < Duration::from_millis(100));
+    }
+
+    /// A connection is held for as long as its tunnel keeps it.
+    #[tokio::test]
+    async fn a_connection_is_held_while_it_is_kept() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let server = make_server_endpoint("127.0.0.1:0".parse().unwrap(), ALPN_RELAY, None, None).unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            conn.closed().await;
+        });
+        let endpoint = make_client_endpoint(ALPN_RELAY).unwrap();
+        let conn = connect(&endpoint, addr, "relay").await.unwrap();
+        let connections = Connections::default();
+        let held = connections.hold(&endpoint, &conn);
+        assert_eq!(connections.taken().len(), 1);
+        drop(held);
+        assert!(connections.taken().is_empty());
     }
 }

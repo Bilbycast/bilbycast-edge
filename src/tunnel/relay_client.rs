@@ -88,6 +88,11 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// its peer ([`RelayLink::bind_again`]).
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long a tunnel whose relay connection was lost waits before it connects
+/// again, to the relay it was on. Not waited when the relay closed it saying it
+/// is stopping ([`RelayLink::relay_stopping`]).
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
 /// The waits above that a test has no time for.
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -96,6 +101,7 @@ pub struct Timing {
     pub settle: Duration,
     pub failback: Duration,
     pub refresh: Duration,
+    pub reconnect: Duration,
 }
 
 impl Default for Timing {
@@ -106,6 +112,7 @@ impl Default for Timing {
             settle: SETTLE,
             failback: FAILBACK_INTERVAL,
             refresh: REFRESH_INTERVAL,
+            reconnect: RECONNECT_DELAY,
         }
     }
 }
@@ -154,6 +161,9 @@ pub struct RelayTunnelParams {
     /// primary ([`other_relay`]).
     pub failback_rtt_gate_ms: u32,
     pub timing: Timing,
+    /// Where the tunnel's connections are held, for the edge to close them
+    /// as it stops (`TunnelManager::stop_all`).
+    pub connections: quic::Connections,
 }
 
 /// The relay's reason for refusing our bind.
@@ -244,6 +254,8 @@ pub struct RelayLink {
     /// How often we bind again while it is not, and when next.
     refresh_interval: Option<Duration>,
     refresh: Option<Instant>,
+    /// The connection's place among those the edge closes as it stops.
+    _held: quic::Held,
 }
 
 impl RelayLink {
@@ -264,10 +276,10 @@ impl RelayLink {
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("relay '{relay_addr}' resolved to no addresses"))?;
             let conn = quic::connect(&endpoint, resolved, "relay").await?;
-            Ok::<_, anyhow::Error>((resolved, conn))
+            Ok::<_, anyhow::Error>((resolved, endpoint, conn))
         };
         let within = params.timing.connect;
-        let (resolved, conn) = timeout(within, connect)
+        let (resolved, endpoint, conn) = timeout(within, connect)
             .await
             .map_err(|_| anyhow::anyhow!("connect to relay {relay_addr} timed out after {within:?}"))??;
         tracing::info!(
@@ -276,11 +288,12 @@ impl RelayLink {
             resolved = %resolved,
             "Connected to relay"
         );
-        Self::open(conn, params).await
+        let held = params.connections.hold(&endpoint, &conn);
+        Self::open(conn, held, params).await
     }
 
     /// Open the control stream, and introduce ourselves on it.
-    async fn open(conn: Connection, params: &RelayTunnelParams) -> Result<Self> {
+    async fn open(conn: Connection, held: quic::Held, params: &RelayTunnelParams) -> Result<Self> {
         let (mut control, control_recv) = conn.open_bi().await?;
 
         // Send protocol version handshake (new relays respond with HelloAck; old relays ignore it)
@@ -319,6 +332,7 @@ impl RelayLink {
             has_met: false,
             refresh_interval: (params.relay_addrs.len() > 1).then_some(params.timing.refresh),
             refresh: None,
+            _held: held,
         })
     }
 
@@ -351,6 +365,14 @@ impl RelayLink {
     /// The connection, for what the tunnel carries.
     pub fn conn(&self) -> &Connection {
         &self.handle.conn
+    }
+
+    /// Whether the relay closed the connection because it is stopping: a
+    /// relay after v0.21.0 does on SIGTERM or SIGINT, with
+    /// [`protocol::CLOSE_SHUTTING_DOWN`]. One up to v0.21.0 was killed by
+    /// SIGTERM, and said nothing.
+    pub fn relay_stopping(&self) -> bool {
+        quic::closed_by_stopping_peer(self.conn())
     }
 
     /// What [`other_relay`] needs of the link the tunnel is on.
@@ -590,7 +612,12 @@ impl RelayLink {
             }
         };
         tracing::warn!(tunnel_id = %self.tunnel_id, relay = %relay_addr, "Leaving the relay connection: {why}");
-        self.conn().close(0u32.into(), b"");
+        // One the relay has closed keeps the relay's reason, which says whether
+        // it is stopping (`relay_stopping`): closing it again would put
+        // `LocallyClosed` in its place.
+        if self.conn().close_reason().is_none() {
+            self.conn().close(0u32.into(), b"");
+        }
     }
 }
 
@@ -743,21 +770,31 @@ fn bind_message(params: &RelayTunnelParams) -> EdgeMessage {
 /// Which relay is tried next while the tunnel is bound on none, and when.
 pub(super) struct Walk {
     relays: usize,
+    /// The relay the tunnel was on, which a failover is reported from.
     began: usize,
+    /// Where each round of the relays starts.
+    first: usize,
     pub(super) at: usize,
     backoff: Duration,
 }
 
 impl Walk {
     pub(super) fn new(relays: usize, began: usize) -> Self {
-        Self { relays, began, at: began, backoff: Duration::from_secs(1) }
+        Self { relays, began, first: began, at: began, backoff: Duration::from_secs(1) }
     }
 
-    /// The relay it is at came to nothing: go to the next. Back where it began
-    /// it has tried them all, and waits before it goes on, for this long.
+    /// A walk that leaves relay `left`, which is stopping: it goes to the next
+    /// relay first, and comes to `left` last. With one relay that is `left`.
+    pub(super) fn past(relays: usize, left: usize) -> Self {
+        let first = (left + 1) % relays;
+        Self { relays, began: left, first, at: first, backoff: Duration::from_secs(1) }
+    }
+
+    /// The relay it is at came to nothing: go to the next. Back where the round
+    /// started it has tried them all, and waits before it goes on, for this long.
     pub(super) fn step(&mut self) -> Option<Duration> {
         self.at = (self.at + 1) % self.relays;
-        if self.at != self.began {
+        if self.at != self.first {
             return None;
         }
         let wait = self.backoff;
@@ -1241,13 +1278,16 @@ pub(super) fn report_failing_back(
 ///
 /// `active_idx` is owned by the caller so that reconnect cycles are sticky: when
 /// the forwarder drops and we reconnect, we resume on the same relay we were
-/// using (and only step forward on sustained failure).
+/// using (and only step forward on sustained failure) — unless that relay is
+/// `stopping` ([`RelayLink::relay_stopping`]), when the walk starts at the next
+/// one and comes back to it last ([`Walk::past`]).
 ///
 /// `active_idx_tx` publishes the currently-active relay index to observers
 /// (stats snapshot).
 pub async fn connect_with_retry(
     params: &RelayTunnelParams,
     active_idx: &mut usize,
+    stopping: bool,
     active_idx_tx: &watch::Sender<usize>,
     state_tx: &watch::Sender<RelayTunnelState>,
     cancel: CancellationToken,
@@ -1258,7 +1298,12 @@ pub async fn connect_with_retry(
     }
 
     let n = params.relay_addrs.len();
-    let mut walk = Walk::new(n, if *active_idx < n { *active_idx } else { 0 });
+    let on = if *active_idx < n { *active_idx } else { 0 };
+    let mut walk = Walk::new(n, on);
+    if stopping {
+        walk = Walk::past(n, on);
+        active_idx_tx.send_replace(walk.at);
+    }
     let mut refusals = Refusals::none(params);
 
     loop {
@@ -1562,6 +1607,7 @@ mod tests {
                 tunnel_bind_secret: Some("ab".repeat(32)),
                 failback_rtt_gate_ms: 50,
                 timing: Default::default(),
+                connections: Default::default(),
             });
             let id = params.tunnel_id;
             let (state_tx, state) = watch::channel(Connecting);
@@ -1572,7 +1618,7 @@ mod tests {
                 let (active_tx, _active) = watch::channel(0);
                 let (cancel, events) = (token.clone(), event_tx.clone());
                 let mut link =
-                    connect_with_retry(&params, &mut 0, &active_tx, &state_tx, cancel, events).await?;
+                    connect_with_retry(&params, &mut 0, false, &active_tx, &state_tx, cancel, events).await?;
                 let conn = link.conn().clone();
                 tokio::spawn(async move {
                     let relay_addr = &params.relay_addrs[0];
@@ -1716,6 +1762,7 @@ mod tests {
                 tunnel_bind_secret: token.is_some().then(|| secret.clone()),
                 failback_rtt_gate_ms: 50,
                 timing: Default::default(),
+                connections: Default::default(),
             });
             let mut on_the_wire = serde_json::json!({
                 "type": "tunnel_bind", "tunnel_id": id, "direction": want.0, "protocol": want.1,
@@ -2155,6 +2202,26 @@ mod tests {
         }
     }
 
+    /// Leaving a relay that is stopping: the other first, the one left next
+    /// without a wait, and a wait only once both have been tried. A failover is
+    /// reported from the one left.
+    #[test]
+    fn a_relay_that_stops_is_tried_last() {
+        for left in [0, 1] {
+            let mut walk = Walk::past(2, left);
+            assert_eq!((walk.at, walk.began), (1 - left, left));
+            for wait in [1, 2, 4, 8] {
+                assert_eq!(walk.step(), None);
+                assert_eq!(walk.at, left);
+                assert_eq!(walk.step(), Some(Duration::from_secs(wait)));
+                assert_eq!(walk.at, 1 - left);
+            }
+        }
+        let mut walk = Walk::past(1, 0);
+        assert_eq!((walk.at, walk.began), (0, 0));
+        assert_eq!(walk.step(), Some(Duration::from_secs(1)));
+    }
+
     /// When a tunnel tries its other relay, in seconds.
     struct Tries {
         rule: OtherRelay,
@@ -2302,8 +2369,9 @@ mod tests {
     /// What the tests have no time for.
     #[test]
     fn how_long_a_tunnel_waits() {
-        let Timing { connect, waiting, settle, failback, refresh } = Timing::default();
-        assert_eq!([connect, waiting, settle, failback, refresh].map(|t| t.as_secs()), [6, 10, 1, 60, 60]);
+        let Timing { connect, waiting, settle, failback, refresh, reconnect } = Timing::default();
+        let all = [connect, waiting, settle, failback, refresh, reconnect];
+        assert_eq!(all.map(|t| t.as_secs()), [6, 10, 1, 60, 60, 1]);
     }
 
     fn gone(reason: &str) -> Option<Trouble> {

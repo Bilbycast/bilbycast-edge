@@ -263,8 +263,10 @@ const DEFAULT_HEAP_TRIM_SECS: u64 = 60;
 /// `packaging/bilbycast-edge.service` allows the whole stop `TimeoutStopSec=20`
 /// before it sends SIGKILL. The API server's graceful close comes first —
 /// bounded at 5 s on the TLS listener — then the NMOS mDNS-SD withdrawal
-/// (bounded at 1 s, normally milliseconds), and the tunnels and the bond policy
-/// routes torn down after the flows need what is left. A flow's own stop waits
+/// (bounded at 1 s, normally milliseconds), and the tunnels (whose QUIC
+/// connections are closed saying why, bounded at
+/// `tunnel::manager::SHUTDOWN_CLOSE_WAIT`, 1 s) and the bond policy routes
+/// torn down after the flows need what is left. A flow's own stop waits
 /// up to 10 s for its recorder to finish closing segments, and on a stalled
 /// replay volume it waits all of it; flows stop concurrently, so this is that
 /// wait once, not once per recording flow, and the bound keeps a disk that

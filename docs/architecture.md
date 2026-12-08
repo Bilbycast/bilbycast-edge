@@ -370,7 +370,9 @@ treat TS payloads as opaque bytes or maintain independent state.
   │     └─▶ Flow-N cancel_token.cancel()
   │           └─▶ (same hierarchy)
   │
-  ├─▶ TunnelManager.stop_all()
+  ├─▶ TunnelManager.stop_all() — every QUIC tunnel connection closed with
+  │     CLOSE_SHUTTING_DOWN, ≤ 1 s for the closes to go out (none waited
+  │     with no QUIC tunnel up)
   │
   └─▶ BondRouteManager.teardown_all()
 
