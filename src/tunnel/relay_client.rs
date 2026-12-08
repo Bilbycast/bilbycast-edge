@@ -88,6 +88,20 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// its peer ([`RelayLink::bind_again`]).
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long a tunnel whose relay connection was lost waits before it connects
+/// again, to the relay it was on. Not waited when the relay closed it saying it
+/// is stopping ([`RelayLink::relay_stopping`]) and the tunnel has another relay
+/// to go to first.
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
+/// How long after a relay said it is stopping the tunnel takes that relay to be
+/// restarting ([`Restart`]). A relay that is stopping refuses new connections
+/// while quinn drains the ones it closed, and one restarted with
+/// `require_bind_auth` refuses each tunnel's bind until the manager has sent it
+/// the tunnel's authorization again, which it does one tunnel at a time once the
+/// relay's link to it is up again. Longer than that takes when nothing is wrong.
+const RESTART_WINDOW: Duration = Duration::from_secs(15);
+
 /// The waits above that a test has no time for.
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -96,6 +110,8 @@ pub struct Timing {
     pub settle: Duration,
     pub failback: Duration,
     pub refresh: Duration,
+    pub reconnect: Duration,
+    pub restart: Duration,
 }
 
 impl Default for Timing {
@@ -106,6 +122,8 @@ impl Default for Timing {
             settle: SETTLE,
             failback: FAILBACK_INTERVAL,
             refresh: REFRESH_INTERVAL,
+            reconnect: RECONNECT_DELAY,
+            restart: RESTART_WINDOW,
         }
     }
 }
@@ -154,6 +172,9 @@ pub struct RelayTunnelParams {
     /// primary ([`other_relay`]).
     pub failback_rtt_gate_ms: u32,
     pub timing: Timing,
+    /// Where the tunnel's connections are held, for the edge to close them
+    /// as it stops (`TunnelManager::stop_all`).
+    pub connections: quic::Connections,
 }
 
 /// The relay's reason for refusing our bind.
@@ -244,6 +265,8 @@ pub struct RelayLink {
     /// How often we bind again while it is not, and when next.
     refresh_interval: Option<Duration>,
     refresh: Option<Instant>,
+    /// The connection's place among those the edge closes as it stops.
+    _held: quic::Held,
 }
 
 impl RelayLink {
@@ -264,10 +287,10 @@ impl RelayLink {
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("relay '{relay_addr}' resolved to no addresses"))?;
             let conn = quic::connect(&endpoint, resolved, "relay").await?;
-            Ok::<_, anyhow::Error>((resolved, conn))
+            Ok::<_, anyhow::Error>((resolved, endpoint, conn))
         };
         let within = params.timing.connect;
-        let (resolved, conn) = timeout(within, connect)
+        let (resolved, endpoint, conn) = timeout(within, connect)
             .await
             .map_err(|_| anyhow::anyhow!("connect to relay {relay_addr} timed out after {within:?}"))??;
         tracing::info!(
@@ -276,11 +299,12 @@ impl RelayLink {
             resolved = %resolved,
             "Connected to relay"
         );
-        Self::open(conn, params).await
+        let held = params.connections.hold(&endpoint, &conn);
+        Self::open(conn, held, params).await
     }
 
     /// Open the control stream, and introduce ourselves on it.
-    async fn open(conn: Connection, params: &RelayTunnelParams) -> Result<Self> {
+    async fn open(conn: Connection, held: quic::Held, params: &RelayTunnelParams) -> Result<Self> {
         let (mut control, control_recv) = conn.open_bi().await?;
 
         // Send protocol version handshake (new relays respond with HelloAck; old relays ignore it)
@@ -319,6 +343,7 @@ impl RelayLink {
             has_met: false,
             refresh_interval: (params.relay_addrs.len() > 1).then_some(params.timing.refresh),
             refresh: None,
+            _held: held,
         })
     }
 
@@ -351,6 +376,14 @@ impl RelayLink {
     /// The connection, for what the tunnel carries.
     pub fn conn(&self) -> &Connection {
         &self.handle.conn
+    }
+
+    /// Whether the relay closed the connection because it is stopping: a
+    /// relay after v0.21.0 does on SIGTERM or SIGINT, with
+    /// [`protocol::CLOSE_SHUTTING_DOWN`]. One up to v0.21.0 was killed by
+    /// SIGTERM, and said nothing.
+    pub fn relay_stopping(&self) -> bool {
+        quic::closed_by_stopping_peer(self.conn())
     }
 
     /// What [`other_relay`] needs of the link the tunnel is on.
@@ -590,7 +623,12 @@ impl RelayLink {
             }
         };
         tracing::warn!(tunnel_id = %self.tunnel_id, relay = %relay_addr, "Leaving the relay connection: {why}");
-        self.conn().close(0u32.into(), b"");
+        // One the relay has closed keeps the relay's reason, which says whether
+        // it is stopping (`relay_stopping`): closing it again would put
+        // `LocallyClosed` in its place.
+        if self.conn().close_reason().is_none() {
+            self.conn().close(0u32.into(), b"");
+        }
     }
 }
 
@@ -743,21 +781,42 @@ fn bind_message(params: &RelayTunnelParams) -> EdgeMessage {
 /// Which relay is tried next while the tunnel is bound on none, and when.
 pub(super) struct Walk {
     relays: usize,
+    /// The relay the tunnel was on, which a failover is reported from.
     began: usize,
+    /// Where each round of the relays starts.
+    first: usize,
     pub(super) at: usize,
     backoff: Duration,
 }
 
 impl Walk {
+    /// What is waited after the first round, which doubles each round to a
+    /// minute.
+    const FIRST_WAIT: Duration = Duration::from_secs(1);
+
     pub(super) fn new(relays: usize, began: usize) -> Self {
-        Self { relays, began, at: began, backoff: Duration::from_secs(1) }
+        Self { relays, began, first: began, at: began, backoff: Self::FIRST_WAIT }
     }
 
-    /// The relay it is at came to nothing: go to the next. Back where it began
-    /// it has tried them all, and waits before it goes on, for this long.
+    /// A walk that leaves relay `left`, which is stopping: it goes to the next
+    /// relay first, and comes to `left` last. With one relay that is `left`.
+    pub(super) fn past(relays: usize, left: usize) -> Self {
+        let first = (left + 1) % relays;
+        Self { relays, began: left, first, at: first, backoff: Self::FIRST_WAIT }
+    }
+
+    /// The relay it is at is restarting ([`Restart`]): what is waited next, if
+    /// anything is, is the first wait again rather than twice the last, so that
+    /// the tunnel is up about a second after the relay will have it.
+    pub(super) fn soon(&mut self) {
+        self.backoff = Self::FIRST_WAIT;
+    }
+
+    /// The relay it is at came to nothing: go to the next. Back where the round
+    /// started it has tried them all, and waits before it goes on, for this long.
     pub(super) fn step(&mut self) -> Option<Duration> {
         self.at = (self.at + 1) % self.relays;
-        if self.at != self.began {
+        if self.at != self.first {
             return None;
         }
         let wait = self.backoff;
@@ -867,23 +926,76 @@ impl OtherRelay {
     }
 }
 
+/// A relay that closed the tunnel's connection saying it is stopping
+/// ([`RelayLink::relay_stopping`]), which the tunnel takes to be restarting for
+/// [`Timing::restart`] (15 s) from then.
+///
+/// Meanwhile that relay refusing the tunnel is what a restart looks like, not
+/// an alarm ([`Refusals`]): a connection is refused while the relay drains the
+/// ones it closed, and a restarted relay with `require_bind_auth` refuses each
+/// tunnel's bind until the manager has sent it the tunnel's authorization again.
+/// The tunnel tries it again a second later each time ([`Walk::soon`]). Up to
+/// v0.118.0 such a refusal was a Critical event and the wait doubled, which the
+/// edges' 25 s idle timeout hid while a relay that stopped said nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct Restart {
+    relay: usize,
+    until: Instant,
+}
+
+impl Restart {
+    /// Relay `relay` has just said that it is stopping.
+    pub fn of(relay: usize, timing: &Timing) -> Self {
+        Self { relay, until: Instant::now() + timing.restart }
+    }
+}
+
 /// The relays that have refused our bind since we began. That is an alarm once,
-/// and a refusal may go on for as long as nobody sees to it.
-struct Refusals(Vec<bool>);
+/// and a refusal may go on for as long as nobody sees to it — but for one from a
+/// relay that is restarting ([`Restart`]), which is a Warning once.
+struct Refusals {
+    alarmed: Vec<bool>,
+    restart: Option<Restart>,
+    warned: bool,
+}
 
 impl Refusals {
-    fn none(params: &RelayTunnelParams) -> Self {
-        Self(vec![false; params.relay_addrs.len()])
+    fn new(params: &RelayTunnelParams, restart: Option<Restart>) -> Self {
+        Self { alarmed: vec![false; params.relay_addrs.len()], restart, warned: false }
     }
 
-    fn report(&mut self, params: &RelayTunnelParams, idx: usize, e: &BindRejected, events: &EventSender) {
+    /// Whether relay `idx` is taken to be restarting.
+    fn restarting(&self, idx: usize) -> bool {
+        self.restart.is_some_and(|restart| restart.relay == idx && Instant::now() < restart.until)
+    }
+
+    /// Relay `idx` refused our bind. Whether that is the relay restarting.
+    fn report(&mut self, params: &RelayTunnelParams, idx: usize, e: &BindRejected, events: &EventSender) -> bool {
         let relay_addr = &params.relay_addrs[idx];
+        if self.restarting(idx) {
+            tracing::info!(
+                tunnel_id = %params.tunnel_id,
+                relay = %relay_addr,
+                "Tunnel bind refused by a relay that has just restarted, until the manager \
+                 sends it the tunnel's authorization again: {e}"
+            );
+            if !std::mem::replace(&mut self.warned, true) {
+                events.emit_flow_with_details(
+                    EventSeverity::Warning,
+                    category::TUNNEL,
+                    format!("Tunnel bind refused by a relay that has just restarted: {e}"),
+                    &params.tunnel_id.to_string(),
+                    serde_json::json!({ "relay_addr": relay_addr }),
+                );
+            }
+            return true;
+        }
         tracing::warn!(
             tunnel_id = %params.tunnel_id,
             relay = %relay_addr,
             "Tunnel bind rejected by relay: {e}"
         );
-        if !std::mem::replace(&mut self.0[idx], true) {
+        if !std::mem::replace(&mut self.alarmed[idx], true) {
             events.emit_flow_with_details(
                 EventSeverity::Critical,
                 category::TUNNEL,
@@ -892,6 +1004,7 @@ impl Refusals {
                 serde_json::json!({ "relay_addr": relay_addr }),
             );
         }
+        false
     }
 }
 
@@ -921,15 +1034,18 @@ impl Drop for Second {
 /// goes on for as long as the tunnel waits for its peer, which may have lost its
 /// path to the relay the tunnel is on, and, if the primary is near enough, while
 /// the tunnel is up on its backup. The peer needs to know nothing of it: an older
-/// one binds where it happens to look.
+/// one binds where it happens to look. The other relay may be one that has just
+/// said it is stopping (`restart`).
 pub async fn other_relay(
     params: &RelayTunnelParams,
     idx: usize,
     active: &LinkHandle,
     state: watch::Receiver<RelayTunnelState>,
+    restart: Option<Restart>,
     events: &EventSender,
 ) -> (usize, RelayLink) {
-    other_relay_refusing(params, idx, active, state, &mut Refusals::none(params), events).await
+    let refusals = &mut Refusals::new(params, restart);
+    other_relay_refusing(params, idx, active, state, refusals, events).await
 }
 
 async fn other_relay_refusing(
@@ -1241,13 +1357,17 @@ pub(super) fn report_failing_back(
 ///
 /// `active_idx` is owned by the caller so that reconnect cycles are sticky: when
 /// the forwarder drops and we reconnect, we resume on the same relay we were
-/// using (and only step forward on sustained failure).
+/// using (and only step forward on sustained failure) — unless that relay has
+/// just said it is stopping (`left`, [`RelayLink::relay_stopping`]), when the
+/// walk starts at the next one and comes back to it last ([`Walk::past`]), and
+/// that relay refusing the tunnel is taken for its restart ([`Restart`]).
 ///
 /// `active_idx_tx` publishes the currently-active relay index to observers
 /// (stats snapshot).
 pub async fn connect_with_retry(
     params: &RelayTunnelParams,
     active_idx: &mut usize,
+    left: Option<Restart>,
     active_idx_tx: &watch::Sender<usize>,
     state_tx: &watch::Sender<RelayTunnelState>,
     cancel: CancellationToken,
@@ -1258,8 +1378,13 @@ pub async fn connect_with_retry(
     }
 
     let n = params.relay_addrs.len();
-    let mut walk = Walk::new(n, if *active_idx < n { *active_idx } else { 0 });
-    let mut refusals = Refusals::none(params);
+    let on = if *active_idx < n { *active_idx } else { 0 };
+    let mut walk = Walk::new(n, on);
+    if left.is_some() {
+        walk = Walk::past(n, on);
+        active_idx_tx.send_replace(walk.at);
+    }
+    let mut refusals = Refusals::new(params, left);
 
     loop {
         let relay_addr: &str = &params.relay_addrs[walk.at];
@@ -1283,6 +1408,7 @@ pub async fn connect_with_retry(
             Err(e) => {
                 let err_msg = e.to_string();
                 let is_waiting_timeout = err_msg.contains(WAITING_TIMEOUT_MSG);
+                let mut restarting = false;
 
                 if is_waiting_timeout {
                     // Expected, not a hard failure.
@@ -1292,7 +1418,16 @@ pub async fn connect_with_retry(
                         "Peer not there (waiting timeout)"
                     );
                 } else if let Some(e) = e.downcast_ref() {
-                    refusals.report(params, walk.at, e, &event_sender);
+                    restarting = refusals.report(params, walk.at, e, &event_sender);
+                } else if refusals.restarting(walk.at) && quic::refused(&e) {
+                    // What a relay that is still stopping answers: its endpoint
+                    // is closed. Not a failure to report.
+                    tracing::info!(
+                        tunnel_id = %params.tunnel_id,
+                        relay = %relay_addr,
+                        "The relay is still stopping: {e}"
+                    );
+                    restarting = true;
                 } else {
                     event_sender.emit_flow_with_details(
                         EventSeverity::Warning,
@@ -1310,7 +1445,11 @@ pub async fn connect_with_retry(
 
                 // Step to the next relay in the list. If that brings us back
                 // to where we began we've tried every relay once this cycle —
-                // sleep with exponential backoff before the next round.
+                // sleep with exponential backoff before the next round, but
+                // for a second only after a relay that is restarting.
+                if restarting {
+                    walk.soon();
+                }
                 let pause = walk.step();
                 active_idx_tx.send_replace(walk.at);
                 if let Some(backoff) = pause {
@@ -1386,6 +1525,12 @@ pub(super) mod stand_in {
             let mut session = self.session().await;
             let bind = session.next().await;
             (session, bind)
+        }
+
+        /// The next connection to come, which the relay refuses, as a relay
+        /// whose endpoint is closed does: one that is stopping.
+        pub(crate) async fn refuses(&self) {
+            soon("a connection", self.endpoint.accept()).await.unwrap().refuse();
         }
 
         /// The next connection to come, which the relay ends before any bind.
@@ -1562,6 +1707,7 @@ mod tests {
                 tunnel_bind_secret: Some("ab".repeat(32)),
                 failback_rtt_gate_ms: 50,
                 timing: Default::default(),
+                connections: Default::default(),
             });
             let id = params.tunnel_id;
             let (state_tx, state) = watch::channel(Connecting);
@@ -1572,7 +1718,7 @@ mod tests {
                 let (active_tx, _active) = watch::channel(0);
                 let (cancel, events) = (token.clone(), event_tx.clone());
                 let mut link =
-                    connect_with_retry(&params, &mut 0, &active_tx, &state_tx, cancel, events).await?;
+                    connect_with_retry(&params, &mut 0, None, &active_tx, &state_tx, cancel, events).await?;
                 let conn = link.conn().clone();
                 tokio::spawn(async move {
                     let relay_addr = &params.relay_addrs[0];
@@ -1716,6 +1862,7 @@ mod tests {
                 tunnel_bind_secret: token.is_some().then(|| secret.clone()),
                 failback_rtt_gate_ms: 50,
                 timing: Default::default(),
+                connections: Default::default(),
             });
             let mut on_the_wire = serde_json::json!({
                 "type": "tunnel_bind", "tunnel_id": id, "direction": want.0, "protocol": want.1,
@@ -2155,6 +2302,39 @@ mod tests {
         }
     }
 
+    /// Leaving a relay that is stopping: the other first, the one left next
+    /// without a wait, and a wait only once both have been tried. A failover is
+    /// reported from the one left.
+    #[test]
+    fn a_relay_that_stops_is_tried_last() {
+        for left in [0, 1] {
+            let mut walk = Walk::past(2, left);
+            assert_eq!((walk.at, walk.began), (1 - left, left));
+            for wait in [1, 2, 4, 8] {
+                assert_eq!(walk.step(), None);
+                assert_eq!(walk.at, left);
+                assert_eq!(walk.step(), Some(Duration::from_secs(wait)));
+                assert_eq!(walk.at, 1 - left);
+            }
+        }
+        let mut walk = Walk::past(1, 0);
+        assert_eq!((walk.at, walk.began), (0, 0));
+        assert_eq!(walk.step(), Some(Duration::from_secs(1)));
+    }
+
+    /// A relay that is restarting is tried again a second later each time, and
+    /// the waits double again from there once it no longer is.
+    #[test]
+    fn a_relay_that_restarts_is_tried_again_a_second_later() {
+        let mut walk = Walk::past(1, 0);
+        for _ in 0..4 {
+            walk.soon();
+            assert_eq!(walk.step(), Some(Duration::from_secs(1)));
+        }
+        assert_eq!(walk.step(), Some(Duration::from_secs(2)));
+        assert_eq!(walk.step(), Some(Duration::from_secs(4)));
+    }
+
     /// When a tunnel tries its other relay, in seconds.
     struct Tries {
         rule: OtherRelay,
@@ -2302,8 +2482,9 @@ mod tests {
     /// What the tests have no time for.
     #[test]
     fn how_long_a_tunnel_waits() {
-        let Timing { connect, waiting, settle, failback, refresh } = Timing::default();
-        assert_eq!([connect, waiting, settle, failback, refresh].map(|t| t.as_secs()), [6, 10, 1, 60, 60]);
+        let Timing { connect, waiting, settle, failback, refresh, reconnect, restart } = Timing::default();
+        let all = [connect, waiting, settle, failback, refresh, reconnect, restart];
+        assert_eq!(all.map(|t| t.as_secs()), [6, 10, 1, 60, 60, 1, 15]);
     }
 
     fn gone(reason: &str) -> Option<Trouble> {

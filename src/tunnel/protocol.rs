@@ -103,6 +103,24 @@ pub const PEER_DISCONNECTED: &str = "peer disconnected";
 /// See [`PEER_DISCONNECTED`].
 pub const PEER_UNBOUND: &str = "peer unbound";
 
+/// The QUIC application close code of a connection closed because the process
+/// that closed it is stopping: a relay after v0.21.0 closes every edge's
+/// connection with it on SIGTERM or SIGINT, and an edge after v0.118.0 closes
+/// its tunnels' with it as it stops. Every other close is code 0.
+///
+/// An edge after v0.118.0 that reads it from a relay connects to the tunnel's
+/// other relay at once if it has two, or to the same one after its usual second
+/// if not, and takes that relay refusing it for 15 s as its restart, not as an
+/// alarm (`relay_client::Restart`). A peer that does not know the code takes it
+/// as any other close, so it is not a message and [`TUNNEL_PROTOCOL_VERSION`]
+/// stays. `bilbycast-relay/src/protocol.rs` has the same value. Not 1, which the
+/// relay resets a data stream with when its opener holds no side of the tunnel,
+/// so that one number does not mean two things.
+pub const CLOSE_SHUTTING_DOWN: u32 = 2;
+/// The reason an edge closes with [`CLOSE_SHUTTING_DOWN`]. A relay's is
+/// `relay shutting down`; only the code is read.
+pub const EDGE_SHUTTING_DOWN: &[u8] = b"edge shutting down";
+
 // ── Direct mode messages ──
 
 /// Messages exchanged on the control stream of a direct edge-to-edge connection.

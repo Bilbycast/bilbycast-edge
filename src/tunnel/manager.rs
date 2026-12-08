@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::carrier::{self, Carrier};
 use super::config::{TunnelConfig, TunnelDirection, TunnelMode, TunnelProtocol, TunnelTransport};
+use super::quic;
 use super::relay_client::{self, RelayTunnelParams, RelayTunnelState};
 use super::tcp_forwarder::{self, TcpForwarderStats};
 use super::udp_forwarder::{self, UdpForwarderStats};
@@ -93,7 +94,17 @@ pub struct TunnelManager {
     manager_node_id: OnceLock<String>,
     /// Event sender for forwarding operational events to the manager.
     event_sender: EventSender,
+    /// The QUIC connections the tunnels are on, closed saying why by
+    /// [`Self::stop_all`].
+    connections: quic::Connections,
 }
+
+/// How long a stopping edge waits for its tunnels' QUIC connections to have
+/// been closed ([`quic::close`]). The close goes out at once; this is the
+/// bound on quinn's draining. One second, because `main` gives the whole stop
+/// `TimeoutStopSec=20` and spends up to 16 s of it before the tunnels (the API
+/// server 5 s, the mDNS withdrawal 1 s, the flows 10 s).
+pub const SHUTDOWN_CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 impl TunnelManager {
     pub fn new(event_sender: EventSender) -> Self {
@@ -101,6 +112,7 @@ impl TunnelManager {
             tunnels: Arc::new(DashMap::new()),
             manager_node_id: OnceLock::new(),
             event_sender,
+            connections: quic::Connections::default(),
         }
     }
 
@@ -280,6 +292,7 @@ impl TunnelManager {
             tunnel_bind_secret: config.tunnel_bind_secret.clone(),
             failback_rtt_gate_ms: config.failback_rtt_gate_ms(),
             timing: Default::default(),
+            connections: self.connections.clone(),
         };
 
         // Create cipher from encryption key
@@ -364,6 +377,7 @@ impl TunnelManager {
         let config_name = config.name.clone();
         let tunnels = self.tunnels.clone();
         let event_sender = self.event_sender.clone();
+        let connections = self.connections.clone();
 
         tokio::spawn(async move {
             // Retry the full direct-tunnel lifecycle (connect/accept + auth +
@@ -388,6 +402,7 @@ impl TunnelManager {
                     cancel.clone(),
                     udp_stats.clone(),
                     tcp_stats.clone(),
+                    connections.clone(),
                 )
                 .await;
 
@@ -693,12 +708,23 @@ impl TunnelManager {
             .collect()
     }
 
-    /// Stop all tunnels (called during graceful shutdown).
+    /// Stop all tunnels (called during graceful shutdown), and close their QUIC
+    /// connections with [`protocol::CLOSE_SHUTTING_DOWN`](super::protocol::CLOSE_SHUTTING_DOWN),
+    /// waiting up to [`SHUTDOWN_CLOSE_WAIT`] for the closes to be sent. With no
+    /// QUIC connection open it waits for nothing.
+    ///
+    /// Up to v0.118.0 the connections were dropped with the process, so a relay
+    /// or a direct peer found out at its 25 s idle timeout. The native-UDP
+    /// tunnels hold no connection to close: their peer stops hearing them.
     pub async fn stop_all(&self) {
+        // Taken before the tunnels stop: a tunnel's task drops its connection as
+        // it stops, which closes it with code 0, saying nothing.
+        let open = self.connections.taken();
         for entry in self.tunnels.iter() {
             entry.cancel.cancel();
         }
         self.tunnels.clear();
+        quic::close(open, SHUTDOWN_CLOSE_WAIT).await;
         tracing::info!("All tunnels stopped");
     }
 }
@@ -915,17 +941,23 @@ async fn run_relay_tunnel(
 ) -> anyhow::Result<()> {
     let tunnel_id = params.tunnel_id;
     let tunnel_id_str = tunnel_id.to_string();
-    let reconnect_delay = Duration::from_secs(1);
+    let reconnect_delay = params.timing.reconnect;
 
     // Active relay index — persists across reconnects so the tunnel stays
-    // sticky on the same relay unless it fails to reconnect.
+    // sticky on the same relay unless it fails to reconnect, or the relay
+    // closed the connection saying that it is stopping.
     let mut idx = 0;
+    // The relay that last closed the connection saying it is stopping, and
+    // whether the connection lost last was closed so.
+    let mut restart: Option<relay_client::Restart> = None;
+    let mut relay_stopping = false;
 
     loop {
         // Run the failover walker, until both sides are on a relay.
         let mut link = relay_client::connect_with_retry(
             &params,
             &mut idx,
+            restart.filter(|_| relay_stopping),
             &active_idx_tx,
             &state_tx,
             cancel.clone(),
@@ -960,7 +992,7 @@ async fn run_relay_tunnel(
                 ended = &mut forwarder => break ended,
                 _ = link.hold(&params.relay_addrs[idx], &state_tx, &event_sender) => break (&mut forwarder).await,
                 (to, next) = relay_client::other_relay(
-                    &params, idx, &active, state_tx.subscribe(), &event_sender,
+                    &params, idx, &active, state_tx.subscribe(), restart, &event_sender,
                 ) => {
                     // The peer is told at the same time, and what it sends until
                     // it has moved too comes by the relay we leave.
@@ -1016,23 +1048,43 @@ async fn run_relay_tunnel(
             return Err(anyhow::anyhow!("{e}"));
         }
 
-        tracing::warn!(
-            tunnel_id = %tunnel_id,
-            "Relay tunnel connection lost: {e}, reconnecting in {reconnect_delay:?}"
-        );
+        // A relay after v0.21.0 that is stopping says so as it closes. On a
+        // tunnel with two relays the other is where to go, at once: this one is
+        // going away, and coming back to it first would cost the connect
+        // timeout or the relay's restart. With one relay there is nowhere else,
+        // and nothing to gain by dialling it sooner: it refuses connections
+        // until it has drained the ones it closed. Either way, for a while that
+        // relay refusing the tunnel is taken for its restart.
+        relay_stopping = link.relay_stopping();
+        if relay_stopping {
+            restart = Some(relay_client::Restart::of(idx, &params.timing));
+        }
+        let at_once = relay_stopping && params.relay_addrs.len() > 1;
+        let again = match (relay_stopping, at_once) {
+            (true, true) => "the relay is stopping, connecting to the other relay now".to_string(),
+            (true, false) => format!("the relay is stopping, connecting to it again in {reconnect_delay:?}"),
+            (false, _) => format!("reconnecting in {reconnect_delay:?}"),
+        };
+        tracing::warn!(tunnel_id = %tunnel_id, "Relay tunnel connection lost: {e}, {again}");
         event_sender.emit_flow_with_details(
             EventSeverity::Warning,
             category::TUNNEL,
             format!("Tunnel disconnected from relay: {e}"),
             &tunnel_id_str,
-            serde_json::json!({ "tunnel_name": tunnel_name, "reason": e.to_string() }),
+            serde_json::json!({
+                "tunnel_name": tunnel_name,
+                "reason": e.to_string(),
+                "relay_stopping": relay_stopping,
+            }),
         );
 
         state_tx.send_replace(RelayTunnelState::Connecting);
 
-        tokio::select! {
-            _ = tokio::time::sleep(reconnect_delay) => {}
-            _ = cancel.cancelled() => return Ok(()),
+        if !at_once {
+            tokio::select! {
+                _ = tokio::time::sleep(reconnect_delay) => {}
+                _ = cancel.cancelled() => return Ok(()),
+            }
         }
     }
 }
@@ -1060,6 +1112,7 @@ fn report_failback(
 }
 
 /// Main lifecycle for a direct-mode tunnel.
+#[allow(clippy::too_many_arguments)]
 async fn run_direct_tunnel(
     config: TunnelConfig,
     tunnel_id: Uuid,
@@ -1071,11 +1124,12 @@ async fn run_direct_tunnel(
     cancel: CancellationToken,
     udp_stats: Option<Arc<UdpForwarderStats>>,
     tcp_stats: Option<Arc<TcpForwarderStats>>,
+    connections: quic::Connections,
 ) -> anyhow::Result<()> {
+    use super::auth;
     use super::protocol::{ALPN_DIRECT, PeerMessage};
-    use super::{auth, quic};
 
-    let conn = match direction {
+    let (endpoint, conn) = match direction {
         // Ingress in direct mode = this edge is the QUIC server (has public IP)
         TunnelDirection::Ingress => {
             let listen_addr: SocketAddr = config
@@ -1140,7 +1194,7 @@ async fn run_direct_tunnel(
                 }
             }
 
-            conn
+            (endpoint, conn)
         }
 
         // Egress in direct mode = this edge connects to the public peer
@@ -1179,9 +1233,10 @@ async fn run_direct_tunnel(
                 }
             }
 
-            conn
+            (endpoint, conn)
         }
     };
+    let _held = connections.hold(&endpoint, &conn);
 
     state_tx.send_replace(RelayTunnelState::Ready);
 
@@ -1620,6 +1675,105 @@ mod relay_notice_tests {
 }
 
 #[cfg(test)]
+mod shutdown_close_tests {
+    //! What a stopping edge tells the other end of each QUIC tunnel.
+    use super::*;
+    use crate::manager::events::event_channel;
+    use crate::tunnel::protocol::{
+        self, ALPN_DIRECT, CLOSE_SHUTTING_DOWN, EDGE_SHUTTING_DOWN, PeerMessage, RelayMessage,
+    };
+    use crate::tunnel::relay_client::stand_in::*;
+    use tokio::net::UdpSocket;
+
+    /// The connection was closed saying the edge stops.
+    async fn closed_saying_why(conn: &quinn::Connection) {
+        match soon("the close", conn.closed()).await {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, quinn::VarInt::from_u32(CLOSE_SHUTTING_DOWN));
+                assert_eq!(&close.reason[..], EDGE_SHUTTING_DOWN);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A relay is told that the edge stops, rather than finding out at its
+    /// 25 s idle timeout. Up to v0.118.0 the connection was dropped with the
+    /// process.
+    #[tokio::test]
+    async fn a_stopping_edge_tells_its_relay() {
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = StandIn::start();
+        let id = Uuid::new_v4();
+        let (event_tx, mut events) = event_channel();
+        let manager = TunnelManager::new(event_tx);
+        let config = serde_json::json!({
+            "id": id, "name": "t", "protocol": "udp", "mode": "relay", "direction": "ingress",
+            "local_addr": app.local_addr().unwrap(), "relay_addrs": [relay.addr],
+        });
+        manager.create_tunnel(serde_json::from_value(config).unwrap()).await.unwrap();
+        let (mut session, _bind) = relay.binding().await;
+        session.answer(RelayMessage::TunnelReady { tunnel_id: id }).await;
+        soon("ready", async {
+            while manager.tunnel_status(&id.to_string()).map(|s| s.state).as_deref() != Some("ready") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        while events.try_recv().is_ok() {}
+
+        manager.stop_all().await;
+        closed_saying_why(&session.conn).await;
+        assert!(!relay.is_dialled(Duration::from_millis(300)).await);
+        if let Ok(event) = events.try_recv() {
+            panic!("{event:?}");
+        }
+    }
+
+    /// So is a direct peer.
+    #[tokio::test]
+    async fn a_stopping_edge_tells_its_direct_peer() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let peer = quic::make_server_endpoint(any, ALPN_DIRECT, None, None).unwrap();
+        // Where the egress side listens for what it sends into the tunnel.
+        let local_addr = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let id = Uuid::new_v4();
+        let (event_tx, _events) = event_channel();
+        let manager = TunnelManager::new(event_tx);
+        let config = serde_json::json!({
+            "id": id, "name": "t", "protocol": "udp", "mode": "direct", "direction": "egress",
+            "local_addr": local_addr, "peer_addr": peer.local_addr().unwrap(),
+            "tunnel_psk": "ab".repeat(32),
+        });
+        manager.create_tunnel(serde_json::from_value(config).unwrap()).await.unwrap();
+        let conn = soon("the peer's connection", async { peer.accept().await.unwrap().await.unwrap() }).await;
+        let (mut send, mut recv) = soon("its control stream", conn.accept_bi()).await.unwrap();
+        let auth: PeerMessage = protocol::read_message(&mut recv).await.unwrap();
+        assert!(matches!(auth, PeerMessage::PeerAuth { .. }), "{auth:?}");
+        protocol::write_message(&mut send, &PeerMessage::PeerAuthOk { tunnel_id: id }).await.unwrap();
+        soon("ready", async {
+            while manager.tunnel_status(&id.to_string()).map(|s| s.state).as_deref() != Some("ready") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        manager.stop_all().await;
+        closed_saying_why(&conn).await;
+    }
+
+    /// An edge with no QUIC tunnel up does not wait to stop.
+    #[tokio::test]
+    async fn an_edge_without_tunnels_stops_at_once() {
+        let (event_tx, _events) = event_channel();
+        let manager = TunnelManager::new(event_tx);
+        let since = tokio::time::Instant::now();
+        manager.stop_all().await;
+        assert!(since.elapsed() < Duration::from_millis(100), "{:?}", since.elapsed());
+    }
+}
+
+#[cfg(test)]
 mod two_relay_tests {
     //! A tunnel with two relays: where it looks for its peer, when it moves, and
     //! what becomes of what it carries.
@@ -1680,7 +1834,8 @@ mod two_relay_tests {
         }
 
         /// What is not adjusted is waited for longer than any test takes, but
-        /// for the settling, which is over in no time.
+        /// for the settling, which is over in no time, and the reconnect and the
+        /// restart, which are as long as an edge's.
         fn of(
             (protocol, direction): (TunnelProtocol, TunnelDirection),
             local_addr: SocketAddr,
@@ -1702,7 +1857,10 @@ mod two_relay_tests {
                     settle: Duration::from_millis(1),
                     failback: Duration::from_secs(600),
                     refresh: Duration::from_secs(600),
+                    reconnect: Duration::from_secs(1),
+                    restart: Duration::from_secs(15),
                 },
+                connections: Default::default(),
             };
             adjust(&mut params);
             let id = params.tunnel_id;
@@ -2916,5 +3074,165 @@ mod two_relay_tests {
         let mut on_primary = opened(&primary).await;
         echoes(&mut on_primary, &mut tcp_there, 2).await;
         echoes(&mut stream, &mut tcp, 3).await;
+    }
+
+    /// The relay closes the connection with `code`, as a relay after v0.21.0
+    /// does when it stops (2) and any relay otherwise (0). The reason is the
+    /// same either way: only the code is read.
+    fn closes(session: &Session, code: u32) {
+        session.conn.close(code.into(), b"relay shutting down");
+    }
+
+    /// The event that the tunnel lost its relay, and whether it says the relay
+    /// is stopping.
+    async fn lost(edge: &mut Edge) -> bool {
+        let event = soon("an event", edge.events.recv()).await.unwrap();
+        assert!(event.message.starts_with("Tunnel disconnected from relay: "), "{}", event.message);
+        event.details.unwrap()["relay_stopping"].as_bool().unwrap()
+    }
+
+    /// The primary stops, saying so: the tunnel goes to the backup at once,
+    /// without the reconnect wait and without dialling the primary first. Up to
+    /// v0.118.0 it waited a second and dialled the primary, which a relay that
+    /// has gone does not answer before the connect timeout.
+    #[tokio::test]
+    async fn a_tunnel_whose_relay_stops_goes_straight_to_the_other() {
+        let mut edge = Edge::start_with(|params| params.timing.reconnect = Duration::from_secs(600)).await;
+        let id = edge.id;
+        let primary = edge.up_on_primary().await;
+        closes(&primary, protocol::CLOSE_SHUTTING_DOWN);
+        let (mut backup, bind) = edge.backup.binding().await;
+        assert!(matches!(bind, EdgeMessage::TunnelBind { .. }), "{bind:?}");
+        backup.answer(ready(id)).await;
+        edge.becomes(RelayTunnelState::Ready, 1).await;
+        assert!(lost(&mut edge).await);
+        edge.raises(&[connected(), edge.failed_over()]).await;
+        // A connection that ends ends its forwarder.
+        edge.from = None;
+        edge.passes_on(&backup).await;
+        assert!(!edge.primary.is_dialled(A_MOMENT).await);
+        edge.is_quiet(Duration::ZERO).await;
+    }
+
+    /// A relay that closes without saying it stops — any relay up to v0.21.0 —
+    /// is dialled again after the reconnect wait, as before.
+    #[tokio::test]
+    async fn a_tunnel_whose_relay_closes_without_a_reason_comes_back_to_it() {
+        let mut edge = Edge::start_with(|_| {}).await;
+        let id = edge.id;
+        let primary = edge.up_on_primary().await;
+        let since = Instant::now();
+        closes(&primary, 0);
+        let (mut primary, _bind) = edge.primary.binding().await;
+        assert!(since.elapsed() >= Duration::from_secs(1), "{:?}", since.elapsed());
+        primary.answer(ready(id)).await;
+        edge.becomes(RelayTunnelState::Ready, 0).await;
+        assert!(!lost(&mut edge).await);
+        edge.raises(&[connected()]).await;
+        assert!(!edge.backup.is_dialled(A_MOMENT).await);
+    }
+
+    /// With one relay, the one that stops is dialled again after the reconnect
+    /// wait, as before: it has nowhere else to go, and a relay that is stopping
+    /// refuses connections until it has drained the ones it closed. While it
+    /// still does, nothing is reported, and it is dialled again a second later.
+    #[tokio::test]
+    async fn a_tunnel_with_one_relay_that_stops_dials_it_again_quietly() {
+        let mut edge = Edge::start_with(|params| params.relay_addrs.truncate(1)).await;
+        let id = edge.id;
+        let primary = edge.up_on_primary().await;
+        let since = Instant::now();
+        closes(&primary, protocol::CLOSE_SHUTTING_DOWN);
+        assert!(lost(&mut edge).await);
+        edge.primary.refuses().await;
+        assert!(since.elapsed() >= Duration::from_secs(1), "{:?}", since.elapsed());
+        let refused = Instant::now();
+        let (mut primary, _bind) = edge.primary.binding().await;
+        assert!(refused.elapsed() < Duration::from_millis(1900), "{:?}", refused.elapsed());
+        primary.answer(ready(id)).await;
+        edge.becomes(RelayTunnelState::Ready, 0).await;
+        edge.raises(&[connected()]).await;
+        assert!(!edge.backup.is_dialled(A_MOMENT).await);
+        edge.is_quiet(Duration::ZERO).await;
+    }
+
+    /// A relay with `require_bind_auth` that has restarted refuses each bind
+    /// until the manager has sent it the tunnel's authorization again. For a
+    /// while after it said it stops, that is a Warning once, not a Critical,
+    /// and the relay is dialled again a second after each refusal rather than
+    /// at the doubling wait.
+    #[tokio::test]
+    async fn a_relay_that_restarts_refusing_the_bind_is_not_an_alarm() {
+        let mut edge = Edge::start_with(|params| params.relay_addrs.truncate(1)).await;
+        let id = edge.id;
+        let primary = edge.up_on_primary().await;
+        closes(&primary, protocol::CLOSE_SHUTTING_DOWN);
+        assert!(lost(&mut edge).await);
+        let (mut refused, mut refusals) = (None::<Instant>, 0);
+        let mut primary = loop {
+            let (mut primary, _bind) = edge.primary.binding().await;
+            // A second after the refusal before, where the waits would double:
+            // 1, 2 and 4 s.
+            if let Some(refused) = refused {
+                assert!(refused.elapsed() < Duration::from_millis(2500), "{:?}", refused.elapsed());
+            }
+            if refusals == 3 {
+                break primary;
+            }
+            primary.answer(down(id, REFUSED)).await;
+            refused = Some(Instant::now());
+            refusals += 1;
+            primary.closed().await;
+        };
+        primary.answer(ready(id)).await;
+        let event = soon("an event", edge.events.recv()).await.unwrap();
+        let message = format!("Tunnel bind refused by a relay that has just restarted: {REFUSED}");
+        assert_eq!((event.severity, event.message), (EventSeverity::Warning, message));
+        assert_eq!(event.details.unwrap()["relay_addr"], edge.primary.addr);
+        edge.becomes(RelayTunnelState::Ready, 0).await;
+        edge.raises(&[connected()]).await;
+        edge.is_quiet(Duration::ZERO).await;
+    }
+
+    /// Once that while is over, a refusal is the alarm it always was: the
+    /// relay has the wrong token, or none.
+    #[tokio::test]
+    async fn a_relay_that_still_refuses_the_bind_after_its_restart_is_an_alarm() {
+        let mut edge = Edge::start_with(|params| {
+            params.relay_addrs.truncate(1);
+            params.timing.restart = Duration::from_millis(300);
+        })
+        .await;
+        let id = edge.id;
+        let primary = edge.up_on_primary().await;
+        closes(&primary, protocol::CLOSE_SHUTTING_DOWN);
+        assert!(lost(&mut edge).await);
+        // After the reconnect wait, which is longer.
+        let (mut primary, _bind) = edge.primary.binding().await;
+        primary.answer(down(id, REFUSED)).await;
+        let event = soon("an event", edge.events.recv()).await.unwrap();
+        let rejected = format!("Tunnel bind rejected by relay: {REFUSED}");
+        assert_eq!((event.severity, event.message), (EventSeverity::Critical, rejected));
+    }
+
+    /// So is a refusal from a relay that did not say it stops.
+    #[tokio::test]
+    async fn a_bind_refused_by_the_relay_that_did_not_stop_is_an_alarm() {
+        let mut edge = Edge::start_with(|_| {}).await;
+        let id = edge.id;
+        let primary = edge.up_on_primary().await;
+        closes(&primary, protocol::CLOSE_SHUTTING_DOWN);
+        assert!(lost(&mut edge).await);
+        let (mut backup, _bind) = edge.backup.binding().await;
+        backup.answer(down(id, REFUSED)).await;
+        let event = soon("an event", edge.events.recv()).await.unwrap();
+        let rejected = format!("Tunnel bind rejected by relay: {REFUSED}");
+        assert_eq!((event.severity, event.message), (EventSeverity::Critical, rejected));
+        assert_eq!(event.details.unwrap()["relay_addr"], edge.backup.addr);
+        // Then the relay it left, at once.
+        let (mut primary, _bind) = edge.primary.binding().await;
+        primary.answer(ready(id)).await;
+        edge.becomes(RelayTunnelState::Ready, 0).await;
+        edge.raises(&[connected()]).await;
     }
 }
