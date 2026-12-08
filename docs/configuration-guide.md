@@ -3895,6 +3895,15 @@ All rejected at `AppConfig::validate()` → `validate_flow_assembly()` with a cl
   - Switch nested inside Hitless is rejected (`pid_bus_switch_nested_in_hitless`); Switch nested inside Switch is type-system impossible.
 - Non-TS inputs without `audio_encode` (or with a non-runtime `audio_encode.codec`) are rejected at flow bring-up with a specific `pid_bus_*` error code (see Event reference).
 
+### Size limits — 42 programs, 33 streams a program
+
+The assembler sends the PAT and each PMT in one TS packet, so a section must fit the 180 bytes that leaves (188 less the 4-byte header, the pointer field and the 3 bytes ahead of `section_length`):
+
+- **42 programs** in an assembly (`kind = "mpts"`): the PAT holds 4 bytes a program.
+- **33 streams** in a program: its PMT holds 5 bytes a stream. A descriptor a stream carries through from its source is kept only while the PMT still fits; the assembler writes none of its own.
+
+An assembly past either is refused `pid_bus_psi_too_large`, naming the program count or the program and its stream count, by every route that writes one — before anything is saved, acked or started: `POST` / `PUT /api/v1/flows`, `PUT /api/v1/flows/{flow_id}/assembly`, and the manager's `create_flow`, `update_flow` and `update_flow_assembly` (on `command_ack.error_code`). `PUT /api/v1/config` and a manager `update_config` refuse one the config adds or changes; a flow it holds unchanged is taken, as at load. A `config.json` that already holds such a flow still loads and the node starts: that flow alone is refused at its start, with a Critical `pid_bus_psi_too_large` event, and every other flow starts. Such a flow never sent a picture: up to 0.118.0 the assembler's thread panicked writing past the packet, and the flow showed as running with nothing on its outputs.
+
 ### Runtime behaviour
 
 - The assembler subscribes to the per-ES bus (`(input_id, source_pid) → EsPacket`), rewrites each 188-byte TS packet's PID to the configured `out_pid`, stamps a per-out-PID monotonic continuity counter, bundles 7 TS packets into MTU-safe 1316-byte RTP packets, and publishes them onto the flow's existing broadcast channel — exactly where a passthrough forwarder would.

@@ -3025,6 +3025,16 @@ fn push_psi(
     es_info: &HashMap<u16, Vec<u8>>,
     rewriter: Option<&mut crate::engine::ts_pts_rewriter::TsPtsRewriter>,
 ) {
+    // `build_assembly_plan` refuses a plan whose PAT or PMT would not fit
+    // one packet before it reaches the assembler, so the builders' refusal
+    // below only keeps an index inside the packet: a table that does not
+    // fit is not sent, rather than the assembler thread panicking.
+    debug_assert_eq!(PsiTooLarge::of_plan(plan), None, "a plan past the PSI limits ran");
+    // Reborrow rewriter so we can use it across multiple append_ts calls
+    // (each consumes the borrow; we hand out fresh borrows from the
+    // Option). `as_deref_mut` produces `Option<&mut TsPtsRewriter>` from
+    // `Option<&mut TsPtsRewriter>` shape-equivalent.
+    let mut rewriter = rewriter;
     // PAT: one entry per program. PAT lives on PID 0x0000 with its own
     // continuity counter across the whole flow (there's only one PAT).
     let entries: Vec<(u16, u16)> = plan
@@ -3032,14 +3042,10 @@ fn push_psi(
         .iter()
         .map(|p| (p.program_number, p.pmt_pid))
         .collect();
-    let pat = build_pat(&entries, pat_version, *pat_cc);
-    *pat_cc = pat_cc.wrapping_add(1) & 0x0F;
-    // Reborrow rewriter so we can use it across multiple append_ts calls
-    // (each consumes the borrow; we hand out fresh borrows from the
-    // Option). `as_deref_mut` produces `Option<&mut TsPtsRewriter>` from
-    // `Option<&mut TsPtsRewriter>` shape-equivalent.
-    let mut rewriter = rewriter;
-    append_ts(buf, &pat, broadcast_tx, bundle_seq, rewriter.as_deref_mut());
+    if let Ok(pat) = build_pat(&entries, pat_version, *pat_cc) {
+        *pat_cc = pat_cc.wrapping_add(1) & 0x0F;
+        append_ts(buf, &pat, broadcast_tx, bundle_seq, rewriter.as_deref_mut());
+    }
 
     // One PMT per program on its own `pmt_pid`, with that PID's CC counter.
     for (pidx, prog) in plan.programs.iter().enumerate() {
@@ -3049,7 +3055,7 @@ fn push_psi(
             .copied()
             .unwrap_or(prog.pmt_pid);
         let pmt_version = pmt_versions.of(prog);
-        let pmt = build_pmt(
+        let Ok(pmt) = build_pmt(
             prog.program_number,
             prog.pmt_pid,
             pcr_out_pid,
@@ -3057,7 +3063,9 @@ fn push_psi(
             pmt_version,
             *cc_entry,
             es_info,
-        );
+        ) else {
+            continue;
+        };
         *cc_entry = cc_entry.wrapping_add(1) & 0x0F;
         append_ts(buf, &pmt, broadcast_tx, bundle_seq, rewriter.as_deref_mut());
     }
@@ -3135,14 +3143,129 @@ fn flush(
 }
 
 // ---------------------------------------------------------------------
+// PAT / PMT size limits
+// ---------------------------------------------------------------------
+
+/// Largest `section_length` that keeps a whole PSI section inside one TS
+/// packet: 188 − 4 (TS header) − 1 (pointer_field) − 3 (table_id +
+/// section_length bytes) = 180. The assembler sends its PAT and each PMT as
+/// one section in one packet; it never splits a section across packets.
+const ONE_PACKET_SECTION_LENGTH: usize = TS_PACKET_SIZE - 4 - 1 - 3;
+
+/// The most programs one assembled flow carries, 42: the PAT section holds 5
+/// bytes (`transport_stream_id` to `last_section_number`), 4 a program and
+/// the 4-byte CRC, within [`ONE_PACKET_SECTION_LENGTH`]. The assembler
+/// writes no NIT entry (program 0) of its own.
+pub const MAX_ASSEMBLED_PROGRAMS: usize = (ONE_PACKET_SECTION_LENGTH - 5 - 4) / 4;
+
+/// The most streams one assembled program carries, 33: the PMT section holds
+/// 9 bytes (`program_number` to `program_info_length`, with no program
+/// descriptor, since the assembler writes none), 5 a stream and the 4-byte
+/// CRC, within [`ONE_PACKET_SECTION_LENGTH`]. The assembler writes no ES
+/// descriptor of its own either: the copy-through ones from the source PMT
+/// ride only in the room left ([`build_pmt`]), so they never count here.
+pub const MAX_STREAMS_PER_PROGRAM: usize = (ONE_PACKET_SECTION_LENGTH - 9 - 4) / 5;
+
+/// What of an assembly would not fit the one TS packet the assembler sends
+/// its PAT and each PMT in. Refused with [`PsiTooLarge::CODE`] by every route
+/// that creates or edits a flow or its assembly
+/// ([`crate::config::validation::validate_assembly_psi`]), and at the start
+/// or swap of a plan (`build_assembly_plan` in [`crate::engine::flow`]) — not
+/// at config load, so a `config.json` that holds such a flow still boots, and
+/// only that flow is refused. The PAT and PMT builders refuse it too, rather
+/// than writing past the packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsiTooLarge {
+    /// More than [`MAX_ASSEMBLED_PROGRAMS`] programs.
+    Programs { programs: usize },
+    /// A program of more than [`MAX_STREAMS_PER_PROGRAM`] streams: the first.
+    Streams { program_number: u16, streams: usize },
+}
+
+impl PsiTooLarge {
+    /// The `error_code` of the refusal, on a command ack, a REST message
+    /// and the Critical event of a flow start or plan swap.
+    pub const CODE: &'static str = "pid_bus_psi_too_large";
+
+    /// What of `assembly` would not fit, if anything: the PAT first, then
+    /// the first program whose PMT would not.
+    pub fn of(assembly: &crate::config::models::FlowAssembly) -> Option<Self> {
+        Self::judge(
+            assembly.programs.len(),
+            assembly.programs.iter().map(|p| (p.program_number, p.streams.len())),
+        )
+    }
+
+    /// [`PsiTooLarge::of`] for a resolved plan, which has a slot a stream.
+    fn of_plan(plan: &AssemblyPlan) -> Option<Self> {
+        Self::judge(
+            plan.programs.len(),
+            plan.programs.iter().map(|p| (p.program_number, p.slots.len())),
+        )
+    }
+
+    fn judge(programs: usize, streams: impl IntoIterator<Item = (u16, usize)>) -> Option<Self> {
+        if programs > MAX_ASSEMBLED_PROGRAMS {
+            return Some(Self::Programs { programs });
+        }
+        streams
+            .into_iter()
+            .find(|&(_, streams)| streams > MAX_STREAMS_PER_PROGRAM)
+            .map(|(program_number, streams)| Self::Streams { program_number, streams })
+    }
+
+    /// The counts, for the details of the Critical event beside its
+    /// `error_code`.
+    pub fn details(&self) -> serde_json::Value {
+        match *self {
+            Self::Programs { programs } => serde_json::json!({
+                "programs": programs,
+                "max_programs": MAX_ASSEMBLED_PROGRAMS,
+            }),
+            Self::Streams { program_number, streams } => serde_json::json!({
+                "program_number": program_number,
+                "streams": streams,
+                "max_streams": MAX_STREAMS_PER_PROGRAM,
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for PsiTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Programs { programs } => write!(
+                f,
+                "the assembly has {programs} programs, and its PAT, which the assembler sends \
+                 in one TS packet, holds at most {MAX_ASSEMBLED_PROGRAMS} ({})",
+                Self::CODE
+            ),
+            Self::Streams { program_number, streams } => write!(
+                f,
+                "program {program_number} has {streams} streams, and its PMT, which the \
+                 assembler sends in one TS packet, holds at most {MAX_STREAMS_PER_PROGRAM} ({})",
+                Self::CODE
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PsiTooLarge {}
+
+// ---------------------------------------------------------------------
 // PAT / PMT builders (pure functions, unit-testable in isolation)
 // ---------------------------------------------------------------------
 
+/// The PAT of `programs` (`(program_number, pmt_pid)`), as one section in
+/// one TS packet; refused past [`MAX_ASSEMBLED_PROGRAMS`].
 fn build_pat(
     programs: &[(u16, u16)],
     version: u8,
     cc: u8,
-) -> [u8; TS_PACKET_SIZE] {
+) -> Result<[u8; TS_PACKET_SIZE], PsiTooLarge> {
+    if programs.len() > MAX_ASSEMBLED_PROGRAMS {
+        return Err(PsiTooLarge::Programs { programs: programs.len() });
+    }
     let mut pkt = [0xFFu8; TS_PACKET_SIZE];
     // TS header: sync, PUSI=1, PID=0x0000, AFC=payload-only, CC.
     pkt[0] = TS_SYNC_BYTE;
@@ -3176,17 +3299,13 @@ fn build_pat(
     pkt[pos + 1] = (crc >> 16) as u8;
     pkt[pos + 2] = (crc >> 8) as u8;
     pkt[pos + 3] = crc as u8;
-    pkt
+    Ok(pkt)
 }
 
-/// Largest `section_length` that keeps the whole PMT section inside one
-/// TS packet: 188 − 4 (TS header) − 1 (pointer_field) − 3 (table_id +
-/// section_length bytes) = 180. The assembler emits single-packet PMTs;
-/// copy-through descriptors that would overflow are dropped per slot
-/// (codec-identifying tags are small — overflow needs many slots with
-/// fat descriptor loops).
-const PMT_MAX_SECTION_LENGTH: usize = 180;
-
+/// The PMT of one program, as one section in one TS packet; refused past
+/// [`MAX_STREAMS_PER_PROGRAM`]. Copy-through descriptors that would overflow
+/// the packet are dropped per slot (codec-identifying tags are small —
+/// overflow needs many slots with fat descriptor loops).
 fn build_pmt(
     program_number: u16,
     pmt_pid: u16,
@@ -3195,7 +3314,10 @@ fn build_pmt(
     version: u8,
     cc: u8,
     es_info: &HashMap<u16, Vec<u8>>,
-) -> [u8; TS_PACKET_SIZE] {
+) -> Result<[u8; TS_PACKET_SIZE], PsiTooLarge> {
+    if slots.len() > MAX_STREAMS_PER_PROGRAM {
+        return Err(PsiTooLarge::Streams { program_number, streams: slots.len() });
+    }
     let mut pkt = [0xFFu8; TS_PACKET_SIZE];
     pkt[0] = TS_SYNC_BYTE;
     pkt[1] = 0x40 | (((pmt_pid >> 8) as u8) & 0x1F);
@@ -3214,7 +3336,7 @@ fn build_pmt(
             .get(&slot.out_pid)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        if !d.is_empty() && d.len() <= 0x3FF && base_len + es_total + d.len() <= PMT_MAX_SECTION_LENGTH {
+        if !d.is_empty() && d.len() <= 0x3FF && base_len + es_total + d.len() <= ONE_PACKET_SECTION_LENGTH {
             kept.push(d);
             es_total += d.len();
         } else {
@@ -3256,7 +3378,7 @@ fn build_pmt(
     pkt[pos + 1] = (crc >> 16) as u8;
     pkt[pos + 2] = (crc >> 8) as u8;
     pkt[pos + 3] = crc as u8;
-    pkt
+    Ok(pkt)
 }
 
 /// Copy-through whitelist for source-PMT ES descriptors onto the
@@ -3818,7 +3940,7 @@ mod tests {
         ];
         let mut es_info = std::collections::HashMap::new();
         es_info.insert(0x101u16, vec![0x6A, 0x01, 0x00]); // AC-3 descriptor
-        let pkt = build_pmt(1, 0x1000, 0x100, &slots, 0, 0, &es_info);
+        let pkt = build_pmt(1, 0x1000, 0x100, &slots, 0, 0, &es_info).expect("fits");
         // Entries start at byte 17. Entry 0: video, empty loop.
         assert_eq!(pkt[17], 0x1B);
         assert_eq!(((pkt[20] as usize & 0x0F) << 8) | pkt[21] as usize, 0);
@@ -3841,7 +3963,8 @@ mod tests {
     #[test]
     fn build_pmt_without_descriptors_matches_legacy_shape() {
         let slots = vec![slot("a", 0x100, 0x100, 0x1B)];
-        let pkt = build_pmt(1, 0x1000, 0x100, &slots, 0, 0, &std::collections::HashMap::new());
+        let pkt = build_pmt(1, 0x1000, 0x100, &slots, 0, 0, &std::collections::HashMap::new())
+            .expect("fits");
         let section_length = (((pkt[6] & 0x0F) as usize) << 8) | pkt[7] as usize;
         assert_eq!(section_length, 9 + 5 + 4);
         assert_eq!(((pkt[20] as usize & 0x0F) << 8) | pkt[21] as usize, 0);
@@ -3852,7 +3975,7 @@ mod tests {
         let slots = vec![slot("a", 0x100, 0x100, 0x06)];
         let mut es_info = std::collections::HashMap::new();
         es_info.insert(0x100u16, vec![0x0A; 200]); // can't fit in 180
-        let pkt = build_pmt(1, 0x1000, 0x100, &slots, 0, 0, &es_info);
+        let pkt = build_pmt(1, 0x1000, 0x100, &slots, 0, 0, &es_info).expect("fits");
         let section_length = (((pkt[6] & 0x0F) as usize) << 8) | pkt[7] as usize;
         assert_eq!(section_length, 9 + 5 + 4, "oversized loop must be dropped");
         assert_eq!(((pkt[20] as usize & 0x0F) << 8) | pkt[21] as usize, 0);
@@ -3911,7 +4034,7 @@ mod tests {
 
     #[test]
     fn pat_has_valid_crc_and_one_program() {
-        let pat = build_pat(&[(42, 0x1000)], 0, 0);
+        let pat = build_pat(&[(42, 0x1000)], 0, 0).expect("fits");
         assert_eq!(pat[0], TS_SYNC_BYTE);
         assert_eq!(ts_pid(&pat), 0x0000);
         assert!(ts_pusi(&pat));
@@ -3928,7 +4051,7 @@ mod tests {
 
     #[test]
     fn pat_mpts_has_valid_crc_and_two_programs() {
-        let pat = build_pat(&[(1, 0x1000), (2, 0x1100)], 0, 0);
+        let pat = build_pat(&[(1, 0x1000), (2, 0x1100)], 0, 0).expect("fits");
         assert_eq!(ts_pid(&pat), 0x0000);
         assert!(ts_pusi(&pat));
         let section_length = (((pat[6] & 0x0F) as usize) << 8) | pat[7] as usize;
@@ -3943,7 +4066,8 @@ mod tests {
     #[test]
     fn pmt_has_valid_crc_and_expected_pcr_pid() {
         let slots = vec![slot("x", 0, 0x200, 0x1B), slot("x", 0, 0x201, 0x0F)];
-        let pmt = build_pmt(42, 0x1000, 0x200, &slots, 0, 0, &std::collections::HashMap::new());
+        let pmt = build_pmt(42, 0x1000, 0x200, &slots, 0, 0, &std::collections::HashMap::new())
+            .expect("fits");
         assert_eq!(ts_pid(&pmt), 0x1000);
         assert!(ts_pusi(&pmt));
         let section_length = (((pmt[6] & 0x0F) as usize) << 8) | pmt[7] as usize;
@@ -3962,6 +4086,111 @@ mod tests {
         assert_eq!(pmt[22], 0x0F); // stream_type
         let es1_pid = (((pmt[23] & 0x1F) as u16) << 8) | pmt[24] as u16;
         assert_eq!(es1_pid, 0x201);
+    }
+
+    /// The limits are what one 188-byte packet holds of a PAT and of a PMT.
+    #[test]
+    fn the_psi_limits_are_what_one_packet_holds() {
+        assert_eq!(ONE_PACKET_SECTION_LENGTH, 180);
+        assert_eq!(MAX_ASSEMBLED_PROGRAMS, 42);
+        assert_eq!(MAX_STREAMS_PER_PROGRAM, 33);
+    }
+
+    /// A PAT of 42 programs fills its one packet and parses back; one of 43
+    /// or more is refused. Up to now 43 wrote its CRC at index 188, and the
+    /// panic ended the flow's assembler thread: the flow read running and
+    /// sent nothing.
+    #[test]
+    fn a_pat_past_one_packet_is_refused_not_written_past_it() {
+        let programs: Vec<(u16, u16)> =
+            (0..MAX_ASSEMBLED_PROGRAMS as u16).map(|n| (n + 1, 0x1000 + n)).collect();
+        let pat = build_pat(&programs, 3, 7).expect("42 programs fit");
+        let section_length = (((pat[6] & 0x0F) as usize) << 8) | pat[7] as usize;
+        assert_eq!(section_length, 5 + 4 * 42 + 4);
+        assert!(section_length <= ONE_PACKET_SECTION_LENGTH);
+        assert_eq!(mpeg2_crc32(&pat[5..5 + 3 + section_length]), 0);
+        assert_eq!(parse_pat_programs(&pat), programs);
+        for n in [43_u16, 44, 64, 300] {
+            let programs: Vec<(u16, u16)> = (0..n).map(|i| (i + 1, 0x1000 + i)).collect();
+            assert_eq!(
+                build_pat(&programs, 0, 0),
+                Err(PsiTooLarge::Programs { programs: n as usize })
+            );
+        }
+    }
+
+    /// A PMT of 33 streams fits its one packet, with the copy-through
+    /// descriptors of the source PMT given only the room left; one of 34 or
+    /// more is refused. Up to now 34 wrote its CRC at index 188.
+    #[test]
+    fn a_pmt_past_one_packet_is_refused_not_written_past_it() {
+        let slots: Vec<AssemblySlot> = (0..MAX_STREAMS_PER_PROGRAM as u16)
+            .map(|i| slot("a", 0x100 + i, 0x200 + i, 0x06))
+            .collect();
+        // Every slot has a 2-byte descriptor loop to offer: one fits.
+        let es_info: HashMap<u16, Vec<u8>> =
+            slots.iter().map(|s| (s.out_pid, vec![0x6A, 0x00])).collect();
+        let pmt = build_pmt(9, 0x1000, 0x200, &slots, 0, 0, &es_info).expect("33 streams fit");
+        let section_length = (((pmt[6] & 0x0F) as usize) << 8) | pmt[7] as usize;
+        assert_eq!(section_length, ONE_PACKET_SECTION_LENGTH, "the packet is full");
+        let section = &pmt[5..5 + 3 + section_length];
+        assert_eq!(mpeg2_crc32(section), 0);
+        let view = crate::engine::ts_pmt_edit::parse_pmt(section).expect("parses");
+        assert_eq!(view.es.len(), MAX_STREAMS_PER_PROGRAM);
+        assert_eq!(view.es[32].pid, 0x220);
+        assert_eq!(view.es_info(&view.es[0]), [0x6A, 0x00]);
+        assert!(view.es[1..].iter().all(|es| view.es_info(es).is_empty()));
+        for n in [34_u16, 35, 60] {
+            let slots: Vec<AssemblySlot> =
+                (0..n).map(|i| slot("a", 0x100 + i, 0x200 + i, 0x1B)).collect();
+            assert_eq!(
+                build_pmt(9, 0x1000, 0x200, &slots, 0, 0, &HashMap::new()),
+                Err(PsiTooLarge::Streams { program_number: 9, streams: n as usize })
+            );
+        }
+    }
+
+    /// What of an assembly would not fit is named with its counts: the PAT
+    /// first, then the first program whose PMT would not.
+    #[test]
+    fn psi_too_large_names_what_does_not_fit() {
+        let program = |program_number: u16, streams: u16| -> crate::config::models::AssembledProgram {
+            serde_json::from_value(serde_json::json!({
+                "program_number": program_number,
+                "pmt_pid": 0x1000 + program_number,
+                "streams": (0..streams).map(|i| serde_json::json!({
+                    "source": { "type": "pid", "input_id": "a", "source_pid": 0x100 + i },
+                    "out_pid": 0x20 + 0x40 * program_number + i,
+                    "stream_type": 0x1B,
+                })).collect::<Vec<_>>(),
+            }))
+            .expect("program fixture")
+        };
+        let assembly = |programs: Vec<crate::config::models::AssembledProgram>| {
+            crate::config::models::FlowAssembly {
+                kind: crate::config::models::AssemblyKind::Mpts,
+                pcr_source: None,
+                programs,
+            }
+        };
+        assert_eq!(PsiTooLarge::of(&assembly(vec![program(1, 33), program(2, 33)])), None);
+        assert_eq!(PsiTooLarge::of(&assembly((1..=42).map(|n| program(n, 1)).collect())), None);
+        let too_many = PsiTooLarge::of(&assembly((1..=43).map(|n| program(n, 1)).collect()));
+        assert_eq!(too_many, Some(PsiTooLarge::Programs { programs: 43 }));
+        let too_wide =
+            PsiTooLarge::of(&assembly(vec![program(1, 2), program(2, 34), program(3, 40)]));
+        assert_eq!(too_wide, Some(PsiTooLarge::Streams { program_number: 2, streams: 34 }));
+        let too_wide = too_wide.unwrap();
+        assert_eq!(
+            too_wide.details(),
+            serde_json::json!({ "program_number": 2, "streams": 34, "max_streams": 33 })
+        );
+        assert!(too_wide.to_string().contains("program 2 has 34 streams"));
+        assert!(too_wide.to_string().contains("(pid_bus_psi_too_large)"));
+        assert_eq!(
+            too_many.unwrap().details(),
+            serde_json::json!({ "programs": 43, "max_programs": 42 })
+        );
     }
 
     #[test]

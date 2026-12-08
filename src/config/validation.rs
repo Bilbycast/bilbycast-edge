@@ -3634,6 +3634,50 @@ pub(crate) fn validate_assembly_for_hotswap(
     validate_flow_assembly(assembly, &[], context)
 }
 
+/// Refuse an assembly whose PAT or PMT would not fit the one TS packet the
+/// assembler sends each in: more than
+/// [`MAX_ASSEMBLED_PROGRAMS`](crate::engine::ts_assembler::MAX_ASSEMBLED_PROGRAMS)
+/// programs, or a program of more than
+/// [`MAX_STREAMS_PER_PROGRAM`](crate::engine::ts_assembler::MAX_STREAMS_PER_PROGRAM)
+/// streams ([`PsiTooLarge`](crate::engine::ts_assembler::PsiTooLarge)), with
+/// `context` ahead of it; its text names `pid_bus_psi_too_large`, which the
+/// WS routes carry on `command_ack.error_code`.
+///
+/// Called by every route that creates or edits a flow or its assembly —
+/// `POST` / `PUT /api/v1/flows`, `PUT /api/v1/flows/{id}/assembly` and the
+/// WS `create_flow`, `update_flow` and `update_flow_assembly` — and, through
+/// [`validate_changed_assemblies_psi`], by the whole-config ones. Not by
+/// [`validate_flow_assembly`], which config load runs too: a `config.json`
+/// that already holds one (no release before this limit refused it) must
+/// still boot the node, so such a flow is refused at its own start instead
+/// (`build_assembly_plan`), with a Critical event, and every other flow starts.
+pub(crate) fn validate_assembly_psi(
+    assembly: Option<&crate::config::models::FlowAssembly>,
+    context: &str,
+) -> Result<()> {
+    match assembly.and_then(crate::engine::ts_assembler::PsiTooLarge::of) {
+        Some(too_large) => bail!("{context}: {too_large}"),
+        None => Ok(()),
+    }
+}
+
+/// [`validate_assembly_psi`] for a whole config (`PUT /api/v1/config`, WS
+/// `update_config`), over the flows whose assembly it adds or changes. A
+/// flow `old` already holds unchanged is left to be refused at its start, as
+/// at load: the manager may be replaying the config it cached before this
+/// limit, and refusing that would refuse every unrelated whole-config push
+/// until the flow is edited.
+pub(crate) fn validate_changed_assemblies_psi(old: &AppConfig, new: &AppConfig) -> Result<()> {
+    for flow in &new.flows {
+        let held = old.flows.iter().find(|f| f.id == flow.id).map(|f| f.assembly.as_ref());
+        if held == Some(flow.assembly.as_ref()) {
+            continue;
+        }
+        validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))?;
+    }
+    Ok(())
+}
+
 fn validate_flow_assembly(
     assembly: &crate::config::models::FlowAssembly,
     flow_input_ids: &[String],
@@ -10956,6 +11000,82 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    /// `spts_assembly`, widened to `programs` programs of `streams` streams.
+    fn wide_assembly(programs: u16, streams: u16) -> FlowAssembly {
+        let mut a = spts_assembly("in-a");
+        a.kind = AssemblyKind::Mpts;
+        let template = a.programs[0].clone();
+        a.programs = (0..programs)
+            .map(|p| {
+                let mut program = template.clone();
+                program.program_number = p + 1;
+                program.pmt_pid = 0x1000 + p;
+                program.streams = (0..streams)
+                    .map(|i| {
+                        let mut stream = template.streams[0].clone();
+                        stream.source = SlotSource::Pid { input_id: "in-a".into(), source_pid: 0x100 + i };
+                        stream.out_pid = 0x100 + 0x40 * p + i;
+                        stream
+                    })
+                    .collect();
+                program
+            })
+            .collect();
+        a
+    }
+
+    /// 42 programs and 33 streams a program fit the one packet the assembler
+    /// sends a PAT and each PMT in; 43 and 34 are refused, naming
+    /// `pid_bus_psi_too_large` and the count. The schema rules, which config
+    /// load runs, take both: a `config.json` holding one boots the node, and
+    /// only that flow is refused, at its start.
+    #[test]
+    fn an_assembly_past_one_psi_packet_is_refused_by_the_routes_not_at_load() {
+        for (programs, streams) in [(42, 1), (1, 33), (2, 33)] {
+            let a = wide_assembly(programs, streams);
+            validate_assembly_psi(Some(&a), "Flow 'f'").expect("fits");
+        }
+        validate_assembly_psi(None, "Flow 'f'").expect("no assembly");
+        for (programs, streams, what) in
+            [(43, 1, "the assembly has 43 programs"), (2, 34, "program 1 has 34 streams")]
+        {
+            let a = wide_assembly(programs, streams);
+            let err = validate_assembly_psi(Some(&a), "Flow 'f'").expect_err("refused").to_string();
+            assert!(err.starts_with("Flow 'f': "), "{err}");
+            assert!(err.contains(what) && err.contains("(pid_bus_psi_too_large)"), "{err}");
+            validate_flow_assembly(&a, &["in-a".into()], "test").expect("load takes it");
+            validate_assembly_for_hotswap(&a, "test").expect("its schema");
+        }
+    }
+
+    /// A whole config is refused an assembly past the limit that it adds or
+    /// changes, and takes one it holds unchanged, as the load does.
+    #[test]
+    fn a_whole_config_is_refused_only_what_it_brings_past_the_limit() {
+        let flow = |id: &str, assembly: FlowAssembly| -> FlowConfig {
+            let mut flow: FlowConfig = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "input_ids": ["in-a"], "output_ids": []
+            }))
+            .expect("flow fixture");
+            flow.assembly = Some(assembly);
+            flow
+        };
+        let old = AppConfig { flows: vec![flow("held", wide_assembly(1, 34))], ..Default::default() };
+        let mut new = old.clone();
+        validate_changed_assemblies_psi(&old, &new).expect("held unchanged");
+        new.flows.push(flow("ok", wide_assembly(1, 33)));
+        validate_changed_assemblies_psi(&old, &new).expect("a new one that fits");
+        new.flows.push(flow("wide", wide_assembly(43, 1)));
+        let err = validate_changed_assemblies_psi(&old, &new).expect_err("a new one past it");
+        assert!(err.to_string().starts_with("Flow 'wide': the assembly has 43 programs"), "{err}");
+        new.flows.pop();
+        new.flows[0].assembly = Some(wide_assembly(1, 35));
+        let err = validate_changed_assemblies_psi(&old, &new).expect_err("a changed one past it");
+        assert!(err.to_string().contains("program 1 has 35 streams"), "{err}");
+        new.flows[0].assembly = Some(wide_assembly(1, 33));
+        validate_changed_assemblies_psi(&old, &new).expect("brought within it");
     }
 
     #[test]

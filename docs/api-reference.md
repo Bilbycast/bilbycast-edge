@@ -464,7 +464,7 @@ Returns the created flow configuration in the standard envelope.
 
 | Status | Condition |
 |--------|-----------|
-| 400 | Validation failure (invalid addresses, empty ID/name, bad FEC params) |
+| 400 | Validation failure (invalid addresses, empty ID/name, bad FEC params), or an `assembly` past what one TS packet of PAT or PMT holds — 42 programs, 33 streams a program — with `pid_bus_psi_too_large` in the message |
 | 409 | A flow with the same ID already exists |
 | 500 | Failed to persist config to disk |
 
@@ -509,7 +509,7 @@ Returns the updated flow configuration.
 
 | Status | Condition |
 |--------|-----------|
-| 400 | Validation failure |
+| 400 | Validation failure, or an `assembly` past 42 programs or 33 streams a program (`pid_bus_psi_too_large` in the message) |
 | 404 | Flow not found |
 | 500 | Failed to persist config to disk |
 
@@ -741,7 +741,7 @@ curl -X POST http://localhost:8080/api/v1/flows/main-feed/activate-input \
 
 ### PUT /api/v1/flows/{flow_id}/assembly
 
-Hot-swap a flow's PID-bus assembly plan in place. **Auth:** `admin`. The body is a `FlowAssembly` JSON object (the same shape as `FlowConfig.assembly`). No-op if the incoming assembly is byte-equal to the current one; otherwise the assembly is validated, the Essence references resolved, each Hitless slot's merger kept (slot unchanged), replaced (slot changed) or stopped (slot dropped), the new plan pushed to the assembler, and the change persisted to `config.json`. Transitions across the passthrough ⇄ assembled boundary are rejected. Returns 404 if the flow is not found, 400 on validation failure, 500 when the flow's assembler does not take the plan, or put it on air, within 3 s (Warning `pid_bus_assembler_unresponsive`): a plan it did not take is not saved (`command_ack.error_code` `pid_bus_assembler_unresponsive` on the WS command), and re-sending it is a swap again, while one it took and did not put on air is saved (`pid_bus_assembly_unconfirmed`) — it goes on air when the assembler resumes, and re-sending the previous plan is a swap back; and 409 when the flow was restarted or stopped while the swap ran (`pid_bus_assembly_swap_superseded`): the swap is not saved, so `config.json` keeps the plan the flow runs. A client that closes the connection does not stop the swap: it runs to its end, with no answer to read.
+Hot-swap a flow's PID-bus assembly plan in place. **Auth:** `admin`. The body is a `FlowAssembly` JSON object (the same shape as `FlowConfig.assembly`). No-op if the incoming assembly is byte-equal to the current one; otherwise the assembly is validated, the Essence references resolved, each Hitless slot's merger kept (slot unchanged), replaced (slot changed) or stopped (slot dropped), the new plan pushed to the assembler, and the change persisted to `config.json`. Transitions across the passthrough ⇄ assembled boundary are rejected. Returns 404 if the flow is not found, 400 on validation failure (an assembly past 42 programs or 33 streams a program — the PAT and each PMT go out in one TS packet — carries `pid_bus_psi_too_large` in the message, and is refused before the running plan is touched), 500 when the flow's assembler does not take the plan, or put it on air, within 3 s (Warning `pid_bus_assembler_unresponsive`): a plan it did not take is not saved (`command_ack.error_code` `pid_bus_assembler_unresponsive` on the WS command), and re-sending it is a swap again, while one it took and did not put on air is saved (`pid_bus_assembly_unconfirmed`) — it goes on air when the assembler resumes, and re-sending the previous plan is a swap back; and 409 when the flow was restarted or stopped while the swap ran (`pid_bus_assembly_swap_superseded`): the swap is not saved, so `config.json` keeps the plan the flow runs. A client that closes the connection does not stop the swap: it runs to its end, with no answer to read.
 
 This is the REST mirror of the manager's `update_flow_assembly` WS command.
 
@@ -1254,7 +1254,7 @@ A Hitless slot that validation refuses but an earlier release accepted is repair
 
 | Status | Condition |
 |--------|-----------|
-| 400 | The body is not a config, config validation failure (duplicate flow IDs, invalid addresses, etc.), a tunnel it adds or changes is invalid (a relay tunnel without its `tunnel_encryption_key`, a direct tunnel without its `tunnel_psk`), or the body names `setup_token` |
+| 400 | The body is not a config, config validation failure (duplicate flow IDs, invalid addresses, etc.), a tunnel it adds or changes is invalid (a relay tunnel without its `tunnel_encryption_key`, a direct tunnel without its `tunnel_psk`), a flow `assembly` it adds or changes is past 42 programs or 33 streams a program (`pid_bus_psi_too_large` in the message; one held unchanged is taken, and refused at its start), or the body names `setup_token` |
 | 500 | Failed to persist config or individual flows failed to start |
 
 **curl example:**

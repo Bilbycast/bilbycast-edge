@@ -139,6 +139,8 @@ pub async fn create_flow(
     Json(flow): Json<FlowConfig>,
 ) -> Result<Json<ApiResponse<FlowConfig>>, ApiError> {
     validate_flow(&flow).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    crate::config::validation::validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut config = state.config.write().await;
     crate::config::validation::validate_flow_hitless_legs(&flow, &config)
@@ -200,6 +202,8 @@ pub async fn update_flow(
 ) -> Result<Json<ApiResponse<FlowConfig>>, ApiError> {
     flow.id = flow_id.clone();
     validate_flow(&flow).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    crate::config::validation::validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut config = state.config.write().await;
     crate::config::validation::validate_flow_hitless_legs(&flow, &config)
@@ -436,6 +440,8 @@ async fn swap_flow_assembly(
         &format!("Flow '{flow_id}'"),
     )
     .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
+    crate::config::validation::validate_assembly_psi(Some(&new_assembly), &format!("Flow '{flow_id}'"))
+        .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
     // A seq-aware Hitless leg must carry an upstream sequence number, which
     // depends on the leg inputs' own config: checked against the node's,
     // which also says how long each leg holds a packet, whichever flow owns
@@ -845,6 +851,8 @@ pub async fn replace_config(
     kept.forget_nulled(&body);
     kept.merge_into(&mut new_config);
     validate_config(&new_config).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    crate::config::validation::validate_changed_assemblies_psi(&config, &new_config)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     validate_changed_tunnels(&config.tunnels, &new_config.tunnels)?;
     repairs.report(state.flow_manager.event_sender());
     aac_repairs.report(state.flow_manager.event_sender());
@@ -1972,5 +1980,157 @@ mod whole_config_tests {
         let replaced = replace_config(RequireAdmin, State(state.clone()), Json(body)).await;
         assert!(replaced.is_ok(), "an unchanged tunnel must not refuse the edit: {}", refusal(replaced));
         assert_eq!(state.config.read().await.device_name.as_deref(), Some("renamed"));
+    }
+}
+
+#[cfg(test)]
+mod psi_limit_tests {
+    //! An assembly whose PAT or PMT would not fit the one TS packet the
+    //! assembler sends each in, on the REST routes that write one.
+    use super::*;
+
+    use super::whole_config_tests::state;
+    use crate::config::models::FlowAssembly;
+
+    fn refusal<T>(result: Result<T, ApiError>) -> String {
+        match result {
+            Err(ApiError::BadRequest(e)) => e,
+            Err(ApiError::NotFound(e) | ApiError::Conflict(e) | ApiError::Internal(e)) => {
+                panic!("not a 400: {e}")
+            }
+            Ok(_) => panic!("taken"),
+        }
+    }
+
+    /// An MPTS of `programs` programs of `streams` streams each from `input`.
+    fn assembly(input: &str, programs: u16, streams: u16) -> FlowAssembly {
+        serde_json::from_value(serde_json::json!({
+            "kind": "mpts",
+            "pcr_source": { "input_id": input, "pid": 256 },
+            "programs": (0..programs).map(|p| serde_json::json!({
+                "program_number": p + 1,
+                "pmt_pid": 0x1000 + p,
+                "streams": (0..streams).map(|i| serde_json::json!({
+                    "source": { "type": "pid", "input_id": input, "source_pid": 256 + i },
+                    "out_pid": 0x100 + 0x40 * p + i,
+                    "stream_type": 27,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }))
+        .expect("assembly fixture")
+    }
+
+    fn flow(id: &str, enabled: bool, input: &str, assembly: FlowAssembly) -> FlowConfig {
+        let mut flow: FlowConfig = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "enabled": enabled, "input_ids": [input], "output_ids": []
+        }))
+        .expect("flow fixture");
+        flow.assembly = Some(assembly);
+        flow
+    }
+
+    /// `POST` / `PUT /api/v1/flows`, `PUT /api/v1/flows/{id}/assembly` and
+    /// `PUT /api/v1/config` refuse a PMT of 34 streams or a PAT of 43
+    /// programs with 400 naming `pid_bus_psi_too_large`, before anything is
+    /// saved, started or swapped. They took it: a started flow's assembler
+    /// panicked writing past the packet, and a swap was saved and acked. A
+    /// whole config that keeps such a flow the node already holds unchanged
+    /// is taken, as the load takes it: that flow is refused at its start.
+    #[tokio::test]
+    async fn the_routes_refuse_an_assembly_past_one_psi_packet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _events) = state(dir.path());
+        {
+            let mut config = state.config.write().await;
+            config.inputs = serde_json::from_value(serde_json::json!([
+                { "id": "a", "name": "a", "type": "udp", "bind_addr": "127.0.0.1:29921" },
+                { "id": "b", "name": "b", "type": "udp", "bind_addr": "127.0.0.1:29922" }
+            ]))
+            .expect("inputs fixture");
+            // Held from before the limit, as a `config.json` loaded at boot.
+            config.flows = vec![flow("held", false, "a", assembly("a", 1, 34))];
+        }
+        let names = |message: String, what: &str| {
+            assert!(message.contains("pid_bus_psi_too_large"), "{message}");
+            assert!(message.contains(what), "{message}");
+        };
+
+        let created =
+            create_flow(RequireAdmin, State(state.clone()), Json(flow("new", false, "a", assembly("a", 1, 34))))
+                .await;
+        names(refusal(created), "program 1 has 34 streams");
+        let created =
+            create_flow(RequireAdmin, State(state.clone()), Json(flow("new", false, "a", assembly("a", 43, 1))))
+                .await;
+        names(refusal(created), "43 programs");
+        let updated = update_flow(
+            RequireAdmin,
+            State(state.clone()),
+            Path("held".to_string()),
+            Json(flow("held", false, "a", assembly("a", 1, 35))),
+        )
+        .await;
+        names(refusal(updated), "program 1 has 35 streams");
+        assert_eq!(state.config.read().await.flows.len(), 1, "nothing saved");
+        assert!(!state.config_path.exists(), "nothing written");
+
+        // The node's config, renamed, with `change` made to it.
+        let current = state.config.read().await.clone();
+        let whole = |change: &dyn Fn(&mut AppConfig)| {
+            let mut config = current.clone();
+            config.device_name = Some("renamed".into());
+            change(&mut config);
+            serde_json::to_value(config).expect("serialise")
+        };
+        let replaced = replace_config(RequireAdmin, State(state.clone()), Json(whole(&|_| {}))).await;
+        assert!(replaced.is_ok(), "a held flow left as it was is taken: {}", refusal(replaced));
+        let refused = replace_config(
+            RequireAdmin,
+            State(state.clone()),
+            Json(whole(&|c| c.flows[0].assembly = Some(assembly("a", 1, 36)))),
+        )
+        .await;
+        names(refusal(refused), "program 1 has 36 streams");
+        let refused = replace_config(
+            RequireAdmin,
+            State(state.clone()),
+            Json(whole(&|c| c.flows.push(flow("new", false, "b", assembly("b", 43, 1))))),
+        )
+        .await;
+        names(refusal(refused), "43 programs");
+        let config = state.config.read().await.clone();
+        assert_eq!(config.flows.len(), 1);
+        assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)), "the held flow as it was");
+
+        // A running flow's plan swap.
+        let created =
+            create_flow(RequireAdmin, State(state.clone()), Json(flow("ok", true, "b", assembly("b", 1, 2)))).await;
+        assert!(created.is_ok(), "an assembly within the limits is taken");
+        assert!(state.flow_manager.get_runtime("ok").is_some(), "and starts");
+        // A failed assertion must not leave the flow running: its input
+        // thread would hold the test runtime's shutdown forever.
+        let checks = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let swapped = update_flow_assembly(
+                    RequireAdmin,
+                    State(state.clone()),
+                    Path("ok".to_string()),
+                    Json(assembly("b", 1, 34)),
+                )
+                .await;
+                names(refusal(swapped), "program 1 has 34 streams");
+                let runtime = state.flow_manager.get_runtime("ok").expect("still running");
+                assert!(runtime.begin_assembly_swap().await.runs(&assembly("b", 1, 2)).await);
+                let config = state.config.read().await;
+                let ok = config.flows.iter().find(|f| f.id == "ok").expect("saved");
+                assert_eq!(ok.assembly, Some(assembly("b", 1, 2)), "nothing saved");
+            }
+        });
+        let outcome = checks.await;
+        let _ = state.flow_manager.destroy_flow("ok").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
     }
 }
