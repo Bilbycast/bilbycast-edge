@@ -86,6 +86,17 @@ pub fn closed_by_stopping_peer(conn: &Connection) -> bool {
     )
 }
 
+/// Whether `e` is a connection its peer refused (`CONNECTION_REFUSED`), as the
+/// endpoint of a relay that is stopping does: quinn refuses every new connection
+/// once [`Endpoint::close`] has been called.
+pub fn refused(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref(),
+        Some(quinn::ConnectionError::ConnectionClosed(close))
+            if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+    )
+}
+
 /// Create a QUIC client endpoint suitable for connecting to a relay or direct peer.
 ///
 /// Uses a permissive TLS verifier since relay servers typically use self-signed
