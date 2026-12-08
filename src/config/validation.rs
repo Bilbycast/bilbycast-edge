@@ -3643,14 +3643,15 @@ pub(crate) fn validate_assembly_for_hotswap(
 /// `context` ahead of it; its text names `pid_bus_psi_too_large`, which the
 /// WS routes carry on `command_ack.error_code`.
 ///
-/// Called by every route that creates or edits a flow or its assembly —
-/// `POST` / `PUT /api/v1/flows`, `PUT /api/v1/flows/{id}/assembly` and the
-/// WS `create_flow`, `update_flow` and `update_flow_assembly` — and, through
-/// [`validate_changed_assemblies_psi`], by the whole-config ones. Not by
-/// [`validate_flow_assembly`], which config load runs too: a `config.json`
-/// that already holds one (no release before this limit refused it) must
-/// still boot the node, so such a flow is refused at its own start instead
-/// (`build_assembly_plan`), with a Critical event, and every other flow starts.
+/// Called by every route that creates a flow or swaps its assembly —
+/// `POST /api/v1/flows`, `PUT /api/v1/flows/{id}/assembly` and the WS
+/// `create_flow` and `update_flow_assembly` — and, through
+/// [`validate_changed_assembly_psi`], by the ones that edit a flow or a whole
+/// config. Not by [`validate_flow_assembly`], which config load runs too: a
+/// `config.json` that already holds one (no release before this limit refused
+/// it) must still boot the node, so such a flow is refused at its own start
+/// instead (`build_assembly_plan`), with a Critical event, and every other
+/// flow starts.
 pub(crate) fn validate_assembly_psi(
     assembly: Option<&crate::config::models::FlowAssembly>,
     context: &str,
@@ -3661,19 +3662,29 @@ pub(crate) fn validate_assembly_psi(
     }
 }
 
-/// [`validate_assembly_psi`] for a whole config (`PUT /api/v1/config`, WS
-/// `update_config`), over the flows whose assembly it adds or changes. A
-/// flow `old` already holds unchanged is left to be refused at its start, as
-/// at load: the manager may be replaying the config it cached before this
-/// limit, and refusing that would refuse every unrelated whole-config push
-/// until the flow is edited.
+/// [`validate_assembly_psi`] for `flow` as an edit saves it over `held`, the
+/// flow of its id the node holds (`PUT /api/v1/flows/{id}`, WS
+/// `update_flow`): judged only where the edit adds or changes the assembly. A
+/// flow held with one past the limit is left to be refused at its start, as at
+/// load, so it can still be renamed or disabled without being fixed first,
+/// which an edit of its other fields refused while every whole-config push
+/// took it.
+pub(crate) fn validate_changed_assembly_psi(held: Option<&FlowConfig>, flow: &FlowConfig) -> Result<()> {
+    if held.is_some_and(|held| held.assembly == flow.assembly) {
+        return Ok(());
+    }
+    validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+}
+
+/// [`validate_changed_assembly_psi`] for a whole config (`PUT /api/v1/config`,
+/// WS `update_config`), over each of its flows against the flow of that id
+/// `old` holds. A flow `old` already holds unchanged is left to be refused at
+/// its start, as at load: the manager may be replaying the config it cached
+/// before this limit, and refusing that would refuse every unrelated
+/// whole-config push until the flow is edited.
 pub(crate) fn validate_changed_assemblies_psi(old: &AppConfig, new: &AppConfig) -> Result<()> {
     for flow in &new.flows {
-        let held = old.flows.iter().find(|f| f.id == flow.id).map(|f| f.assembly.as_ref());
-        if held == Some(flow.assembly.as_ref()) {
-            continue;
-        }
-        validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))?;
+        validate_changed_assembly_psi(old.flows.iter().find(|f| f.id == flow.id), flow)?;
     }
     Ok(())
 }
@@ -11050,8 +11061,9 @@ mod tests {
         }
     }
 
-    /// A whole config is refused an assembly past the limit that it adds or
-    /// changes, and takes one it holds unchanged, as the load does.
+    /// A whole config, or an edit of one flow, is refused an assembly past
+    /// the limit that it adds or changes, and takes one it holds unchanged,
+    /// as the load does.
     #[test]
     fn a_whole_config_is_refused_only_what_it_brings_past_the_limit() {
         let flow = |id: &str, assembly: FlowAssembly| -> FlowConfig {
@@ -11076,6 +11088,19 @@ mod tests {
         assert!(err.to_string().contains("program 1 has 35 streams"), "{err}");
         new.flows[0].assembly = Some(wide_assembly(1, 33));
         validate_changed_assemblies_psi(&old, &new).expect("brought within it");
+
+        // One flow's edit, against the flow of its id the node holds.
+        let held = &old.flows[0];
+        let mut edited = held.clone();
+        edited.name = "renamed".into();
+        edited.enabled = false;
+        validate_changed_assembly_psi(Some(held), &edited).expect("its assembly left alone");
+        validate_changed_assembly_psi(None, &edited).expect_err("a flow the node does not hold");
+        edited.assembly = Some(wide_assembly(1, 35));
+        let err = validate_changed_assembly_psi(Some(held), &edited).expect_err("its assembly changed");
+        assert!(err.to_string().starts_with("Flow 'held': program 1 has 35 streams"), "{err}");
+        edited.assembly = None;
+        validate_changed_assembly_psi(Some(held), &edited).expect("its assembly taken off");
     }
 
     #[test]

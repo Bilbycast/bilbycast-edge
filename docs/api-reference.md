@@ -509,7 +509,7 @@ Returns the updated flow configuration.
 
 | Status | Condition |
 |--------|-----------|
-| 400 | Validation failure, or an `assembly` past 42 programs or 33 streams a program (`pid_bus_psi_too_large` in the message) |
+| 400 | Validation failure, or an `assembly` past 42 programs or 33 streams a program that the update brings or changes (`pid_bus_psi_too_large` in the message). One the flow already holds, left as it is, is taken, so such a flow can be renamed or disabled without being fixed first; it is refused at its start |
 | 404 | Flow not found |
 | 500 | Failed to persist config to disk |
 

@@ -2789,19 +2789,21 @@ async fn execute_command(
                 new_flow.recording = Some(prev);
             }
             validate_flow(&new_flow).map_err(|e| CommandError::from_validation("Invalid flow config", e))?;
-            crate::config::validation::validate_assembly_psi(new_flow.assembly.as_ref(), &format!("Flow '{flow_id}'"))
-                .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), PsiTooLarge::CODE))?;
             {
                 let cfg = app_config.read().await;
+                // Judged as the flow it replaces: an assembly that flow holds
+                // unchanged is not judged for the size of its PAT and PMTs,
+                // and the inputs it keeps are held by it.
+                let replacing = FlowConfig { id: flow_id.to_string(), ..new_flow.clone() };
+                let held = cfg.flows.iter().find(|f| f.id == flow_id);
+                crate::config::validation::validate_changed_assembly_psi(held, &replacing)
+                    .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), PsiTooLarge::CODE))?;
                 crate::config::validation::validate_flow_hitless_legs(&new_flow, &cfg).map_err(|e| {
                     CommandError::with_code(
                         format!("Invalid flow config: {e}"),
                         "hitless_seq_aware_leg_unsequenced",
                     )
                 })?;
-                // Judged as the flow it replaces, which the inputs it keeps
-                // are held by.
-                let replacing = FlowConfig { id: flow_id.to_string(), ..new_flow.clone() };
                 crate::config::validation::validate_flow_input_assignment(
                     &replacing,
                     replacing.enabled,
@@ -12292,7 +12294,8 @@ mod psi_limit_tests {
     /// or started. They took it, and a swap was acked and saved while the
     /// assembler thread it reached panicked. A whole config that keeps such
     /// a flow the node already holds unchanged is taken, as the load takes
-    /// it: that flow is refused at its start.
+    /// it, and so is an `update_flow` of that flow that leaves its assembly
+    /// alone: the flow is refused at its start.
     #[tokio::test]
     async fn the_commands_refuse_an_assembly_past_one_psi_packet_with_its_code() {
         let (event_sender, _events) = crate::manager::events::event_channel();
@@ -12371,8 +12374,19 @@ mod psi_limit_tests {
         let added: FlowConfig = serde_json::from_value(flow("new", assembly("a", 43, 1))).expect("flow");
         refused(run("update_config", whole(&|c| c.flows.push(added.clone()))).await, "43 programs");
 
+        // An edit of the held flow that leaves its assembly as it is — a
+        // rename here — is taken, as `update_config` takes it. It was
+        // refused, so the flow could be neither renamed nor disabled through
+        // `update_flow` without its assembly being fixed first.
+        let mut renamed = flow("held", assembly("a", 1, 34));
+        renamed["name"] = serde_json::json!("Held, renamed");
+        run("update_flow", serde_json::json!({ "flow_id": "held", "flow": renamed }))
+            .await
+            .expect("an edit leaving the held assembly alone");
+
         let config = cfg.read().await;
-        assert_eq!(config.flows.len(), 1, "nothing saved");
+        assert_eq!(config.flows.len(), 1, "nothing added");
+        assert_eq!(config.flows[0].name, "Held, renamed");
         assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)), "the held flow as it was");
         assert!(fm.get_runtime("new").is_none() && fm.get_runtime("held").is_none());
     }

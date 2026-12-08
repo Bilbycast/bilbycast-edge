@@ -3250,8 +3250,6 @@ impl std::fmt::Display for PsiTooLarge {
     }
 }
 
-impl std::error::Error for PsiTooLarge {}
-
 // ---------------------------------------------------------------------
 // PAT / PMT builders (pure functions, unit-testable in isolation)
 // ---------------------------------------------------------------------
@@ -4185,12 +4183,21 @@ mod tests {
             too_wide.details(),
             serde_json::json!({ "program_number": 2, "streams": 34, "max_streams": 33 })
         );
-        assert!(too_wide.to_string().contains("program 2 has 34 streams"));
-        assert!(too_wide.to_string().contains("(pid_bus_psi_too_large)"));
+        // Word for word what the manager answers in its 422
+        // (bilbycast-manager `device_edge::validation`, the same two strings
+        // pinned there), so the refusal reads the same from either side.
         assert_eq!(
-            too_many.unwrap().details(),
-            serde_json::json!({ "programs": 43, "max_programs": 42 })
+            too_wide.to_string(),
+            "program 2 has 34 streams, and its PMT, which the assembler sends in one TS packet, \
+             holds at most 33 (pid_bus_psi_too_large)"
         );
+        let too_many = too_many.unwrap();
+        assert_eq!(
+            too_many.to_string(),
+            "the assembly has 43 programs, and its PAT, which the assembler sends in one TS \
+             packet, holds at most 42 (pid_bus_psi_too_large)"
+        );
+        assert_eq!(too_many.details(), serde_json::json!({ "programs": 43, "max_programs": 42 }));
     }
 
     #[test]

@@ -188,7 +188,11 @@ pub async fn create_flow(
 ///
 /// # Errors
 ///
-/// - [`ApiError::BadRequest`] (400) if the new flow config fails validation.
+/// - [`ApiError::BadRequest`] (400) if the new flow config fails validation, or
+///   brings an assembly whose PAT or a PMT would not fit one TS packet
+///   (`pid_bus_psi_too_large`). An assembly the flow already holds is not judged
+///   for that, so a flow held in `config.json` with one past the limit can still
+///   be renamed or disabled: it is refused at its start.
 /// - [`ApiError::NotFound`] (404) if no flow with the given `flow_id` exists.
 /// - [`ApiError::Internal`] (500) if persisting the config to disk fails.
 ///
@@ -202,10 +206,11 @@ pub async fn update_flow(
 ) -> Result<Json<ApiResponse<FlowConfig>>, ApiError> {
     flow.id = flow_id.clone();
     validate_flow(&flow).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    crate::config::validation::validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut config = state.config.write().await;
+    let held = config.flows.iter().find(|f| f.id == flow_id);
+    crate::config::validation::validate_changed_assembly_psi(held, &flow)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     crate::config::validation::validate_flow_hitless_legs(&flow, &config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let running = |id: &str| state.flow_manager.is_running(id);
@@ -2035,7 +2040,8 @@ mod psi_limit_tests {
     /// saved, started or swapped. They took it: a started flow's assembler
     /// panicked writing past the packet, and a swap was saved and acked. A
     /// whole config that keeps such a flow the node already holds unchanged
-    /// is taken, as the load takes it: that flow is refused at its start.
+    /// is taken, as the load takes it, and so is an edit of that flow that
+    /// leaves its assembly alone: the flow is refused at its start.
     #[tokio::test]
     async fn the_routes_refuse_an_assembly_past_one_psi_packet() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2101,6 +2107,19 @@ mod psi_limit_tests {
         let config = state.config.read().await.clone();
         assert_eq!(config.flows.len(), 1);
         assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)), "the held flow as it was");
+
+        // An edit of the held flow that leaves its assembly as it is — a
+        // rename here — is taken, as the whole config takes it. It was
+        // refused, so the flow could be neither renamed nor disabled through
+        // its own route without its assembly being fixed first.
+        let mut renamed = flow("held", false, "a", assembly("a", 1, 34));
+        renamed.name = "Held, renamed".into();
+        let updated =
+            update_flow(RequireAdmin, State(state.clone()), Path("held".to_string()), Json(renamed)).await;
+        assert!(updated.is_ok(), "an edit leaving the held assembly alone: {}", refusal(updated));
+        let config = state.config.read().await.clone();
+        assert_eq!(config.flows[0].name, "Held, renamed");
+        assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)));
 
         // A running flow's plan swap.
         let created =
