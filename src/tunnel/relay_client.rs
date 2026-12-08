@@ -989,8 +989,9 @@ impl Refusals {
             tracing::info!(
                 tunnel_id = %params.tunnel_id,
                 relay = %relay_addr,
-                "Tunnel bind refused by a relay that has just restarted, until the manager \
-                 sends it the tunnel's authorization again: {e}"
+                "Tunnel bind refused by a relay that has just restarted: it had no room to hold \
+                 the bind until the tunnel's authorization came, has no manager to send it, or \
+                 holds another token: {e}"
             );
             if !std::mem::replace(&mut self.warned, true) {
                 events.emit_flow_with_details(
