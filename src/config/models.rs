@@ -1214,8 +1214,10 @@ pub struct FlowAssembly {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcr_source: Option<PcrSource>,
     /// Programs to synthesise. For `Spts`/`Passthrough` this must contain
-    /// exactly one program; for `Mpts` one or more. Program numbers must
-    /// be unique within the flow.
+    /// exactly one program; for `Mpts` one or more, at most
+    /// [`MAX_ASSEMBLED_PROGRAMS`](crate::engine::ts_assembler::MAX_ASSEMBLED_PROGRAMS)
+    /// (the PAT goes out in one TS packet). Program numbers must be unique
+    /// within the flow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub programs: Vec<AssembledProgram>,
 }
@@ -1263,8 +1265,10 @@ pub struct AssembledProgram {
     /// program's slots post-essence-resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcr_source: Option<PcrSource>,
-    /// Elementary streams composing the program. Each slot is
-    /// independently switchable at runtime (Phase 7).
+    /// Elementary streams composing the program, at most
+    /// [`MAX_STREAMS_PER_PROGRAM`](crate::engine::ts_assembler::MAX_STREAMS_PER_PROGRAM)
+    /// (the PMT goes out in one TS packet). Each slot is independently
+    /// switchable at runtime (Phase 7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub streams: Vec<AssembledStream>,
 }

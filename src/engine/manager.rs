@@ -2129,6 +2129,95 @@ mod tests {
         }
     }
 
+    /// A `config.json` holding an assembly whose PMT would not fit one TS
+    /// packet loads, and only that flow is refused at its start
+    /// (`pid_bus_psi_too_large`, Critical, naming the flow and the counts),
+    /// the node's other flows starting as usual. A running flow refuses a
+    /// plan swap past the limit the same way and keeps its plan on air.
+    /// Until the limit, such a flow started, its assembler thread panicked
+    /// writing the PMT past its packet, and the flow read running and sent
+    /// nothing; a swap across it was acked and saved.
+    #[tokio::test]
+    async fn an_assembly_past_one_psi_packet_is_refused_at_start_alone() {
+        let (fm, mut events) = make_fm_with_events();
+        let assembly = |input_id: &str, streams: u16| -> crate::config::models::FlowAssembly {
+            serde_json::from_value(serde_json::json!({
+                "kind": "spts",
+                "pcr_source": { "input_id": input_id, "pid": 256 },
+                "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams":
+                    (0..streams).map(|i| serde_json::json!({
+                        "source": { "type": "pid", "input_id": input_id, "source_pid": 256 + i },
+                        "out_pid": 256 + i, "stream_type": 27
+                    })).collect::<Vec<_>>()
+                }]
+            }))
+            .expect("assembly fixture")
+        };
+        let flow = |id: &str, input_id: &str, streams: u16| -> crate::config::models::FlowConfig {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "input_ids": [input_id], "output_ids": [],
+                "assembly": assembly(input_id, streams)
+            }))
+            .expect("flow fixture")
+        };
+        let cfg = crate::config::models::AppConfig {
+            inputs: vec![
+                input(serde_json::json!({
+                    "id": "in-wide", "name": "in-wide", "type": "udp", "bind_addr": "127.0.0.1:41946"
+                })),
+                input(serde_json::json!({
+                    "id": "in-ok", "name": "in-ok", "type": "udp", "bind_addr": "127.0.0.1:41947"
+                })),
+            ],
+            flows: vec![flow("wide", "in-wide", 34), flow("ok", "in-ok", 2)],
+            ..Default::default()
+        };
+        crate::config::validation::validate_config(&cfg).expect("the node boots on it");
+
+        let refused = fm
+            .create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve"))
+            .await
+            .err()
+            .expect("the wide flow does not start");
+        assert!(refused.to_string().contains("pid_bus_psi_too_large"), "{refused}");
+        assert!(fm.get_runtime("wide").is_none());
+        let critical = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|e| e.details.as_ref().is_some_and(|d| d["error_code"] == "pid_bus_psi_too_large"))
+            .expect("a Critical names the refusal");
+        assert_eq!(critical.severity, crate::manager::events::EventSeverity::Critical);
+        assert_eq!(critical.flow_id.as_deref(), Some("wide"));
+        let details = critical.details.expect("details");
+        assert_eq!((details["program_number"].as_u64(), details["streams"].as_u64()), (Some(1), Some(34)));
+        assert_eq!(details["max_streams"].as_u64(), Some(33));
+
+        let runtime = fm
+            .create_flow(cfg.resolve_flow(&cfg.flows[1]).expect("resolve"))
+            .await
+            .expect("the other flow starts");
+        let checks = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                let mut swap = runtime.begin_assembly_swap().await;
+                let err = swap
+                    .replace(assembly("in-ok", 34), Default::default(), None)
+                    .await
+                    .expect_err("a swap past the limit is refused");
+                assert!(err.to_string().contains("pid_bus_psi_too_large"), "{err}");
+                assert!(swap.runs(&assembly("in-ok", 2)).await, "the old plan stays on air");
+                let at_the_limit = swap
+                    .replace(assembly("in-ok", 33), Default::default(), None)
+                    .await
+                    .expect("a swap to the limit is taken");
+                assert!(matches!(at_the_limit, crate::engine::flow::SwapOutcome::OnAir));
+            }
+        });
+        let outcome = checks.await;
+        let _ = fm.destroy_flow("ok").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
+    }
+
     /// A plan swap is saved only onto the run it swapped. A swap racing an
     /// `update_flow` / `update_config` that restarted the flow onto another
     /// plan, or a stop, swapped a run that is gone: saved after the

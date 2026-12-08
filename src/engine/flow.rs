@@ -5601,6 +5601,13 @@ fn es_kind_from_config(k: EssenceKind) -> EsKind {
 ///   surfaced as `pid_bus_pcr_source_unresolved` if it still doesn't
 ///   hit. MPTS programs without an effective PCR produce
 ///   `pid_bus_mpts_pcr_source_required`.
+/// - A PAT or PMT that would not fit the one TS packet the assembler sends
+///   it in — more than 42 programs, or a program of more than 33 streams —
+///   is `pid_bus_psi_too_large`
+///   ([`crate::engine::ts_assembler::PsiTooLarge`]). The routes that write
+///   an assembly refuse it first; this is where a `config.json` that holds
+///   one is refused, at that flow's start, the node and its other flows
+///   starting as usual.
 ///
 /// Every failure path emits a Critical event *before* bailing so the
 /// manager UI can highlight the offending assembly field without having
@@ -5734,6 +5741,20 @@ fn build_assembly_plan(
     if assembly.programs.is_empty() {
         let msg = format!("flow '{flow_id}': assembly has no program");
         emit("pid_bus_no_program", &msg, serde_json::json!({}));
+        bail!(msg);
+    }
+
+    // Every route that writes an assembly refuses one whose PAT or PMT would
+    // not fit the one packet the assembler sends each in; config load does
+    // not, so that a `config.json` holding one still boots the node. Such a
+    // flow is refused here, at its start or at a plan swap, and no other.
+    if let Some(too_large) = crate::engine::ts_assembler::PsiTooLarge::of(assembly) {
+        let msg = format!("flow '{flow_id}': {too_large}");
+        emit(
+            crate::engine::ts_assembler::PsiTooLarge::CODE,
+            &msg,
+            too_large.details(),
+        );
         bail!(msg);
     }
 
