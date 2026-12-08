@@ -3156,11 +3156,13 @@ mod two_relay_tests {
         edge.is_quiet(Duration::ZERO).await;
     }
 
-    /// A relay with `require_bind_auth` that has restarted refuses each bind
-    /// until the manager has sent it the tunnel's authorization again. For a
-    /// while after it said it stops, that is a Warning once, not a Critical,
-    /// and the relay is dialled again a second after each refusal rather than
-    /// at the doubling wait.
+    /// A relay with `require_bind_auth` that has restarted holds no token for
+    /// the tunnel until the manager has sent it the tunnel's authorization
+    /// again. With a manager it holds the bind until then, but it refuses it
+    /// at once when it has no room to hold it, and one without a manager
+    /// refuses every bind. For a while after it said it stops, that is a
+    /// Warning once, not a Critical, and the relay is dialled again a second
+    /// after each refusal rather than at the doubling wait.
     #[tokio::test]
     async fn a_relay_that_restarts_refusing_the_bind_is_not_an_alarm() {
         let mut edge = Edge::start_with(|params| params.relay_addrs.truncate(1)).await;

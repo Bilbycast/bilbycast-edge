@@ -96,10 +96,14 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// How long after a relay said it is stopping the tunnel takes that relay to be
 /// restarting ([`Restart`]). A relay that is stopping refuses new connections
-/// while quinn drains the ones it closed, and one restarted with
-/// `require_bind_auth` refuses each tunnel's bind until the manager has sent it
-/// the tunnel's authorization again, which it does one tunnel at a time once the
-/// relay's link to it is up again. Longer than that takes when nothing is wrong.
+/// while quinn drains the ones it closed (2 s at most), and one restarted with
+/// `require_bind_auth` holds no tunnel's bind token until the manager has sent
+/// it the tunnel's authorization again, once the relay's link to it is up. A
+/// relay after v0.21.0 with a manager holds such a bind meanwhile and answers it
+/// when the authorization comes (bilbycast-relay `bind_hold.rs`), refusing it
+/// only once binds are held no more, 30 s after its start at the earliest and
+/// so past this window, or at once when it has no room to hold it. Longer than
+/// a drain and a restart take when nothing is wrong.
 const RESTART_WINDOW: Duration = Duration::from_secs(15);
 
 /// The waits above that a test has no time for.
@@ -932,11 +936,20 @@ impl OtherRelay {
 ///
 /// Meanwhile that relay refusing the tunnel is what a restart looks like, not
 /// an alarm ([`Refusals`]): a connection is refused while the relay drains the
-/// ones it closed, and a restarted relay with `require_bind_auth` refuses each
-/// tunnel's bind until the manager has sent it the tunnel's authorization again.
-/// The tunnel tries it again a second later each time ([`Walk::soon`]). Up to
-/// v0.118.0 such a refusal was a Critical event and the wait doubled, which the
-/// edges' 25 s idle timeout hid while a relay that stopped said nothing.
+/// ones it closed, and a restarted relay with `require_bind_auth` holds no
+/// tunnel's bind token until the manager has sent it the tunnel's authorization
+/// again. With a manager it holds the bind until then rather than refuse it
+/// ([`RESTART_WINDOW`]), so within the window it refuses a bind only when it has
+/// no room to hold it, has no manager, or holds the tunnel's tokens already and
+/// the bind's does not match them. The tunnel tries it again a second later each
+/// time ([`Walk::soon`]). Up to v0.118.0 such a refusal was a Critical event and
+/// the wait doubled, which the edges' 25 s idle timeout hid while a relay that
+/// stopped said nothing.
+///
+/// A relay after v0.21.0 that was killed and started again with its node secret
+/// ends the connection with a QUIC stateless reset at the tunnel's next packet.
+/// That is no close saying it stops, so the tunnel takes it as any lost
+/// connection and opens no window: a refusal after it is the Critical.
 #[derive(Debug, Clone, Copy)]
 pub struct Restart {
     relay: usize,
