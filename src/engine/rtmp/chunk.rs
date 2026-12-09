@@ -11,7 +11,8 @@
 //!
 //! Every chunk starts with a **Basic Header** (1-3 bytes) encoding:
 //! - `fmt` (2 bits): header type (0 = full, 1 = same stream, 2 = same length+type, 3 = continuation)
-//! - `cs_id` (chunk stream ID): 2..65599
+//! - `cs_id` (chunk stream ID): 2..65599 — 1 byte for 2..63, else `0` + one
+//!   byte (`64 + b1`) or `1` + two (`64 + b1 + b2 * 256`)
 //!
 //! Followed by an optional **Message Header** whose size depends on `fmt`:
 //! - fmt 0 (11 bytes): timestamp(3) + message_length(3) + message_type(1) + stream_id(4 LE)
@@ -19,8 +20,13 @@
 //! - fmt 2 (3 bytes):  timestamp_delta(3)
 //! - fmt 3 (0 bytes):  continuation of the previous chunk
 //!
-//! If the timestamp/delta >= 0xFFFFFF, an **Extended Timestamp** (4 bytes, big-endian)
-//! is appended after the message header.
+//! A timestamp (fmt 0) or delta (fmt 1/2) of 0xFFFFFF or more is sent as
+//! `0xFFFFFF` in its 3-byte field and in full as an **Extended Timestamp**
+//! (4 bytes, big-endian) after the message header, repeated on every fmt 3
+//! chunk after that header. Whether one follows is decided by the 3-byte
+//! field as received, never by the running timestamp: publishers send their
+//! media on fmt 1/2 headers with small deltas long after the running total
+//! has passed 0xFFFFFF (4 h 39 m 37 s).
 //!
 //! ## Chunk stream IDs used in this implementation
 //!
@@ -253,12 +259,19 @@ fn write_basic_header(buf: &mut BytesMut, fmt: u8, cs_id: u32) {
 /// peer.
 const MAX_CHUNK_STREAMS: usize = 64;
 
+/// The 3-byte timestamp field that says an Extended Timestamp follows.
+const EXTENDED_TIMESTAMP: u32 = 0x00FF_FFFF;
+
 /// Tracks per-chunk-stream state needed for reassembly.
 #[derive(Clone, Debug, Default)]
 struct ChunkStreamState {
     msg_type: u8,
     msg_len: u32,
     timestamp: u32,
+    /// The 3-byte timestamp field of the stream's last fmt 0/1/2 header, as
+    /// received. [`EXTENDED_TIMESTAMP`] here means every fmt 3 chunk after
+    /// that header carries an Extended Timestamp too.
+    ts_field: u32,
     stream_id: u32,
     /// Accumulated payload bytes for the message currently being reassembled.
     payload: Vec<u8>,
@@ -330,10 +343,11 @@ impl ChunkReader {
                     b as u32 + 64
                 }
                 1 => {
-                    // 3-byte form
+                    // 3-byte form: 64 + the second byte + the third * 256.
+                    // OR-ing `lo + 64` into the high byte lost its carry.
                     let lo = read_u8(stream).await?;
                     let hi = read_u8(stream).await?;
-                    ((hi as u32) << 8) | (lo as u32 + 64)
+                    64 + lo as u32 + ((hi as u32) << 8)
                 }
                 n => n as u32,
             };
@@ -351,15 +365,19 @@ impl ChunkReader {
                 .entry(cs_id)
                 .or_default();
 
-            // -- Message header (depends on fmt) --
+            // -- Message header (depends on fmt), then the Extended Timestamp
+            //    when the header's own 3-byte field says one follows: the
+            //    absolute timestamp on fmt 0, the delta on fmt 1/2. --
             match fmt {
                 0 => {
                     // Full header: timestamp(3) + msg_len(3) + msg_type(1) + stream_id(4 LE)
-                    let ts = read_u24_be(stream).await?;
+                    let ts_field = read_u24_be(stream).await?;
                     let msg_len = read_u24_be(stream).await?;
                     let msg_type = read_u8(stream).await?;
                     let stream_id = read_u32_le(stream).await?;
+                    let ts = read_timestamp(stream, ts_field).await?;
 
+                    state.ts_field = ts_field;
                     state.timestamp = ts;
                     state.msg_len = msg_len;
                     state.msg_type = msg_type;
@@ -368,10 +386,12 @@ impl ChunkReader {
                 }
                 1 => {
                     // timestamp_delta(3) + msg_len(3) + msg_type(1)
-                    let ts_delta = read_u24_be(stream).await?;
+                    let ts_field = read_u24_be(stream).await?;
                     let msg_len = read_u24_be(stream).await?;
                     let msg_type = read_u8(stream).await?;
+                    let ts_delta = read_timestamp(stream, ts_field).await?;
 
+                    state.ts_field = ts_field;
                     state.timestamp = state.timestamp.wrapping_add(ts_delta);
                     state.msg_len = msg_len;
                     state.msg_type = msg_type;
@@ -379,25 +399,24 @@ impl ChunkReader {
                 }
                 2 => {
                     // timestamp_delta(3) only
-                    let ts_delta = read_u24_be(stream).await?;
+                    let ts_field = read_u24_be(stream).await?;
+                    let ts_delta = read_timestamp(stream, ts_field).await?;
+                    state.ts_field = ts_field;
                     state.timestamp = state.timestamp.wrapping_add(ts_delta);
                     state.payload.clear();
                 }
                 3 => {
-                    // Continuation — no header fields.
-                    // payload accumulation continues below.
+                    // Continuation — no header fields. After a header whose
+                    // field was 0xFFFFFF the writer repeats its Extended
+                    // Timestamp here (FFmpeg, librtmp, and our own writer);
+                    // it is the same value, so it moves nothing, but it must
+                    // be read or its 4 bytes become payload and the chunk
+                    // framing is lost.
+                    if state.ts_field == EXTENDED_TIMESTAMP {
+                        read_u32_be(stream).await?;
+                    }
                 }
                 _ => unreachable!(),
-            }
-
-            // -- Extended timestamp (if base timestamp was 0xFFFFFF) --
-            let needs_ext = match fmt {
-                0 => state.timestamp == 0x00FF_FFFF,
-                1 | 2 => state.timestamp >= 0x00FF_FFFF,
-                _ => false,
-            };
-            if needs_ext {
-                state.timestamp = read_u32_be(stream).await?;
             }
 
             // -- Per-message memory bound, scoped by message TYPE. The two
@@ -525,6 +544,17 @@ async fn read_u32_be<S: AsyncReadExt + Unpin>(s: &mut S) -> Result<u32> {
     let mut buf = [0u8; 4];
     s.read_exact(&mut buf).await.context("read_u32_be")?;
     Ok(u32::from_be_bytes(buf))
+}
+
+/// The timestamp (fmt 0) or delta (fmt 1/2) a header carries: its 3-byte
+/// field, or the Extended Timestamp after the header when the field is
+/// [`EXTENDED_TIMESTAMP`].
+async fn read_timestamp<S: AsyncReadExt + Unpin>(s: &mut S, ts_field: u32) -> Result<u32> {
+    if ts_field == EXTENDED_TIMESTAMP {
+        read_u32_be(s).await
+    } else {
+        Ok(ts_field)
+    }
 }
 
 async fn read_u32_le<S: AsyncReadExt + Unpin>(s: &mut S) -> Result<u32> {
@@ -719,6 +749,135 @@ mod tests {
         assert!(
             format!("{err:#}").contains("failed to read chunk payload"),
             "default reader must not apply the pre-publish cap, got: {err:#}"
+        );
+    }
+
+    /// One chunk as a writer sends it: the basic header, the message header
+    /// `fmt` carries (`ts_field` is the 3-byte timestamp or delta; `msg_len`
+    /// and `msg_type` go on fmt 0 and 1), the Extended Timestamp when `ext` is
+    /// given, and `body`.
+    fn chunk(
+        fmt: u8,
+        cs_id: u32,
+        ts_field: u32,
+        msg_len: usize,
+        msg_type: u8,
+        ext: Option<u32>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        write_basic_header(&mut buf, fmt, cs_id);
+        if fmt <= 2 {
+            buf.put_slice(&ts_field.to_be_bytes()[1..]);
+        }
+        if fmt <= 1 {
+            buf.put_slice(&(msg_len as u32).to_be_bytes()[1..]);
+            buf.put_u8(msg_type);
+        }
+        if fmt == 0 {
+            buf.put_u32_le(1);
+        }
+        if let Some(ext) = ext {
+            buf.put_u32(ext);
+        }
+        buf.put_slice(body);
+        buf.to_vec()
+    }
+
+    async fn read_all(reader: &mut ChunkReader, mut bytes: &[u8], n: usize) -> Vec<(u8, u32, Vec<u8>)> {
+        let mut got = Vec::new();
+        for i in 0..n {
+            let m = reader
+                .read_message(&mut bytes)
+                .await
+                .unwrap_or_else(|e| panic!("message {i}: {e:#}"));
+            got.push((m.msg_type, m.timestamp, m.payload));
+        }
+        assert!(bytes.is_empty(), "{} bytes left over: the chunk framing was lost", bytes.len());
+        got
+    }
+
+    #[tokio::test]
+    async fn small_deltas_carry_the_running_timestamp_past_24_bits() {
+        // A publish 4 h 39 m in: a fmt 0 header at 16 777 200 ms, then media
+        // on fmt 1 / fmt 2 headers with 20 ms deltas. None of them carries an
+        // Extended Timestamp — their fields are small — though the running
+        // timestamp passes 0xFFFFFF on the first. Judged on the running
+        // timestamp, the first fmt 1 had 4 bytes of its body read as one.
+        let mut bytes = chunk(0, 6, 16_777_200, 4, msg_type::VIDEO, None, &[1, 2, 3, 4]);
+        bytes.extend(chunk(1, 6, 20, 3, msg_type::VIDEO, None, &[5, 6, 7]));
+        bytes.extend(chunk(2, 6, 20, 0, 0, None, &[8, 9, 10]));
+        bytes.extend(chunk(1, 6, 20, 2, msg_type::VIDEO, None, &[11, 12]));
+        let got = read_all(&mut ChunkReader::new(), &bytes, 4).await;
+        assert_eq!(
+            got,
+            vec![
+                (msg_type::VIDEO, 16_777_200, vec![1, 2, 3, 4]),
+                (msg_type::VIDEO, 16_777_220, vec![5, 6, 7]),
+                (msg_type::VIDEO, 16_777_240, vec![8, 9, 10]),
+                (msg_type::VIDEO, 16_777_260, vec![11, 12]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extended_delta_is_added_to_the_running_timestamp() {
+        // A delta too large for its field goes out as 0xFFFFFF plus the delta
+        // in full; it adds to the timestamp, it does not replace it. A small
+        // field after it reads no Extended Timestamp.
+        let mut bytes = chunk(0, 4, 1_000, 1, msg_type::AUDIO, None, &[1]);
+        bytes.extend(chunk(1, 4, EXTENDED_TIMESTAMP, 1, msg_type::AUDIO, Some(0x0100_0000), &[2]));
+        bytes.extend(chunk(2, 4, EXTENDED_TIMESTAMP, 0, 0, Some(0x0100_0000), &[3]));
+        bytes.extend(chunk(2, 4, 21, 0, 0, None, &[4]));
+        let got = read_all(&mut ChunkReader::new(), &bytes, 4).await;
+        assert_eq!(
+            got,
+            vec![
+                (msg_type::AUDIO, 1_000, vec![1]),
+                (msg_type::AUDIO, 1_000 + 0x0100_0000, vec![2]),
+                (msg_type::AUDIO, 1_000 + 0x0200_0000, vec![3]),
+                (msg_type::AUDIO, 1_021 + 0x0200_0000, vec![4]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extended_timestamp_repeated_on_continuation_chunks_is_not_payload() {
+        // What our own writer sends five hours in, as FFmpeg's and librtmp's
+        // do: a fmt 0 header whose field is 0xFFFFFF with the timestamp after
+        // it, then every fmt 3 chunk of the message carrying the timestamp
+        // again. Read as payload, those 4 bytes cut the message short and
+        // left the rest of the stream out of frame.
+        let payload: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        let ts = 5 * 3_600_000;
+        let mut writer = ChunkWriter::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        writer.write_message(&mut bytes, 6, msg_type::VIDEO, 1, ts, &payload).await.unwrap();
+        writer.write_message(&mut bytes, 6, msg_type::VIDEO, 1, ts + 40, &payload[..10]).await.unwrap();
+        let got = read_all(&mut ChunkReader::new(), &bytes, 2).await;
+        assert_eq!(
+            got,
+            vec![
+                (msg_type::VIDEO, ts, payload.clone()),
+                (msg_type::VIDEO, ts + 40, payload[..10].to_vec()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_three_byte_chunk_stream_id_is_sixty_four_plus_both_bytes() {
+        // cs_id 520 goes out as [1] 200 1 (64 + 200 + 1 * 256). Read as
+        // `(1 << 8) | (200 + 64)` it was 264, so a message on 520 split round
+        // one on 264 was cut short by it.
+        let body: Vec<u8> = (0..200).map(|i| i as u8).collect();
+        let mut bytes = chunk(0, 520, 0, body.len(), msg_type::VIDEO, None, &body[..128]);
+        assert_eq!(&bytes[..3], &[0x01, 200, 1], "the 3-byte form");
+        bytes.extend(chunk(0, 264, 0, 3, msg_type::AUDIO, None, &[7, 8, 9]));
+        bytes.extend(chunk(3, 520, 0, 0, 0, None, &body[128..]));
+        let got = read_all(&mut ChunkReader::new(), &bytes, 2).await;
+        assert_eq!(
+            got,
+            vec![(msg_type::AUDIO, 0, vec![7, 8, 9]), (msg_type::VIDEO, 0, body)]
         );
     }
 }
