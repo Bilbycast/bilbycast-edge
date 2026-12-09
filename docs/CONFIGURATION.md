@@ -54,7 +54,7 @@ When the manager sends an `update_config` or `update_flow` command:
      (`flow_fields_requiring_restart`). Metadata — `name`, `media_analysis`, `thumbnail`,
      `thumbnail_interval_secs` — never restarts anything: it is persisted and binds at the
      next flow start
-4. **Tunnels** are compared similarly — only changed tunnels are restarted
+4. **Tunnels** are compared similarly — only changed tunnels are restarted. Each tunnel the push adds or changes is first held to what `create_tunnel` holds it to (a relay tunnel needs its `tunnel_encryption_key`, a direct one its `tunnel_psk`, both after the node's own are merged back), and a push carrying one that fails is refused whole with `error_code: "validation_error"` before anything is stopped, as `PUT /api/v1/config` refuses it. A tunnel the push leaves as the node holds it is not checked
 5. **Outputs** within a flow are diffed by ID:
    - Removed outputs → hot-removed (other outputs unaffected)
    - Added outputs → hot-added (subscribes to existing broadcast channel)
@@ -278,7 +278,7 @@ An array of IP tunnel definitions. Tunnels create encrypted point-to-point links
 | `tunnel_bind_secret`   | `string?` | `null`  | Shared secret for relay bind authentication (hex-encoded, exactly 64 chars = 32 bytes). Used to compute HMAC-SHA256 bind tokens. **Stored in `secrets.json`.** |
 | `peer_addr`            | `string?` | `null`  | Remote peer QUIC address, e.g. `"203.0.113.50:4433"`. **Required for direct mode, egress direction.** |
 | `direct_listen_addr`   | `string?` | `null`  | QUIC listen address, e.g. `"0.0.0.0:4433"`. **Required for direct mode, ingress direction.** |
-| `tunnel_psk`           | `string?` | `null`  | Pre-shared key for direct mode HMAC-SHA256 authentication (hex-encoded, 64 chars). Both edges must share the same PSK. **Stored in `secrets.json`.** |
+| `tunnel_psk`           | `string?` | `null`  | Pre-shared key for direct mode HMAC-SHA256 authentication (any string up to 256 chars; the manager mints 64 hex chars). Both edges must share the same PSK. **Required to start a direct tunnel**: the create routes refuse a direct tunnel without one. A create replacing a tunnel of the same `id` keeps each of that tunnel's secrets (this PSK, `tunnel_encryption_key`, `tunnel_bind_secret`, `tls_cert_pem`, `tls_key_pem`) that the request leaves out, as `GET` does, or sends `null`. **Stored in `secrets.json`.** |
 | `tls_cert_pem`         | `string?` | `null`  | TLS certificate PEM for direct mode listener. Auto-generated if absent. **Stored in `secrets.json`.** |
 | `tls_key_pem`          | `string?` | `null`  | TLS key PEM for direct mode listener. Auto-generated if absent. **Stored in `secrets.json`.** |
 | `interface`            | `string?` | `null`  | **Per-tunnel uplink pin.** NIC this tunnel's UDP socket egresses on (e.g. `"wwan0"`, `"eth0"`), 1–15 chars. Only honoured on `transport = "udp"`. Applied via `SO_BINDTODEVICE`, **falling back to the unprivileged `IP_UNICAST_IF` egress hint** when the edge lacks `CAP_NET_RAW` (the normal case) — so the pin works with or without the capability. See [Per-tunnel uplink pinning](#per-tunnel-uplink-pinning). |
@@ -373,7 +373,7 @@ One edge has a public IP. Direct QUIC connection — no relay needed.
 - `tunnel_bind_secret` must be exactly 64 hex chars if present
 - `peer_addr` required when `mode` is `direct` and `direction` is `egress`
 - `direct_listen_addr` required when `mode` is `direct` and `direction` is `ingress`
-- `tunnel_psk` must be exactly 64 hex chars if present
+- `tunnel_psk` is at most 256 chars; a direct tunnel without one is refused by `POST /api/v1/tunnels`, the manager's `create_tunnel` (after keeping the secrets of the tunnel a create replaces) and a `PUT /api/v1/config` that adds or changes it — not at load, so a node holding one still starts
 - `transport = "udp"` requires `protocol = "udp"` (TCP tunnels must use the QUIC carrier)
 - `interface` / `source` / `gateway` are only accepted on `transport = "udp"`, and never on a direct **ingress** (listener) tunnel — the listener uses the host default route, so a pin there would be a silent no-op (relay mode both directions, and direct egress, do apply the pin)
 - `interface` is 1–15 chars and contains no NUL; gateway-mode requires both `source` and `interface`; `gateway` must be a valid IP inside the `source` subnet and the same address family
@@ -556,7 +556,7 @@ Accepts incoming WebRTC contributions from publishers (OBS, browsers) via the WH
 | Field          | Type      | Default | Description                                     |
 |----------------|-----------|---------|-------------------------------------------------|
 | `type`         | `"webrtc"`| --      | Input type discriminator                        |
-| `bearer_token` | `string?` | `null`  | Bearer token required from WHIP publishers       |
+| `bearer_token` | `string?` | `null`  | Bearer token required from WHIP publishers, on the offer and the session `DELETE`; with it set, nothing else is taken (no node JWT is needed, and one in its place is refused). Unset: the node's own API auth applies |
 | `video_only`   | `bool`    | `false` | Ignore audio tracks from publisher               |
 | `public_ip`    | `string?` | `null`  | Public IP for ICE candidates (NAT traversal)     |
 | `stun_server`  | `string?` | `null`  | STUN server URL (optional, ICE-lite doesn't need it) |
@@ -730,7 +730,7 @@ so SDP negotiates an audio MID.
 | `name`         | `string`  | --             | Human-readable name                             |
 | `mode`         | `string`  | `"whip_client"`| `"whip_client"` (push to WHIP endpoint) or `"whep_server"` (serve viewers) |
 | `whip_url`     | `string?` | `null`         | WHIP endpoint URL (required for `whip_client` mode) |
-| `bearer_token` | `string?` | `null`         | Bearer token for authentication                  |
+| `bearer_token` | `string?` | `null`         | `whip_client`: sent to the endpoint. `whep_server`: required from viewers on the offer and the session `DELETE`, and with it set nothing else is taken (no node JWT is needed, and one in its place is refused). Unset: the node's own API auth applies |
 | `max_viewers`  | `u32?`    | `10`           | Max concurrent viewers (WHEP server mode only, 1-100) |
 | `public_ip`    | `string?` | `null`         | Public IP for ICE candidates (NAT traversal)     |
 | `video_only`   | `bool`    | `false`        | Send only video (audio omitted). Mutually exclusive with `audio_encode`. |

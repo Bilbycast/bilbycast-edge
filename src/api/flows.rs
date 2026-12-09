@@ -823,8 +823,9 @@ pub async fn get_config(
 ///
 /// - [`ApiError::BadRequest`] (400) if the body is not a config, the new config
 ///   fails validation (e.g., duplicate flow IDs, invalid addresses), a tunnel
-///   it adds or changes fails the tunnel route's validation, or the body names
-///   `setup_token`.
+///   it adds or changes fails the tunnel route's validation, a bonded input
+///   or output it adds or changes sets `encryption_key` and has a RIST leg
+///   (`validate_changed_bond_legs`), or the body names `setup_token`.
 /// - [`ApiError::Internal`] (500) if persisting the config to disk fails, or if
 ///   individual flows fail to start (logged as errors but does not fail the request).
 pub async fn replace_config(
@@ -860,7 +861,10 @@ pub async fn replace_config(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     crate::config::validation::validate_changed_output_delays(&config, &new_config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    validate_changed_tunnels(&config.tunnels, &new_config.tunnels)?;
+    crate::config::validation::validate_changed_bond_legs(&config, &new_config)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    crate::config::validation::validate_changed_tunnels(&config.tunnels, &new_config.tunnels)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     repairs.report(state.flow_manager.event_sender());
     aac_repairs.report(state.flow_manager.event_sender());
     rtsp_repairs.report(state.flow_manager.event_sender());
@@ -896,34 +900,6 @@ pub async fn replace_config(
     let mut safe_config = new_config;
     safe_config.mask_secrets();
     Ok(Json(ApiResponse::ok(safe_config)))
-}
-
-/// Hold every tunnel a whole config adds or changes to what
-/// `POST /api/v1/tunnels` holds it to, so a `PUT` cannot leave one that will
-/// not start or that crosses a relay unencrypted: a `null` on a relay
-/// tunnel's `tunnel_encryption_key` (`forget_nulled`) used to be saved, and
-/// the next start forwarded its media in the clear.
-///
-/// The route refuses a direct tunnel without its `tunnel_psk` when it starts
-/// it, not in `validate_tunnel`; a `PUT` starts no tunnel, so that is checked
-/// here as well. A tunnel the body leaves as it runs is not checked:
-/// `validate_config` does not run these rules either, since it is also the
-/// boot gate, so a node may hold a tunnel they refuse, and refusing it here
-/// would refuse every edit put back around it.
-fn validate_changed_tunnels(
-    running: &[crate::tunnel::TunnelConfig],
-    new: &[crate::tunnel::TunnelConfig],
-) -> Result<(), ApiError> {
-    for tunnel in new.iter().filter(|t| !running.contains(t)) {
-        crate::config::validation::validate_tunnel(tunnel).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        if tunnel.mode == crate::tunnel::config::TunnelMode::Direct && tunnel.tunnel_psk.is_none() {
-            return Err(ApiError::BadRequest(format!(
-                "Tunnel '{}': tunnel_psk is required for direct mode",
-                tunnel.id
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// `POST /api/v1/config/reload` -- Reload configuration from disk.
@@ -2228,5 +2204,113 @@ mod output_delay_range_tests {
         assert!(refusal(refused).contains("Output 'new'"));
         let outputs = state.config.read().await.outputs.clone();
         assert_eq!(outputs, vec![output("held", "renamed", sixty_s)], "nothing else saved");
+    }
+}
+
+#[cfg(test)]
+mod bond_rist_leg_tests {
+    //! A bonded input or output whose `encryption_key` is set and that has a
+    //! RIST leg, on the REST routes that write one.
+    use super::*;
+
+    use super::whole_config_tests::state;
+    use crate::api::inputs::{create_input, update_input};
+    use crate::api::outputs::{create_output, update_output};
+    use crate::config::validation::tests::{bonded_input, bonded_output};
+
+    fn refused<T>(result: Result<T, ApiError>, what: &str) {
+        match result {
+            Err(ApiError::BadRequest(e)) => {
+                assert!(e.contains("bond_rist_leg_unencrypted"), "{e}");
+                assert!(e.contains(what), "{e}");
+            }
+            Err(ApiError::NotFound(e) | ApiError::Conflict(e) | ApiError::Internal(e)) => {
+                panic!("not a 400: {e}")
+            }
+            Ok(_) => panic!("taken"),
+        }
+    }
+
+    /// `POST` / `PUT /api/v1/inputs` and `/api/v1/outputs` refuse such a
+    /// bond with 400 naming the leg and `bond_rist_leg_unencrypted`, and
+    /// `PUT /api/v1/config` refuses one it adds or whose key or legs it
+    /// changes, nothing saved. A whole config that keeps one the node
+    /// already holds as it was is taken, as the load takes it: the bond is
+    /// refused at its start.
+    #[tokio::test]
+    async fn the_routes_refuse_a_keyed_bond_with_a_rist_leg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _events) = state(dir.path());
+        {
+            // Held from before the rule, as a `config.json` loaded at boot.
+            let mut config = state.config.write().await;
+            config.inputs = vec![bonded_input("in", true, true)];
+            config.outputs = vec![bonded_output("out", true, true)];
+        }
+        let held = state.config.read().await.clone();
+        let saved = async || serde_json::to_value(&*state.config.read().await).expect("serialise");
+
+        refused(
+            create_input(State(state.clone()), RequireAdmin, Json(bonded_input("new-in", true, true))).await,
+            "bonded input 'new-in' RIST path 'rist'",
+        );
+        refused(
+            update_input(State(state.clone()), RequireAdmin, Path("in".into()), Json(bonded_input("in", true, true)))
+                .await,
+            "bonded input 'in' RIST path 'rist'",
+        );
+        refused(
+            create_output(State(state.clone()), RequireAdmin, Json(bonded_output("new-out", true, true))).await,
+            "bonded output 'new-out' RIST path 'rist'",
+        );
+        refused(
+            update_output(
+                State(state.clone()),
+                RequireAdmin,
+                Path("out".into()),
+                Json(bonded_output("out", true, true)),
+            )
+            .await,
+            "bonded output 'out' RIST path 'rist'",
+        );
+        assert_eq!(saved().await, serde_json::to_value(&held).expect("serialise"), "nothing saved");
+        assert!(!state.config_path.exists(), "nothing written");
+
+        // The node's config, renamed, with `change` made to it.
+        let whole = |change: &dyn Fn(&mut AppConfig)| {
+            let mut config = held.clone();
+            config.device_name = Some("renamed".into());
+            change(&mut config);
+            serde_json::to_value(config).expect("serialise")
+        };
+        refused(
+            replace_config(
+                RequireAdmin,
+                State(state.clone()),
+                Json(whole(&|c| c.outputs.push(bonded_output("new-out", true, true)))),
+            )
+            .await,
+            "bonded output 'new-out' RIST path 'rist'",
+        );
+        let mut unkeyed = held.clone();
+        unkeyed.inputs = vec![bonded_input("in", false, true)];
+        unkeyed.outputs = vec![bonded_output("out", false, true)];
+        *state.config.write().await = unkeyed.clone();
+        refused(
+            replace_config(RequireAdmin, State(state.clone()), Json(whole(&|_| {}))).await,
+            "bonded input 'in' RIST path 'rist'",
+        );
+        assert_eq!(saved().await, serde_json::to_value(&unkeyed).expect("serialise"), "nothing saved");
+
+        *state.config.write().await = held.clone();
+        let replaced = replace_config(RequireAdmin, State(state.clone()), Json(whole(&|_| {}))).await;
+        assert!(replaced.is_ok(), "a held bond left as it was is taken");
+        let config = state.config.read().await.clone();
+        assert_eq!(config.device_name.as_deref(), Some("renamed"));
+        assert_eq!(
+            serde_json::to_value((config.inputs, config.outputs)).expect("serialise"),
+            serde_json::to_value((held.inputs, held.outputs)).expect("serialise"),
+            "the held bonds as they were"
+        );
     }
 }

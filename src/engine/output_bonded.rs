@@ -80,7 +80,32 @@ const BOND_HEADER_SIZE: usize = 12;
 /// 1 (0xBD magic) + 12 (nonce) + 16 (tag).
 const BOND_CRYPTO_OVERHEAD: usize = 29;
 
+/// How many of an unkeyed bond's legs carry its media in the clear: its UDP
+/// legs and its RIST legs, `(udp, rist)` — `bond_legs_unencrypted`'s count.
+/// None of a keyed bond's: the key seals its UDP and relay legs, and one with
+/// a RIST leg does not start. A relay leg always carries one layer (the
+/// bond's key or its own tunnel key, validation refuses neither) and a QUIC
+/// leg is TLS, so neither is counted.
+fn unencrypted_legs(config: &BondedOutputConfig) -> (usize, usize) {
+    use crate::config::models::BondPathTransportConfig;
+    if config.encryption_key.is_some() {
+        return (0, 0);
+    }
+    config.paths.iter().fold((0, 0), |(udp, rist), p| match p.transport {
+        BondPathTransportConfig::Udp { .. } => (udp + 1, rist),
+        BondPathTransportConfig::Rist { .. } => (udp, rist + 1),
+        BondPathTransportConfig::Relay { .. } | BondPathTransportConfig::Quic { .. } => (udp, rist),
+    })
+}
+
 /// Spawn a bonded output task.
+///
+/// A bond whose `encryption_key` is set and that has a RIST leg is not
+/// started: the key does not encrypt a RIST leg, so it would send the bond's
+/// media on that leg in the clear. The task raises a Critical
+/// `bond_rist_leg_unencrypted` and ends; the write routes refuse such a bond
+/// ([`crate::config::validation::validate_bond_key_covers_legs`]), and this
+/// covers one a config already held.
 pub fn spawn_bonded_output(
     config: BondedOutputConfig,
     broadcast_tx: &broadcast::Sender<RtpPacket>,
@@ -91,6 +116,25 @@ pub fn spawn_bonded_output(
 ) -> JoinHandle<()> {
     let mut rx = broadcast_tx.subscribe();
     tokio::spawn(async move {
+        if let Err(e) = crate::config::validation::validate_bond_key_covers_legs(
+            config.encryption_key.as_deref(),
+            &config.paths,
+            &format!("bonded output '{}'", config.id),
+        ) {
+            tracing::error!("{e}; not started");
+            event_sender.emit_flow_with_details(
+                EventSeverity::Critical,
+                category::MEDIA,
+                format!("{e}; not started"),
+                &flow_id,
+                serde_json::json!({
+                    "error_code": crate::config::validation::BOND_RIST_LEG_UNENCRYPTED,
+                    "component": "bonded_output",
+                    "output_id": config.id,
+                }),
+            );
+            return;
+        }
         if let Err(e) =
             bonded_output_loop(&config, &mut rx, output_stats, cancel, &event_sender, &flow_id).await
         {
@@ -834,45 +878,39 @@ async fn bonded_output_run(
     });
 
     // Security visibility: encryption is OPT-IN and OFF by default. A bond
-    // carrying plaintext UDP legs with no `encryption_key` ships media in
-    // the clear. Warn once at bring-up so the unsafe default is visible.
-    // `encryption_key` ChaCha20-encrypts every UDP leg; QUIC legs are
-    // always TLS (so a pure-QUIC bond is fine without a key).
-    if config.encryption_key.is_none() {
-        let udp_legs = config
-            .paths
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.transport,
-                    crate::config::models::BondPathTransportConfig::Udp { .. }
-                )
-            })
-            .count();
-        if udp_legs > 0 {
-            tracing::warn!(
-                "bonded output '{}': {} UDP leg(s) are UNENCRYPTED — no encryption_key set, \
-                 media transits in the clear. Set a 64-hex-char encryption_key (same value on \
-                 the bonded input) to ChaCha20-encrypt UDP legs; QUIC legs are always TLS.",
+    // with no `encryption_key` sends its UDP and RIST legs in the clear
+    // ([`unencrypted_legs`]). Warn once at bring-up so the unsafe default is
+    // visible.
+    let (udp_legs, rist_legs) = unencrypted_legs(config);
+    if udp_legs + rist_legs > 0 {
+        tracing::warn!(
+            "bonded output '{}': {} UDP and {} RIST leg(s) are UNENCRYPTED — no \
+             encryption_key set, media transits them in the clear. Set a 64-hex-char \
+             encryption_key (same value on the bonded input) to ChaCha20-encrypt UDP legs; \
+             the key does not cover RIST legs, so use UDP or QUIC legs in their place. \
+             QUIC legs are always TLS.",
+            config.id,
+            udp_legs,
+            rist_legs,
+        );
+        events.emit_flow_with_details(
+            EventSeverity::Warning,
+            category::MEDIA,
+            format!(
+                "bonded output '{}': {} leg(s) unencrypted ({udp_legs} UDP, {rist_legs} RIST) — \
+                 set encryption_key, with UDP or QUIC legs, for confidentiality",
                 config.id,
-                udp_legs,
-            );
-            events.emit_flow_with_details(
-                EventSeverity::Warning,
-                category::MEDIA,
-                format!(
-                    "bonded output '{}': {} UDP leg(s) unencrypted — set encryption_key for confidentiality",
-                    config.id, udp_legs
-                ),
-                flow_id,
-                serde_json::json!({
-                    "error_code": "bond_legs_unencrypted",
-                    "component": "bonded_output",
-                    "output_id": config.id,
-                    "udp_legs": udp_legs,
-                }),
-            );
-        }
+                udp_legs + rist_legs
+            ),
+            flow_id,
+            serde_json::json!({
+                "error_code": "bond_legs_unencrypted",
+                "component": "bonded_output",
+                "output_id": config.id,
+                "udp_legs": udp_legs,
+                "rist_legs": rist_legs,
+            }),
+        );
     }
 
     tracing::info!(
@@ -1548,6 +1586,57 @@ fn translate_transport_for_sender(
 #[cfg(test)]
 mod bonded_output_tests {
     use super::*;
+    use crate::config::validation::tests::bonded_output;
+
+    fn bond(keyed: bool, rist: bool) -> BondedOutputConfig {
+        match bonded_output("out", keyed, rist) {
+            crate::config::models::OutputConfig::Bonded(c) => c,
+            _ => unreachable!("a bonded fixture"),
+        }
+    }
+
+    /// A keyed bond with a RIST leg — one a config already held — does not
+    /// start: the task raises a Critical `bond_rist_leg_unencrypted` naming
+    /// the leg and ends. It started, and sent the RIST leg's media in the
+    /// clear.
+    #[tokio::test]
+    async fn a_keyed_bond_with_a_rist_leg_does_not_start() {
+        let (event_sender, mut events) = crate::manager::events::event_channel();
+        let (tx, _rx) = broadcast::channel(16);
+        let cancel = CancellationToken::new();
+        let task = spawn_bonded_output(
+            bond(true, true),
+            &tx,
+            Arc::new(OutputStatsAccumulator::new("out".into(), "out".into(), "bonded".into())),
+            cancel.clone(),
+            event_sender,
+            "flow-1".into(),
+        );
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        cancel.cancel();
+        ended.expect("the task ends of itself").expect("no panic");
+        let critical = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|e| e.details.as_ref().is_some_and(|d| d["error_code"] == "bond_rist_leg_unencrypted"))
+            .expect("a Critical names the refusal");
+        assert_eq!(critical.severity, EventSeverity::Critical);
+        assert_eq!(critical.category, category::MEDIA);
+        assert_eq!(critical.flow_id.as_deref(), Some("flow-1"));
+        assert!(critical.message.contains("bonded output 'out' RIST path 'rist'"), "{}", critical.message);
+        let details = critical.details.expect("details");
+        assert_eq!((details["component"].as_str(), details["output_id"].as_str()), (Some("bonded_output"), Some("out")));
+    }
+
+    /// `bond_legs_unencrypted` counts an unkeyed bond's RIST legs beside its
+    /// UDP legs, and nothing of a keyed bond's.
+    #[test]
+    fn the_unencrypted_leg_count_takes_in_rist_legs() {
+        assert_eq!(unencrypted_legs(&bond(false, true)), (1, 1));
+        let mut rist_only = bond(false, true);
+        rist_only.paths.remove(0);
+        assert_eq!(unencrypted_legs(&rist_only), (0, 1));
+        assert_eq!(unencrypted_legs(&bond(false, false)), (1, 0));
+        assert_eq!(unencrypted_legs(&bond(true, false)), (0, 0));
+    }
 
     fn test_owner() -> LegOwner<'static> {
         LegOwner { flow_id: "flow-1", scope: BondEventScope::Output, id: "bond-1" }
@@ -1731,14 +1820,13 @@ mod bonded_output_tests {
     #[test]
     fn datagram_budget_rist_leg_rtp_framing() {
         // A RIST leg wraps each bond frame in its own 12 B RTP header.
-        // 1000−28−12−16−29 = 915 → 4 × 188 = 752 (budget drops by 12 vs the
-        // plain-UDP 927).
+        // 1000−28−12−16 = 944 → 5 × 188 = 940 (budget drops by 12 vs the
+        // plain-UDP 956). Unkeyed: a keyed bond takes no RIST leg.
         let cfg = budget_cfg(
             r#"{ "id":"o","name":"b","bond_flow_id":1, "path_mtu":1000,
-                 "encryption_key":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
                  "paths":[{"id":0,"name":"r","transport":{"type":"rist","role":"sender","remote":"1.2.3.4:7400"}}] }"#,
         );
-        assert_eq!(resolve_datagram_budget(&cfg), (915, 752));
+        assert_eq!(resolve_datagram_budget(&cfg), (944, 940));
     }
 
     #[test]

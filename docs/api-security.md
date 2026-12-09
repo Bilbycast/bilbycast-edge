@@ -197,10 +197,14 @@ bilbycast-edge supports two roles:
 | `/api/v1/tunnels` | POST | Yes | **No (403)** | Yes |
 | `/api/v1/tunnels/{id}` | DELETE | Yes | **No (403)** | Yes |
 | `/api/v1/ws/stats` | GET | Yes | Yes | Yes |
-| `/api/v1/flows/{id}/whip` | POST | Yes | Yes | Yes |
-| `/api/v1/flows/{id}/whip/{sid}` | DELETE | Yes | Yes | Yes |
-| `/api/v1/flows/{id}/whep` | POST | Yes | Yes | Yes |
-| `/api/v1/flows/{id}/whep/{sid}` | DELETE | Yes | Yes | Yes |
+| `/api/v1/flows/{id}/whip` | POST | Yes¹ | Yes¹ | Yes¹ |
+| `/api/v1/flows/{id}/whip/{sid}` | DELETE | Yes¹ | Yes¹ | Yes¹ |
+| `/api/v1/flows/{id}/whep` | POST | Yes¹ | Yes¹ | Yes¹ |
+| `/api/v1/flows/{id}/whep/{sid}` | DELETE | Yes¹ | Yes¹ | Yes¹ |
+
+¹ Only when the flow's WHIP input (for `/whip`) or WHEP output (for `/whep`)
+carries no `bearer_token`. With one, the route takes that token and nothing
+else, whichever the column — see the note on WHIP/WHEP below.
 
 **Note:** This table is illustrative, not exhaustive. The role rule holds for
 every route under `/api/v1/*` except the four WHIP/WHEP routes: `GET` (and
@@ -230,15 +234,38 @@ them to a `monitor` like every other write, both in the handler and in the
 router layer. The four WHIP/WHEP routes remain the one `/api/v1` exception, for
 the different reason below.
 
-**Note:** The WHIP/WHEP routes carry no role gate — any valid JWT (or
-any caller when auth is disabled) reaches them, which is why the `monitor`
-column reads Yes. The only additional check is the optional per-flow
-`bearer_token` on the two **offer** endpoints, configured in the flow's WebRTC
-input/output config: it returns **401** when configured and mismatched, and is
-skipped entirely when unset. The two session-teardown `DELETE`s check no token
-at all, so any authenticated role can tear down a live WebRTC session. These
-routes also sit outside the cross-origin write guard by design (a player page
-is never same-origin), so they never emit 403 from any path.
+**Note:** The WHIP/WHEP routes carry no role gate, and one rule admits a
+request to each of them, the offer and the session-teardown `DELETE` alike:
+
+- **The flow's WHIP input (on the two `/whip` routes) or WHEP output (on the
+  two `/whep` routes) carries a `bearer_token`:** the request must present
+  `Authorization: Bearer <that token>`, compared in constant time, and nothing
+  else is taken — a node JWT is refused, and the token needs no JWT beside it,
+  whether `server.auth` is on or off. Anything else is **401** with an empty
+  body.
+- **It carries none:** the node's own rule — any valid JWT (either role) when
+  auth is on, which is why the `monitor` column reads Yes, and any caller when
+  it is off. A missing or invalid JWT is the auth middleware's JSON **401**.
+
+An offer is admitted when its headers arrive, and is forwarded to the flow
+only once its body has: it is forwarded only if the flow's WHIP input or WHEP
+output still carries the token it was admitted against (or still none). One
+whose flow was started again in between with another token, a token where it
+had none, or none where it had one, is answered **401** with an empty body,
+and the client offers again under the rule now in force.
+
+A `DELETE` on `/whip/{sid}` ends only a WHIP session, and one on
+`/whep/{sid}` only a WHEP session, so being admitted on one surface's rule
+never ends a session of the other. These routes also sit outside the
+cross-origin write guard by design (a player page is never same-origin), so
+they never emit 403 from any path.
+
+Releases up to 0.118.0 put the node's JWT check in front of these routes
+whatever the flow carried, so on an auth-on node a flow with its own
+`bearer_token` could not be used at all (the token is not a JWT, and a JWT
+then failed the offer's token comparison); and the two `DELETE`s checked no
+per-flow token, so with auth off any caller who knew a session id could end
+that session.
 
 **How RBAC works internally:**
 
@@ -264,7 +291,7 @@ Exactly two surfaces still carry CORS, each because it has a genuine browser cli
 | Surface | Policy |
 |---------|--------|
 | `/x-nmos/**` | Wildcard origin (AMWA requires NMOS APIs to support CORS, and IS-04 discovery is public by specification), but **safe methods only** unless `server.nmos_browser_control` names the controller's origin. |
-| The four WHIP / WHEP signalling routes | Their own CORS, with auth applied *inside* it. Browsers are the documented client and RFC 9725 requires preflight support. |
+| The four WHIP / WHEP signalling routes | Their own CORS, with their admission rule (the flow's `bearer_token`, else the node's JWT rule) applied *inside* it. Browsers are the documented client and RFC 9725 requires preflight support. |
 
 ### The cross-origin write guard
 

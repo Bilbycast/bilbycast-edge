@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use crate::config::models::OutputConfig;
 use crate::config::persistence::save_config_split_async;
 use crate::config::validation::{
-    validate_changed_output_delay, validate_output, validate_port_conflicts_with_output,
+    validate_changed_output_delay, validate_output_edit, validate_port_conflicts_with_output,
 };
 use crate::manager::client::running_flow_listing_output;
 
@@ -59,7 +59,7 @@ pub async fn create_output(
     _admin: RequireAdmin,
     Json(output): Json<OutputConfig>,
 ) -> Result<Json<ApiResponse<OutputConfig>>, ApiError> {
-    validate_output(&output)
+    validate_output_edit(&output)
         .map_err(|e| ApiError::BadRequest(format!("Validation failed: {e}")))?;
     validate_changed_output_delay(None, &output)
         .map_err(|e| ApiError::BadRequest(format!("Validation failed: {e}")))?;
@@ -117,7 +117,7 @@ pub async fn update_output(
         )));
     }
 
-    validate_output(&output)
+    validate_output_edit(&output)
         .map_err(|e| ApiError::BadRequest(format!("Validation failed: {e}")))?;
 
     let mut config = state.config.write().await;

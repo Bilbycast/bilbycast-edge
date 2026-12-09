@@ -491,6 +491,7 @@ mod update_input_tests {
     #[cfg(feature = "webrtc")]
     #[tokio::test]
     async fn put_keeps_the_flows_whip_input_reachable() {
+        use crate::api::webrtc::registry::Signalling;
         let dir = tempfile::tempdir().expect("tempdir");
         let whip = input(serde_json::json!({
             "id": "w", "name": "w", "type": "webrtc", "bearer_token": "whip-token"
@@ -498,7 +499,7 @@ mod update_input_tests {
         let (state, _events) =
             running_flow(dir.path(), vec![udp_input("a", 41874), whip]).await;
         let registry = state.webrtc_sessions.clone().expect("registry");
-        assert_eq!(registry.whip_bearer_token("f1").as_deref(), Some("whip-token"));
+        assert_eq!(registry.bearer_token(Signalling::Whip, "f1").as_deref(), Some("whip-token"));
 
         let saved = put(&state, udp_input("a", 41875))
             .await
@@ -508,7 +509,7 @@ mod update_input_tests {
         let running = state.flow_manager.get_runtime("f1").expect("the flow is running");
         assert_eq!(bind_of(&running.config.inputs[0]), "127.0.0.1:41875");
         assert_eq!(
-            registry.whip_bearer_token("f1").as_deref(),
+            registry.bearer_token(Signalling::Whip, "f1").as_deref(),
             Some("whip-token"),
             "the rebuilt flow's WHIP input must be registered again"
         );

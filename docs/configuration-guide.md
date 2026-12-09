@@ -771,7 +771,7 @@ One edge has a public IP. Direct QUIC connection between edges — no relay need
 | `tunnel_bind_secret` | string | No | `null` | HMAC-SHA256 bind authentication secret. Hex-encoded, exactly 64 chars. Proves authorization to bind on the relay. **Stored in `secrets.json`.** |
 | `peer_addr` | string | Direct egress | `null` | Remote peer QUIC address (e.g. `"203.0.113.50:4433"`). Required for direct mode, egress direction. |
 | `direct_listen_addr` | string | Direct ingress | `null` | QUIC listen address (e.g. `"0.0.0.0:4433"`). Required for direct mode, ingress direction. |
-| `tunnel_psk` | string | No | `null` | Pre-shared key for direct mode authentication. Hex-encoded, 64 chars. Both edges must share the same PSK. **Stored in `secrets.json`.** |
+| `tunnel_psk` | string | Direct mode | `null` | Pre-shared key for direct mode HMAC-SHA256 authentication. Any string up to 256 characters (no hex check; the manager mints 64 hex characters). Both edges must share the same PSK. Required to start a direct tunnel: `POST /api/v1/tunnels` and the manager's `create_tunnel` refuse a direct tunnel without one, unless it replaces a tunnel of the same `id` that holds one — a create keeps each of the replaced tunnel's secrets (this PSK, `tunnel_encryption_key`, `tunnel_bind_secret`, `tls_cert_pem`, `tls_key_pem`) that it leaves out, as `GET /api/v1/config` does, or sends `null`. **Stored in `secrets.json`.** |
 | `tls_cert_pem` | string | No | Auto-generated | TLS certificate PEM for direct mode listener. Auto-generated if absent. **Stored in `secrets.json`.** |
 | `tls_key_pem` | string | No | Auto-generated | TLS private key PEM for direct mode listener. **Stored in `secrets.json`.** |
 | `interface` | string | No | `null` | **Per-tunnel uplink pin** (1–15 chars, e.g. `"wwan0"`). Only on `transport = "udp"`. Pins the socket to a NIC via `SO_BINDTODEVICE`, falling back to the unprivileged `IP_UNICAST_IF` hint when the edge lacks `CAP_NET_RAW` (the normal case). See [Per-tunnel uplink pinning](#per-tunnel-uplink-pinning). |
@@ -786,7 +786,7 @@ One edge has a public IP. Direct QUIC connection between edges — no relay need
 - `tunnel_bind_secret` must be exactly 64 hex characters if present.
 - `peer_addr` required for direct mode egress.
 - `direct_listen_addr` required for direct mode ingress.
-- `tunnel_psk` must be exactly 64 hex characters if present.
+- `tunnel_psk` is at most 256 characters. A direct tunnel needs one to start; the create routes (`POST /api/v1/tunnels`, `create_tunnel`) and a `PUT /api/v1/config` that adds or changes a direct tunnel refuse it without one, after a create has kept the secrets of the tunnel it replaces. Load does not, so a node whose config holds such a tunnel still starts (and the tunnel does not).
 - `transport = "udp"` requires `protocol = "udp"`.
 - `interface` / `source` / `gateway` only accepted on `transport = "udp"`, and never on a direct **ingress** (listener) tunnel. `interface` is 1–15 chars; gateway-mode requires `source` + `interface`, and `gateway` must be a valid IP inside the `source` subnet (same address family).
 - All address fields must be valid socket addresses.
@@ -1626,7 +1626,7 @@ Accepts WebRTC contributions from publishers (OBS, browsers) via the WHIP protoc
 }
 ```
 
-Publishers POST an SDP offer to `/api/v1/flows/{flow_id}/whip` and receive an SDP answer. The Bearer token (if configured) must be included in the `Authorization` header. The answer accepts H.264 and Opus only, on the publisher's own payload types, advertising H.264 level 5.1; VP8, VP9, AV1 and the rest are declined, so a browser publishes H.264 — see [supported-protocols.md](supported-protocols.md#webrtc-whipwhep). An offer that does not parse, or that the WebRTC stack cannot negotiate, is answered **400** with a short text reason; a bare 500 means the edge itself failed. So is an offer the input cannot serve: one with no H.264 video and no Opus audio, or one whose BUNDLE tag — the first m-line of its `a=group:BUNDLE`, the video in a browser's order — is the m-line the answer would refuse (VP8-only video beside Opus): RFC 8843 §7.3.3 forbids rejecting it, and Chrome cannot apply such an answer. A browser publishing without H.264 is taken only with its audio m-line first, and is then published audio-only. Until 2026-10 both were answered 201, and held the input for the setup deadline below.
+Publishers POST an SDP offer to `/api/v1/flows/{flow_id}/whip` and receive an SDP answer. The Bearer token (if configured) must be included in the `Authorization` header, on the offer and on the session `DELETE` alike; it stands in for the node's JWT rather than beside it, so a publisher on an auth-enabled node sends the flow's token alone. The answer accepts H.264 and Opus only, on the publisher's own payload types, advertising H.264 level 5.1; VP8, VP9, AV1 and the rest are declined, so a browser publishes H.264 — see [supported-protocols.md](supported-protocols.md#webrtc-whipwhep). An offer that does not parse, or that the WebRTC stack cannot negotiate, is answered **400** with a short text reason; a bare 500 means the edge itself failed. So is an offer the input cannot serve: one with no H.264 video and no Opus audio, or one whose BUNDLE tag — the first m-line of its `a=group:BUNDLE`, the video in a browser's order — is the m-line the answer would refuse (VP8-only video beside Opus): RFC 8843 §7.3.3 forbids rejecting it, and Chrome cannot apply such an answer. A browser publishing without H.264 is taken only with its audio m-line first, and is then published audio-only. Until 2026-10 both were answered 201, and held the input for the setup deadline below.
 
 The input takes **one publisher at a time**, and an answered publisher has **15 s** to complete ICE + DTLS. One that does not — its offer answered, then no STUN at all — is dropped with a Warning `webrtc_setup_timeout`, and the next publisher's POST is answered. Until 2026-10 such a publisher held the input for good: every later POST hung unanswered until the flow restarted. (One whose ICE completed before it fell silent was already let go after about as long, when ICE reported it disconnected.)
 
@@ -1686,7 +1686,7 @@ parsing the packet header"). An Opus packet is at least one byte (RFC 6716
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `type` | string | Yes | - | Must be `"webrtc"`. |
-| `bearer_token` | string | No | `null` | Required from WHIP publishers for authentication. |
+| `bearer_token` | string | No | `null` | When set, the flow's two `/whip` routes (the offer and the session `DELETE`) take `Authorization: Bearer <this token>` and nothing else — no node JWT is needed beside it, and one in its place is refused 401, whether `server.auth` is on or off. When unset, the node's own API auth applies (a valid JWT when `server.auth` is on, else open). See [api-security.md](api-security.md#endpoint-access-by-role). |
 | `video_only` | boolean | No | `false` | Ignore audio tracks from publisher. |
 | `public_ip` | string | No | `null` | Public IP to advertise in ICE candidates (for NAT traversal). |
 | `stun_server` | string | No | `null` | STUN server URL for ICE candidate gathering. |
@@ -2287,7 +2287,10 @@ single ordered TS stream.
 `bond_flow_id` and `paths` are required and must match the sender end;
 addresses are per-leg, inside `paths[].transport`. `encryption_key` is the
 shared 64-hex-char (32-byte) AEAD key — there is no `local_addr` or `psk`
-field on a bonded input.
+field on a bonded input. The key covers UDP and relay legs; it cannot
+cover a RIST leg, so a keyed bond with one is refused on every write route
+and, held in a config already, does not start (Critical
+`bond_rist_leg_unencrypted`).
 
 The full Bonded protocol — path adapters, link selection, latency
 budget, FEC — is covered in [`bilbycast-bonding/CLAUDE.md`](../../bilbycast-bonding/CLAUDE.md)
@@ -3220,7 +3223,7 @@ In **WHIP client** mode the endpoint's answer must accept H.264, the only video 
 | `name` | string | Yes | - | Human-readable display name. |
 | `mode` | string | No | `"whip_client"` | `"whip_client"` (push to endpoint) or `"whep_server"` (serve viewers). |
 | `whip_url` | string | WHIP only | - | WHIP endpoint URL. Required for `whip_client` mode. |
-| `bearer_token` | string | No | `null` | Bearer token for authentication. |
+| `bearer_token` | string | No | `null` | `whip_client` mode: sent to the WHIP endpoint as `Authorization: Bearer`. `whep_server` mode: when set, the flow's two `/whep` routes (the viewer's offer and its session `DELETE`) take this token and nothing else — no node JWT beside it, and one in its place is refused 401, whether `server.auth` is on or off; when unset, the node's own API auth applies (a valid JWT when `server.auth` is on, else open). |
 | `max_viewers` | integer | No | unset | WHEP server mode only. Accepted and range-validated (1-100) but **not enforced today** — nothing outside validation reads it, so the WHEP server admits viewers without an admission cap. |
 | `public_ip` | string | No | `null` | Public IP for ICE candidates (NAT traversal). |
 | `accept_self_signed_cert` | boolean | No | **`true`** | `whip_client` mode only. **Defaults to ON — no TLS certificate validation** when pushing to an `https://` WHIP endpoint. Unlike the identically-named field in the [`manager` block](#manager-configuration), this one is **not** gated by `BILBYCAST_ALLOW_INSECURE=1` and nothing rejects it at validation time. Set `false` in production, or pin `cert_fingerprint`. |
@@ -3776,7 +3779,10 @@ aggregated for throughput and failover.
 `bond_flow_id` and `paths` are required and must match the receiver end;
 addresses are per-leg, inside `paths[].transport`. `encryption_key` is the
 shared 64-hex-char (32-byte) AEAD key — there is no `remote_addr` or `psk`
-field on a bonded output.
+field on a bonded output. The key covers UDP and relay legs; it cannot
+cover a RIST leg, so a keyed bond with one is refused on every write route
+and, held in a config already, does not start (Critical
+`bond_rist_leg_unencrypted`).
 
 The full Bonded protocol — path adapters, link selection, latency
 budget, FEC — is covered in [`bilbycast-bonding/CLAUDE.md`](../../bilbycast-bonding/CLAUDE.md)

@@ -717,12 +717,24 @@ pub fn validate_input_definition(def: &InputDefinition) -> Result<()> {
 /// `POST` / `PUT /api/v1/inputs` and the WS `create_input`, `update_input`
 /// and `add_input`. A whole config holding such an input is warned of
 /// instead ([`repair_rtsp_inputs`]): refused at load, it stopped the node.
+///
+/// A bonded input whose `encryption_key` is set and that has a RIST leg is
+/// refused here too ([`validate_bond_key_covers_legs`]); a whole config is
+/// held to that only for the bonded inputs it adds or changes
+/// ([`validate_changed_bond_legs`]).
 pub fn validate_input_edit(def: &InputDefinition) -> Result<()> {
     validate_input_definition(def)?;
     if let InputConfig::Rtsp(rtsp) = &def.config
         && let Some(problem) = crate::engine::input_rtsp::RtspUrlProblem::of(&rtsp.rtsp_url)
     {
         bail!("RTSP input: {}", problem.describe());
+    }
+    if let InputConfig::Bonded(c) = &def.config {
+        validate_bond_key_covers_legs(
+            c.encryption_key.as_deref(),
+            &c.paths,
+            &format!("bonded input '{}'", def.id),
+        )?;
     }
     Ok(())
 }
@@ -6021,6 +6033,24 @@ fn validate_input_transcode_group_a(
     Ok(())
 }
 
+/// [`validate_output`], plus what only a route that writes the output
+/// refuses: a bonded output whose `encryption_key` is set and that has a
+/// RIST leg ([`validate_bond_key_covers_legs`]). Called by `POST` /
+/// `PUT /api/v1/outputs` and the WS `create_output`, `update_output` and
+/// `add_output`; a whole config is held to it only for the bonded outputs it
+/// adds or changes ([`validate_changed_bond_legs`]).
+pub fn validate_output_edit(output: &OutputConfig) -> Result<()> {
+    validate_output(output)?;
+    if let OutputConfig::Bonded(c) = output {
+        validate_bond_key_covers_legs(
+            c.encryption_key.as_deref(),
+            &c.paths,
+            &format!("bonded output '{}'", c.id),
+        )?;
+    }
+    Ok(())
+}
+
 /// Validates a single output configuration.
 ///
 /// For **RTP** outputs: checks that the output ID is non-empty, validates `dest_addr`
@@ -7545,6 +7575,91 @@ fn validate_relay_leg_encryption(
         )),
         _ => Ok(()),
     }
+}
+
+/// The `error_code` of a keyed bond with a RIST leg: the text of
+/// [`validate_bond_key_covers_legs`]'s refusal on the write routes, and the
+/// Critical event a bonded input or output raises when it refuses to start.
+pub(crate) const BOND_RIST_LEG_UNENCRYPTED: &str = "bond_rist_leg_unencrypted";
+
+/// Refuse a bond whose `encryption_key` is set and that has a RIST leg.
+///
+/// The bond key seals the `0xBD` ChaCha20-Poly1305 envelope on the UDP and
+/// relay legs only: `bonding-transport` builds a RIST path without it. A RIST
+/// leg of a keyed bond therefore carries the bond's media in the clear, and
+/// the keyed bonded input takes datagrams on it with nothing to authenticate
+/// them. A keyed bond takes UDP, relay and QUIC (TLS) legs.
+///
+/// Called by the write routes — [`validate_input_edit`],
+/// [`validate_output_edit`] and, for a whole config,
+/// [`validate_changed_bond_legs`] — and by a bonded input's and output's own
+/// start, which refuses with a Critical [`BOND_RIST_LEG_UNENCRYPTED`]. Not by
+/// the load-time validator: a node whose config holds such a bond still
+/// starts, and only that bond does not.
+pub(crate) fn validate_bond_key_covers_legs(
+    encryption_key: Option<&str>,
+    paths: &[BondPathConfig],
+    ctx: &str,
+) -> Result<()> {
+    if encryption_key.is_none() {
+        return Ok(());
+    }
+    match paths
+        .iter()
+        .find(|p| matches!(p.transport, BondPathTransportConfig::Rist { .. }))
+    {
+        Some(p) => bail!(
+            "{ctx} RIST path '{}': the bond `encryption_key` does not encrypt RIST legs, so this \
+             leg would carry the bond's media in the clear. Use a UDP or QUIC leg in its place, \
+             or remove the key ({BOND_RIST_LEG_UNENCRYPTED})",
+            p.name
+        ),
+        None => Ok(()),
+    }
+}
+
+/// [`validate_bond_key_covers_legs`] for a whole config (`PUT /api/v1/config`,
+/// WS `update_config`), over each bonded input and output it adds or whose
+/// key or legs it changes, against the one of that id `old` holds. One `old`
+/// already holds with the same key and legs is left to be refused at its
+/// start, as at load: the manager may be replaying a config it cached before
+/// this rule, and refusing it would refuse every unrelated push.
+pub(crate) fn validate_changed_bond_legs(old: &AppConfig, new: &AppConfig) -> Result<()> {
+    for def in &new.inputs {
+        let InputConfig::Bonded(c) = &def.config else {
+            continue;
+        };
+        let held = old.inputs.iter().find_map(|held| match &held.config {
+            InputConfig::Bonded(h) if held.id == def.id => Some(h),
+            _ => None,
+        });
+        if held.is_some_and(|h| h.encryption_key == c.encryption_key && h.paths == c.paths) {
+            continue;
+        }
+        validate_bond_key_covers_legs(
+            c.encryption_key.as_deref(),
+            &c.paths,
+            &format!("bonded input '{}'", def.id),
+        )?;
+    }
+    for output in &new.outputs {
+        let OutputConfig::Bonded(c) = output else {
+            continue;
+        };
+        let held = old.outputs.iter().find_map(|held| match held {
+            OutputConfig::Bonded(h) if h.id == c.id => Some(h),
+            _ => None,
+        });
+        if held.is_some_and(|h| h.encryption_key == c.encryption_key && h.paths == c.paths) {
+            continue;
+        }
+        validate_bond_key_covers_legs(
+            c.encryption_key.as_deref(),
+            &c.paths,
+            &format!("bonded output '{}'", c.id),
+        )?;
+    }
+    Ok(())
 }
 
 /// Validate a 64-hex-char bond AEAD key, if present.
@@ -9192,6 +9307,42 @@ fn validate_ip_addr(addr: &str, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a write route holds a tunnel it adds or changes to:
+/// [`validate_tunnel`], and a direct tunnel's `tunnel_psk`
+/// (`TunnelConfig::require_direct_psk`), without which neither direct start
+/// path starts it. `POST /api/v1/tunnels` and WS `create_tunnel` apply it
+/// after keeping the secrets of the tunnel they replace
+/// (`TunnelConfig::keep_held_secrets`), and `PUT /api/v1/config` and WS
+/// `update_config` to each tunnel the config adds or changes
+/// ([`validate_changed_tunnels`]). The load does not, so a node holding a
+/// tunnel it refuses still boots.
+pub fn validate_tunnel_write(tunnel: &crate::tunnel::TunnelConfig) -> Result<()> {
+    validate_tunnel(tunnel)?;
+    tunnel.require_direct_psk()
+}
+
+/// Hold every tunnel a whole config adds or changes to
+/// [`validate_tunnel_write`], as `POST /api/v1/tunnels` holds it, once the
+/// node's secrets are back in it (`SecretsConfig::merge_into`): on
+/// `PUT /api/v1/config` and WS `update_config`. Neither may leave a tunnel
+/// that will not start, since a changed tunnel is torn down before its new
+/// definition starts, or that crosses a relay unencrypted — a `null` on a
+/// relay tunnel's `tunnel_encryption_key` (`forget_nulled`) is refused.
+///
+/// A tunnel the config holds as it runs is not checked: `validate_config`
+/// does not run these rules, since it is also the boot gate, so a node may
+/// hold a tunnel they refuse, and refusing it here would refuse every edit
+/// put back around it.
+pub fn validate_changed_tunnels(
+    old: &[crate::tunnel::TunnelConfig],
+    new: &[crate::tunnel::TunnelConfig],
+) -> Result<()> {
+    for tunnel in new.iter().filter(|t| !old.contains(t)) {
+        validate_tunnel_write(tunnel)?;
+    }
+    Ok(())
+}
+
 /// Validates a tunnel configuration.
 pub fn validate_tunnel(tunnel: &crate::tunnel::TunnelConfig) -> Result<()> {
     validate_id(&tunnel.id, "Tunnel")?;
@@ -9943,7 +10094,7 @@ fn validate_port_conflicts(config: &AppConfig) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// A CMAF output must name a backend its own re-encoder can open.
     ///
@@ -15403,6 +15554,121 @@ mod tests {
         };
         // Sender-side RIST source bind is now registered (was None before).
         assert_eq!(bond_path_bind_addr(&rist, true).as_deref(), Some("0.0.0.0:6000"));
+    }
+
+    // ── A keyed bond's RIST legs ──
+
+    const BOND_KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// A bonded input `id` with a UDP leg and, if `rist`, a RIST leg; keyed
+    /// if `keyed`.
+    pub(crate) fn bonded_input(id: &str, keyed: bool, rist: bool) -> InputDefinition {
+        let mut paths = vec![serde_json::json!(
+            { "id": 0, "name": "udp", "transport": { "type": "udp", "bind": "127.0.0.1:29940" } }
+        )];
+        if rist {
+            paths.push(serde_json::json!({ "id": 1, "name": "rist", "transport":
+                { "type": "rist", "role": "receiver", "local_bind": "127.0.0.1:29942" } }));
+        }
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "type": "bonded", "bond_flow_id": 7, "paths": paths,
+            "encryption_key": keyed.then_some(BOND_KEY),
+        }))
+        .expect("bonded input fixture")
+    }
+
+    /// The bonded output that sends to [`bonded_input`].
+    pub(crate) fn bonded_output(id: &str, keyed: bool, rist: bool) -> OutputConfig {
+        let mut paths = vec![serde_json::json!(
+            { "id": 0, "name": "udp", "transport": { "type": "udp", "remote": "127.0.0.1:29940" } }
+        )];
+        if rist {
+            paths.push(serde_json::json!({ "id": 1, "name": "rist", "transport":
+                { "type": "rist", "role": "sender", "remote": "127.0.0.1:29942" } }));
+        }
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "type": "bonded", "bond_flow_id": 7, "paths": paths,
+            "encryption_key": keyed.then_some(BOND_KEY),
+        }))
+        .expect("bonded output fixture")
+    }
+
+    /// The input and output write routes refuse a bond whose key is set and
+    /// that has a RIST leg, naming the leg and the code; a keyed bond of UDP
+    /// legs and an unkeyed one with a RIST leg are taken.
+    #[test]
+    fn the_edit_routes_refuse_a_keyed_bond_with_a_rist_leg() {
+        let err = validate_input_edit(&bonded_input("in", true, true)).expect_err("refused").to_string();
+        assert!(err.contains("bonded input 'in' RIST path 'rist'"), "{err}");
+        assert!(err.contains(BOND_RIST_LEG_UNENCRYPTED), "{err}");
+        let err = validate_output_edit(&bonded_output("out", true, true)).expect_err("refused").to_string();
+        assert!(err.contains("bonded output 'out' RIST path 'rist'"), "{err}");
+        assert!(err.contains(BOND_RIST_LEG_UNENCRYPTED), "{err}");
+
+        for (keyed, rist) in [(true, false), (false, true), (false, false)] {
+            validate_input_edit(&bonded_input("in", keyed, rist)).expect("taken");
+            validate_output_edit(&bonded_output("out", keyed, rist)).expect("taken");
+        }
+    }
+
+    /// The load does not refuse one: a node whose config holds a keyed bond
+    /// with a RIST leg still starts, and that bond is refused at its own
+    /// start instead.
+    #[test]
+    fn the_load_takes_a_keyed_bond_with_a_rist_leg() {
+        let config = AppConfig {
+            inputs: vec![bonded_input("in", true, true)],
+            outputs: vec![bonded_output("out", true, true)],
+            ..Default::default()
+        };
+        validate_config(&config).expect("the load takes it");
+        validate_input_definition(&config.inputs[0]).expect("so does the definition check");
+        validate_output(&config.outputs[0]).expect("and the output check");
+    }
+
+    /// A whole config is held to the rule for each bonded input and output
+    /// it adds, or whose key or legs it changes; one the node already holds
+    /// with the same key and legs is taken, as the load takes it.
+    #[test]
+    fn a_whole_config_is_refused_only_a_keyed_rist_leg_it_adds_or_changes() {
+        let held = AppConfig {
+            inputs: vec![bonded_input("in", true, true)],
+            outputs: vec![bonded_output("out", true, true)],
+            ..Default::default()
+        };
+        let mut renamed = held.clone();
+        renamed.device_name = Some("renamed".into());
+        if let OutputConfig::Bonded(c) = &mut renamed.outputs[0] {
+            c.name = "renamed".into();
+        }
+        validate_changed_bond_legs(&held, &renamed).expect("held as it was, key and legs alike");
+
+        let none = AppConfig::default();
+        let err = validate_changed_bond_legs(&none, &held).expect_err("added").to_string();
+        assert!(err.contains("bonded input 'in'") && err.contains(BOND_RIST_LEG_UNENCRYPTED), "{err}");
+
+        let unkeyed = AppConfig {
+            inputs: vec![bonded_input("in", false, true)],
+            outputs: vec![bonded_output("out", false, true)],
+            ..Default::default()
+        };
+        let mut keyed_output = unkeyed.clone();
+        keyed_output.outputs = held.outputs.clone();
+        let err = validate_changed_bond_legs(&unkeyed, &keyed_output).expect_err("key set").to_string();
+        assert!(err.contains("bonded output 'out'") && err.contains(BOND_RIST_LEG_UNENCRYPTED), "{err}");
+
+        let keyed_udp = AppConfig {
+            inputs: vec![bonded_input("in", true, false)],
+            outputs: vec![bonded_output("out", true, false)],
+            ..Default::default()
+        };
+        let mut rist_added = keyed_udp.clone();
+        rist_added.inputs = held.inputs.clone();
+        let err = validate_changed_bond_legs(&keyed_udp, &rist_added).expect_err("leg added").to_string();
+        assert!(err.contains("bonded input 'in'") && err.contains(BOND_RIST_LEG_UNENCRYPTED), "{err}");
+
+        validate_changed_bond_legs(&held, &unkeyed).expect("a key removed is taken");
+        validate_changed_bond_legs(&held, &keyed_udp).expect("a RIST leg removed is taken");
     }
 
     // ── Dual-relay validation tests ──

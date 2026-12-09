@@ -12,14 +12,25 @@
 //! All endpoints follow RFC 9725 (WHIP) and draft-ietf-wish-whep (WHEP)
 //! signaling conventions: Content-Type: application/sdp, 201 Created with
 //! Location header, Bearer token auth.
+//!
+//! Who may use a route is decided by [`handlers::whip_whep_auth`], one rule
+//! for the offer and the session `DELETE` alike: a flow whose WHIP input (on
+//! the `/whip` routes) or WHEP output (on `/whep`) carries a `bearer_token`
+//! admits a request whose Bearer value is that token, and nothing else; one
+//! without is held to the node's own API auth.
 
 #[cfg(feature = "webrtc")]
 pub mod handlers {
-    use axum::body::Body;
-    use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, StatusCode, header};
-    use axum::response::{IntoResponse, Response};
+    use std::collections::HashMap;
 
+    use axum::body::Body;
+    use axum::extract::{Extension, Path, Request, State};
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use subtle::ConstantTimeEq;
+
+    use super::registry::{AdmissionChanged, Signalling};
     use crate::api::server::AppState;
 
     /// The longest reason a refused offer's 400 carries in its body.
@@ -60,6 +71,57 @@ pub mod handlers {
             .into_response()
     }
 
+    /// What [`whip_whep_auth`] admitted a request against: the flow's token,
+    /// or `None` when the node's rule admitted it. An offer handler hands it
+    /// to the registry, which forwards the offer only while the flow still
+    /// carries that token ([`super::registry::AdmissionChanged`]).
+    #[derive(Clone)]
+    pub struct Admitted(Option<String>);
+
+    /// Admission to one signalling surface's routes, the offer and the
+    /// session `DELETE` alike, mounted per surface by `api::server`.
+    ///
+    /// A flow whose WHIP input (`surface` [`Signalling::Whip`]) or WHEP
+    /// output ([`Signalling::Whep`]) carries a `bearer_token` admits a
+    /// request whose Bearer value equals that token, compared in constant
+    /// time, and no other: a node JWT is not that token and is refused, and
+    /// the token needs no JWT beside it. A flow without one is held to the
+    /// node's own API auth ([`crate::api::auth::auth_middleware`]: a valid JWT
+    /// of any role when `server.auth` is on, open when it is off).
+    ///
+    /// This runs when the request's headers arrive, before an offer's body
+    /// has been read, so the token it judged by goes with the request
+    /// ([`Admitted`]) and is held against the flow again when the offer is
+    /// forwarded: one whose flow was registered again meanwhile, with another
+    /// token or none, is answered 401. A `DELETE` has no body to wait for.
+    pub async fn whip_whep_auth(
+        State((state, surface)): State<(AppState, Signalling)>,
+        Path(params): Path<HashMap<String, String>>,
+        mut req: Request,
+        next: Next,
+    ) -> Response {
+        let flow_token = params
+            .get("flow_id")
+            .zip(state.webrtc_sessions.as_ref())
+            .and_then(|(flow_id, registry)| registry.bearer_token(surface, flow_id));
+        let Some(expected) = flow_token else {
+            req.extensions_mut().insert(Admitted(None));
+            return crate::api::auth::auth_middleware(State(state.auth_state.clone()), req, next)
+                .await;
+        };
+        let presents_it = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())));
+        if !presents_it {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        req.extensions_mut().insert(Admitted(Some(expected)));
+        next.run(req).await
+    }
+
     /// POST /api/v1/flows/{flow_id}/whip — WHIP ingest endpoint.
     ///
     /// Accepts an SDP offer from a WHIP publisher (OBS, browser, etc.),
@@ -67,6 +129,7 @@ pub mod handlers {
     pub async fn whip_offer(
         State(state): State<AppState>,
         Path(flow_id): Path<String>,
+        Extension(admitted): Extension<Admitted>,
         headers: HeaderMap,
         body: String,
     ) -> Result<Response, StatusCode> {
@@ -81,23 +144,14 @@ pub mod handlers {
                 return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
             }
 
-        // Validate Bearer token if configured
-        if let Some(ref registry) = state.webrtc_sessions
-            && let Some(ref expected_token) = registry.whip_bearer_token(&flow_id) {
-                let provided = headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "));
-                match provided {
-                    Some(token) if token == expected_token.as_str() => {}
-                    _ => return Err(StatusCode::UNAUTHORIZED),
-                }
-            }
-
+        // The caller was admitted by `whip_whep_auth`; the offer is
+        // forwarded only while the flow still carries the token it was
+        // admitted against.
         // Create WebRTC session and process SDP offer
         let registry = state.webrtc_sessions.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let (answer_sdp, session_id) = match registry.handle_whip_offer(&flow_id, &body).await {
+        let (answer_sdp, session_id) = match registry.handle_whip_offer(&flow_id, &body, admitted.0.as_deref()).await {
             Ok(answered) => answered,
+            Err(e) if e.is::<AdmissionChanged>() => return Err(StatusCode::UNAUTHORIZED),
             // 400 with the reason for an offer at fault, else 500.
             Err(e) => return Ok(offer_failed("WHIP", &flow_id, &e)),
         };
@@ -113,12 +167,15 @@ pub mod handlers {
     }
 
     /// DELETE /api/v1/flows/{flow_id}/whip/{session_id} — Teardown WHIP session.
+    ///
+    /// Ends a WHIP session only: the caller was admitted on the flow's WHIP
+    /// token, which says nothing about its WHEP viewers.
     pub async fn whip_delete(
         State(state): State<AppState>,
         Path((flow_id, session_id)): Path<(String, String)>,
     ) -> StatusCode {
         if let Some(ref registry) = state.webrtc_sessions {
-            registry.remove_session(&flow_id, &session_id);
+            registry.remove_session(Signalling::Whip, &flow_id, &session_id);
             StatusCode::OK
         } else {
             StatusCode::NOT_FOUND
@@ -132,6 +189,7 @@ pub mod handlers {
     pub async fn whep_offer(
         State(state): State<AppState>,
         Path(flow_id): Path<String>,
+        Extension(admitted): Extension<Admitted>,
         headers: HeaderMap,
         body: String,
     ) -> Result<Response, StatusCode> {
@@ -144,22 +202,11 @@ pub mod handlers {
                 return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
             }
 
-        // Validate Bearer token if configured
-        if let Some(ref registry) = state.webrtc_sessions
-            && let Some(ref expected_token) = registry.whep_bearer_token(&flow_id) {
-                let provided = headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "));
-                match provided {
-                    Some(token) if token == expected_token.as_str() => {}
-                    _ => return Err(StatusCode::UNAUTHORIZED),
-                }
-            }
-
+        // Admitted and forwarded as a WHIP offer is.
         let registry = state.webrtc_sessions.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let (answer_sdp, session_id) = match registry.handle_whep_offer(&flow_id, &body).await {
+        let (answer_sdp, session_id) = match registry.handle_whep_offer(&flow_id, &body, admitted.0.as_deref()).await {
             Ok(answered) => answered,
+            Err(e) if e.is::<AdmissionChanged>() => return Err(StatusCode::UNAUTHORIZED),
             // 400 with the reason for an offer at fault, else 500.
             Err(e) => return Ok(offer_failed("WHEP", &flow_id, &e)),
         };
@@ -175,12 +222,14 @@ pub mod handlers {
     }
 
     /// DELETE /api/v1/flows/{flow_id}/whep/{session_id} — Teardown WHEP session.
+    ///
+    /// Ends a WHEP session only, as [`whip_delete`] a WHIP one.
     pub async fn whep_delete(
         State(state): State<AppState>,
         Path((flow_id, session_id)): Path<(String, String)>,
     ) -> StatusCode {
         if let Some(ref registry) = state.webrtc_sessions {
-            registry.remove_session(&flow_id, &session_id);
+            registry.remove_session(Signalling::Whep, &flow_id, &session_id);
             StatusCode::OK
         } else {
             StatusCode::NOT_FOUND
@@ -196,15 +245,33 @@ pub mod registry {
 
     use anyhow::Result;
     use dashmap::DashMap;
+    use subtle::ConstantTimeEq;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    /// The two signalling surfaces: a flow's WHIP input and its WHEP output.
+    /// Each has its own per-flow token and its own sessions.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Signalling {
+        Whip,
+        Whep,
+    }
+
+    impl Signalling {
+        fn as_str(self) -> &'static str {
+            match self {
+                Signalling::Whip => "whip",
+                Signalling::Whep => "whep",
+            }
+        }
+    }
 
     /// Handle to a single WebRTC session (WHIP or WHEP).
     pub struct WebrtcSessionHandle {
         /// Cancellation token to stop this session's task.
         pub cancel: CancellationToken,
-        /// Session type (whip or whep).
-        pub session_type: &'static str,
+        /// The surface the session was opened on.
+        pub session_type: Signalling,
     }
 
     /// Message sent from API handler to input/output task when a new session is created.
@@ -220,6 +287,31 @@ pub mod registry {
         pub reply: tokio::sync::oneshot::Sender<Result<(String, String, CancellationToken)>>,
     }
 
+    /// A flow's WHIP input or WHEP output as registered: the channel its
+    /// offers go to and the `bearer_token` they must carry. The two are one
+    /// entry, so an offer is forwarded only to the endpoint whose token it
+    /// was checked against ([`WebrtcSessionRegistry::sender`]).
+    struct Endpoint {
+        tx: mpsc::Sender<NewSessionMsg>,
+        bearer_token: Option<String>,
+    }
+
+    /// An offer whose flow's token is no longer the one it was admitted
+    /// against: the flow's WHIP input or WHEP output was registered again,
+    /// with another token or none, while the offer's body was on its way.
+    /// The handler answers it 401, and the client offers again under the
+    /// token now in force.
+    #[derive(Debug)]
+    pub struct AdmissionChanged;
+
+    impl std::fmt::Display for AdmissionChanged {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the flow's token changed after the request was admitted")
+        }
+    }
+
+    impl std::error::Error for AdmissionChanged {}
+
     /// Registry of active WebRTC sessions, keyed by (flow_id, session_id).
     ///
     /// Stored in `AppState` and shared between API handlers and engine tasks.
@@ -227,45 +319,44 @@ pub mod registry {
         /// Active sessions: key = "flow_id/session_id". Shared with the task
         /// that removes a WHEP viewer's entry when the viewer ends.
         sessions: Arc<DashMap<String, WebrtcSessionHandle>>,
-        /// Channels for WHIP input: API handler → input task.
-        /// Key = flow_id. Input tasks register their sender here on startup.
-        whip_input_channels: DashMap<String, mpsc::Sender<NewSessionMsg>>,
-        /// Channels for WHEP output: API handler → output task.
-        /// Key = flow_id. Output tasks register their sender here on startup.
-        whep_output_channels: DashMap<String, mpsc::Sender<NewSessionMsg>>,
-        /// Bearer tokens for WHIP inputs (flow_id → token).
-        whip_tokens: DashMap<String, String>,
-        /// Bearer tokens for WHEP outputs (flow_id → token).
-        whep_tokens: DashMap<String, String>,
+        /// WHIP inputs: API handler → input task, with each one's token.
+        /// Key = flow_id. Input tasks register here on startup.
+        whip_inputs: DashMap<String, Endpoint>,
+        /// WHEP outputs: API handler → output task, with each one's token.
+        /// Key = flow_id. Output tasks register here on startup.
+        whep_outputs: DashMap<String, Endpoint>,
     }
 
     impl WebrtcSessionRegistry {
         pub fn new() -> Self {
             Self {
                 sessions: Arc::new(DashMap::new()),
-                whip_input_channels: DashMap::new(),
-                whep_output_channels: DashMap::new(),
-                whip_tokens: DashMap::new(),
-                whep_tokens: DashMap::new(),
+                whip_inputs: DashMap::new(),
+                whep_outputs: DashMap::new(),
+            }
+        }
+
+        fn endpoints(&self, surface: Signalling) -> &DashMap<String, Endpoint> {
+            match surface {
+                Signalling::Whip => &self.whip_inputs,
+                Signalling::Whep => &self.whep_outputs,
             }
         }
 
         /// Register a WHIP input channel for a flow.
         /// Called by `spawn_webrtc_input` when the flow starts.
+        ///
+        /// The flow's token is the one given, or none: the registration
+        /// replaces the channel and the token together.
         pub fn register_whip_input(&self, flow_id: &str, tx: mpsc::Sender<NewSessionMsg>, bearer_token: Option<String>) {
-            self.whip_input_channels.insert(flow_id.to_string(), tx);
-            if let Some(token) = bearer_token {
-                self.whip_tokens.insert(flow_id.to_string(), token);
-            }
+            self.whip_inputs.insert(flow_id.to_string(), Endpoint { tx, bearer_token });
         }
 
         /// Register a WHEP output channel for a flow.
         /// Called by `spawn_webrtc_output` (WHEP server mode) when the output starts.
+        /// The flow's token is replaced as [`Self::register_whip_input`]'s is.
         pub fn register_whep_output(&self, flow_id: &str, tx: mpsc::Sender<NewSessionMsg>, bearer_token: Option<String>) {
-            self.whep_output_channels.insert(flow_id.to_string(), tx);
-            if let Some(token) = bearer_token {
-                self.whep_tokens.insert(flow_id.to_string(), token);
-            }
+            self.whep_outputs.insert(flow_id.to_string(), Endpoint { tx, bearer_token });
         }
 
         /// Unregister all channels + sessions for a flow.
@@ -277,10 +368,8 @@ pub mod registry {
         /// removal returns a 404-style "no WHIP input registered for
         /// flow" instead.
         pub fn unregister_flow(&self, flow_id: &str) {
-            self.whip_input_channels.remove(flow_id);
-            self.whep_output_channels.remove(flow_id);
-            self.whip_tokens.remove(flow_id);
-            self.whep_tokens.remove(flow_id);
+            self.whip_inputs.remove(flow_id);
+            self.whep_outputs.remove(flow_id);
             // Remove all sessions for this flow
             let prefix = format!("{}/", flow_id);
             self.sessions.retain(|k, _| !k.starts_with(&prefix));
@@ -291,25 +380,52 @@ pub mod registry {
         /// is the flow's WHIP-server input — leaves the flow's WHEP
         /// outputs (and their tokens) untouched.
         pub fn unregister_whip_input(&self, flow_id: &str) {
-            self.whip_input_channels.remove(flow_id);
-            self.whip_tokens.remove(flow_id);
+            self.whip_inputs.remove(flow_id);
         }
 
-        /// Get the expected Bearer token for WHIP on a flow.
-        pub fn whip_bearer_token(&self, flow_id: &str) -> Option<String> {
-            self.whip_tokens.get(flow_id).map(|v| v.clone())
+        /// The per-flow Bearer token a request on `surface` of a flow must
+        /// present, if that flow's WHIP input or WHEP output carries one.
+        pub fn bearer_token(&self, surface: Signalling, flow_id: &str) -> Option<String> {
+            self.endpoints(surface).get(flow_id).and_then(|e| e.bearer_token.clone())
         }
 
-        /// Get the expected Bearer token for WHEP on a flow.
-        pub fn whep_bearer_token(&self, flow_id: &str) -> Option<String> {
-            self.whep_tokens.get(flow_id).map(|v| v.clone())
+        /// The channel to `flow_id`'s endpoint on `surface`, for an offer
+        /// admitted against `admitted`: the flow token
+        /// [`super::handlers::whip_whep_auth`] compared it with, `None` when
+        /// the node's rule admitted it. The endpoint must still carry that
+        /// token, else [`AdmissionChanged`]. The check and the channel come
+        /// from one read of one entry, after the offer's body has arrived.
+        fn sender(
+            &self,
+            surface: Signalling,
+            flow_id: &str,
+            admitted: Option<&str>,
+        ) -> Result<mpsc::Sender<NewSessionMsg>> {
+            let endpoint = self.endpoints(surface).get(flow_id).ok_or_else(|| match surface {
+                Signalling::Whip => anyhow::anyhow!("No WHIP input registered for flow '{}'", flow_id),
+                Signalling::Whep => anyhow::anyhow!("No WHEP output registered for flow '{}'", flow_id),
+            })?;
+            let unchanged = match (endpoint.bearer_token.as_deref(), admitted) {
+                (None, None) => true,
+                (Some(held), Some(admitted)) => bool::from(held.as_bytes().ct_eq(admitted.as_bytes())),
+                _ => false,
+            };
+            if !unchanged {
+                return Err(AdmissionChanged.into());
+            }
+            Ok(endpoint.tx.clone())
         }
 
         /// Handle a WHIP offer: forward to the input task and wait for the answer.
-        pub async fn handle_whip_offer(&self, flow_id: &str, offer_sdp: &str) -> Result<(String, String)> {
-            let tx = self.whip_input_channels.get(flow_id)
-                .ok_or_else(|| anyhow::anyhow!("No WHIP input registered for flow '{}'", flow_id))?
-                .clone();
+        /// `admitted` is the token the offer was admitted against
+        /// ([`Self::sender`]).
+        pub async fn handle_whip_offer(
+            &self,
+            flow_id: &str,
+            offer_sdp: &str,
+            admitted: Option<&str>,
+        ) -> Result<(String, String)> {
+            let tx = self.sender(Signalling::Whip, flow_id, admitted)?;
 
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             tx.send(NewSessionMsg {
@@ -326,17 +442,21 @@ pub mod registry {
             let key = format!("{}/{}", flow_id, session_id);
             self.sessions.insert(key, WebrtcSessionHandle {
                 cancel: session_cancel,
-                session_type: "whip",
+                session_type: Signalling::Whip,
             });
 
             Ok((answer, session_id))
         }
 
         /// Handle a WHEP offer: forward to the output task and wait for the answer.
-        pub async fn handle_whep_offer(&self, flow_id: &str, offer_sdp: &str) -> Result<(String, String)> {
-            let tx = self.whep_output_channels.get(flow_id)
-                .ok_or_else(|| anyhow::anyhow!("No WHEP output registered for flow '{}'", flow_id))?
-                .clone();
+        /// `admitted` as for [`Self::handle_whip_offer`].
+        pub async fn handle_whep_offer(
+            &self,
+            flow_id: &str,
+            offer_sdp: &str,
+            admitted: Option<&str>,
+        ) -> Result<(String, String)> {
+            let tx = self.sender(Signalling::Whep, flow_id, admitted)?;
 
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             tx.send(NewSessionMsg {
@@ -350,7 +470,7 @@ pub mod registry {
             let key = format!("{}/{}", flow_id, session_id);
             self.sessions.insert(key.clone(), WebrtcSessionHandle {
                 cancel: session_cancel.clone(),
-                session_type: "whep",
+                session_type: Signalling::Whep,
             });
             // The viewer's task cancels this token however it ends — the
             // setup deadline, ICE giving up, a DTLS close — so its entry
@@ -368,12 +488,19 @@ pub mod registry {
             Ok((answer, session_id))
         }
 
-        /// Remove a session.
-        pub fn remove_session(&self, flow_id: &str, session_id: &str) {
+        /// End and remove a session of `surface`. A session of the other
+        /// surface under that id is left alone: a caller admitted on one
+        /// surface's token may not end the other's sessions.
+        pub fn remove_session(&self, surface: Signalling, flow_id: &str, session_id: &str) {
             let key = format!("{}/{}", flow_id, session_id);
-            if let Some((_, handle)) = self.sessions.remove(&key) {
+            if let Some((_, handle)) = self.sessions.remove_if(&key, |_, h| h.session_type == surface) {
                 handle.cancel.cancel();
-                tracing::info!("Removed {} session {}/{}", handle.session_type, flow_id, session_id);
+                tracing::info!(
+                    "Removed {} session {}/{}",
+                    handle.session_type.as_str(),
+                    flow_id,
+                    session_id
+                );
             }
         }
 
@@ -435,7 +562,7 @@ mod tests {
             ("v=0\r\nnot an offer\r\n", "SDP parse error"),
             (RTX_REPAIRING_TWO_PTS, "SDP parse error: the offer is not valid SDP"),
         ] {
-            let err = registry.handle_whep_offer("flow-a", offer).await.unwrap_err();
+            let err = registry.handle_whep_offer("flow-a", offer, None).await.unwrap_err();
             let resp = offer_failed("WHEP", "flow-a", &err);
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{err}");
             assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
@@ -452,17 +579,17 @@ mod tests {
             assert_eq!(text.lines().count(), 1, "{text}");
         }
         let err = registry
-            .handle_whep_offer("flow-a", "v=0\r\nbogus\r\n")
+            .handle_whep_offer("flow-a", "v=0\r\nbogus\r\n", None)
             .await
             .unwrap_err();
         assert_eq!(
             body(offer_failed("WHEP", "flow-a", &err)).await,
             "WHEP offer refused: SDP parse error: the offer is not valid SDP\n"
         );
-        assert!(registry.handle_whep_offer("flow-a", CHROME_WHEP_OFFER).await.is_ok());
+        assert!(registry.handle_whep_offer("flow-a", CHROME_WHEP_OFFER, None).await.is_ok());
 
         // Not the offer's fault: no WHEP output on this flow.
-        let err = registry.handle_whep_offer("flow-b", CHROME_WHEP_OFFER).await.unwrap_err();
+        let err = registry.handle_whep_offer("flow-b", CHROME_WHEP_OFFER, None).await.unwrap_err();
         let resp = offer_failed("WHEP", "flow-b", &err);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body(resp).await.is_empty());
@@ -473,6 +600,30 @@ mod tests {
         assert!(text.len() <= 257 && text.ends_with('\n'), "{} bytes", text.len());
         cancel.cancel();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    }
+
+    /// Registering a flow's WHIP input or WHEP output again replaces its
+    /// token, a `None` included, and leaves the other surface's alone.
+    #[test]
+    fn registering_again_replaces_the_flows_token() {
+        use super::registry::Signalling;
+        let registry = WebrtcSessionRegistry::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        registry.register_whip_input("f1", tx.clone(), Some("old".into()));
+        registry.register_whep_output("f1", tx.clone(), Some("viewers".into()));
+        assert_eq!(registry.bearer_token(Signalling::Whip, "f1").as_deref(), Some("old"));
+
+        registry.register_whip_input("f1", tx.clone(), Some("new".into()));
+        assert_eq!(registry.bearer_token(Signalling::Whip, "f1").as_deref(), Some("new"));
+        registry.register_whip_input("f1", tx.clone(), None);
+        assert_eq!(registry.bearer_token(Signalling::Whip, "f1"), None);
+        assert_eq!(
+            registry.bearer_token(Signalling::Whep, "f1").as_deref(),
+            Some("viewers"),
+            "the WHEP output's token is its own"
+        );
+        registry.register_whep_output("f1", tx, None);
+        assert_eq!(registry.bearer_token(Signalling::Whep, "f1"), None);
     }
 
     /// Formatted `tracing` output, collected for a test to read.

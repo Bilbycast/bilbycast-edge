@@ -4804,8 +4804,9 @@ pub struct BondedInputConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive_ms: Option<u32>,
     /// Optional 64-hex-char (32-byte) AEAD key — must match the bonded
-    /// output's key for the encrypted legs to open. See
-    /// [`BondedOutputConfig::encryption_key`].
+    /// output's key for the encrypted legs to open. Covers UDP and relay
+    /// legs, not RIST: a keyed bonded input with a RIST leg is refused and
+    /// does not start. See [`BondedOutputConfig::encryption_key`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key: Option<String>,
     /// Optional proactive FEC — must match the bonded output's geometry.
@@ -4924,9 +4925,13 @@ pub struct BondedOutputConfig {
     /// duplicates). See [`BondRedundancyConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redundancy: Option<BondRedundancyConfig>,
-    /// Optional 64-hex-char (32-byte) AEAD key. When set, every UDP/RIST
-    /// leg of this bond is ChaCha20-Poly1305 encrypted; the matching
-    /// bonded input must carry the same key. QUIC legs are already TLS.
+    /// Optional 64-hex-char (32-byte) AEAD key. When set, every UDP and
+    /// relay leg of this bond is ChaCha20-Poly1305 encrypted (the `0xBD`
+    /// envelope); the matching bonded input must carry the same key. QUIC
+    /// legs are already TLS. The key does not cover a RIST leg, so a keyed
+    /// bond with one is refused by the write routes and does not start
+    /// (`bond_rist_leg_unencrypted`, see
+    /// [`crate::config::validation::validate_bond_key_covers_legs`]).
     /// Sensitive but operator-managed (mirrors SRT `passphrase`), so it
     /// lives in `config.json` and is visible in the manager UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
