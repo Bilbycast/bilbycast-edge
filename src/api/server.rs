@@ -2067,7 +2067,7 @@ pub(crate) mod browser_origin_tests {
     }
 
     /// Open a session on `f1`'s `surface` through the registry, as an
-    /// admitted offer does.
+    /// offer admitted on the flow's current token does.
     #[cfg(feature = "webrtc")]
     async fn open_session(
         registry: &crate::api::webrtc::registry::WebrtcSessionRegistry,
@@ -2075,9 +2075,10 @@ pub(crate) mod browser_origin_tests {
         opened: &mut Opened,
     ) -> (String, tokio_util::sync::CancellationToken) {
         use crate::api::webrtc::registry::Signalling;
+        let admitted = registry.bearer_token(surface, "f1");
         let answered = match surface {
-            Signalling::Whip => registry.handle_whip_offer("f1", "v=0\r\n").await,
-            Signalling::Whep => registry.handle_whep_offer("f1", "v=0\r\n").await,
+            Signalling::Whip => registry.handle_whip_offer("f1", "v=0\r\n", admitted.as_deref()).await,
+            Signalling::Whep => registry.handle_whep_offer("f1", "v=0\r\n", admitted.as_deref()).await,
         };
         let (_, session_id) = answered.expect("the stand-in answers");
         let (id, cancel) = opened.recv().await.expect("the stand-in opened a session");
@@ -2090,12 +2091,6 @@ pub(crate) mod browser_origin_tests {
     /// nothing else — a node JWT is refused, and the token needs none beside
     /// it; without one, the node's rule — a valid JWT when auth is on,
     /// anyone when it is off.
-    ///
-    /// Node auth used to wrap these routes whatever the flow carried, so on
-    /// an auth-on node a flow's own token was refused as not a JWT, and a JWT
-    /// by the offer's token check behind it: a flow with a token took no
-    /// offer at all. And the DELETEs checked no per-flow token, so with one
-    /// set any caller ended a session whose id it knew.
     #[cfg(feature = "webrtc")]
     #[tokio::test]
     async fn whip_whep_admit_the_flows_token_or_else_the_nodes_rule() {
@@ -2167,10 +2162,9 @@ pub(crate) mod browser_origin_tests {
         }
     }
 
-    /// A session DELETE ends a session of its own surface only. A flow whose
-    /// WHIP input carries a token and whose WHEP output does not, on an
-    /// auth-off node, admits anyone to the `/whep` DELETE — which must not
-    /// end a WHIP publisher named on it.
+    /// A session DELETE ends a session of its own surface only: a `/whep`
+    /// DELETE naming a WHIP publisher's session leaves it running, on a
+    /// flow whose WHIP input carries a token and whose WHEP output does not.
     #[cfg(feature = "webrtc")]
     #[tokio::test]
     async fn a_session_delete_ends_only_its_own_surfaces_session() {
@@ -2201,6 +2195,97 @@ pub(crate) mod browser_origin_tests {
             .expect("request");
         assert_eq!(resp.status().as_u16(), 200);
         assert!(session.is_cancelled(), "the WHIP DELETE with the flow's token ends it");
+    }
+
+    /// A request `f1`'s `/whip` or `/whep` admitted when its headers came,
+    /// held there: the handler has begun reading its body, which is when
+    /// hyper answers `Expect: 100-continue`, and none of it has been sent.
+    #[cfg(feature = "webrtc")]
+    async fn offer_held_at_its_body(base: &str, path: &str, credential: Option<&str>) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = base.strip_prefix("http://").expect("an http base");
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let authorization = credential.map(|c| format!("authorization: Bearer {c}\r\n")).unwrap_or_default();
+        let head = format!(
+            "POST /api/v1/flows/f1/{path} HTTP/1.1\r\nhost: edge\r\ncontent-type: application/sdp\r\n\
+             content-length: 5\r\nexpect: 100-continue\r\nconnection: close\r\n{authorization}\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.expect("write the head");
+        let mut interim = Vec::new();
+        while !interim.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.expect("an interim response");
+            interim.push(byte[0]);
+        }
+        let interim = String::from_utf8_lossy(&interim);
+        assert!(interim.starts_with("HTTP/1.1 100 Continue"), "{interim}");
+        stream
+    }
+
+    /// Send the held offer's body, and read the status it is answered with.
+    #[cfg(feature = "webrtc")]
+    async fn finish_offer(mut stream: tokio::net::TcpStream) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream.write_all(b"v=0\r\n").await.expect("write the body");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.expect("a response");
+        let response = String::from_utf8_lossy(&response);
+        response
+            .strip_prefix("HTTP/1.1 ")
+            .and_then(|rest| rest.get(..3))
+            .and_then(|status| status.parse().ok())
+            .unwrap_or_else(|| panic!("not a response: {response}"))
+    }
+
+    /// An offer is admitted when its headers arrive and forwarded once its
+    /// body has: it is forwarded only if the flow's WHIP input or WHEP output
+    /// still carries the token it was admitted against, else answered 401.
+    /// Registered again meanwhile (a flow restarted) with a token where it
+    /// had none, or with another, the offer is refused; with the same one,
+    /// or none again, it goes through.
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn an_offer_is_held_to_the_token_in_force_when_it_is_forwarded() {
+        use crate::api::webrtc::registry::{Signalling, WebrtcSessionRegistry};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = test_state(dir.path());
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "server": { "listen_addr": "127.0.0.1", "listen_port": 8080 },
+            "inputs": [{
+                "id": "a", "name": "a", "active": true,
+                "type": "udp", "bind_addr": "127.0.0.1:0"
+            }],
+            "flows": [{ "id": "f1", "name": "f1", "input_ids": ["a"], "output_ids": [] }],
+        }))
+        .expect("config fixture");
+        let resolved = config.resolve_flow(&config.flows[0]).expect("resolve");
+        state.flow_manager.create_flow(resolved).await.expect("flow f1 runs");
+        let registry = Arc::new(WebrtcSessionRegistry::new());
+        state.webrtc_sessions = Some(registry.clone());
+        let base = serve_state(state.clone(), &[]).await;
+
+        const OLD: &str = "the-token-before";
+        let cases: [(Option<&str>, Option<&str>, u16); 5] = [
+            (None, None, 201),
+            (None, Some(FLOW_TOKEN), 401),
+            (Some(OLD), Some(FLOW_TOKEN), 401),
+            (Some(OLD), None, 401),
+            (Some(OLD), Some(OLD), 201),
+        ];
+        for (surface, path) in [(Signalling::Whip, "whip"), (Signalling::Whep, "whep")] {
+            for (before, after, expected) in cases {
+                let _before = stand_in(&registry, surface, before);
+                let held = offer_held_at_its_body(&base, path, before).await;
+                let _after = stand_in(&registry, surface, after);
+                assert_eq!(
+                    finish_offer(held).await,
+                    expected,
+                    "POST /{path}: admitted on {before:?}, the flow's token {after:?} when forwarded"
+                );
+            }
+        }
+        state.flow_manager.stop_all().await;
     }
 
     // ── Pure helpers ──

@@ -4886,7 +4886,7 @@ mod whep_server_tests {
 
         // A viewer that never connects: closed at the 1 s deadline.
         registry
-            .handle_whep_offer("flow-w", CHROME_WHEP_OFFER)
+            .handle_whep_offer("flow-w", CHROME_WHEP_OFFER, None)
             .await
             .expect("answered");
         assert_eq!(registry.session_count("flow-w"), 1);
@@ -4896,7 +4896,7 @@ mod whep_server_tests {
         let mut closing = viewer().await;
         let (offer, pending) = closing.create_offer(true, true, false).unwrap();
         let (answer, _session_id) = registry
-            .handle_whep_offer("flow-w", &offer)
+            .handle_whep_offer("flow-w", &offer, None)
             .await
             .expect("admitted");
         closing.apply_answer(&answer, pending).unwrap();
@@ -4915,7 +4915,7 @@ mod whep_server_tests {
 
         // A DELETE still ends one, and removes it.
         let (_answer, session_id) = registry
-            .handle_whep_offer("flow-w", CHROME_WHEP_OFFER)
+            .handle_whep_offer("flow-w", CHROME_WHEP_OFFER, None)
             .await
             .expect("answered");
         registry.remove_session(Signalling::Whep, "flow-w", &session_id);

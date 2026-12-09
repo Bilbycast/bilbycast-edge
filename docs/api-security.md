@@ -247,6 +247,13 @@ request to each of them, the offer and the session-teardown `DELETE` alike:
   auth is on, which is why the `monitor` column reads Yes, and any caller when
   it is off. A missing or invalid JWT is the auth middleware's JSON **401**.
 
+An offer is admitted when its headers arrive, and is forwarded to the flow
+only once its body has: it is forwarded only if the flow's WHIP input or WHEP
+output still carries the token it was admitted against (or still none). One
+whose flow was started again in between with another token, a token where it
+had none, or none where it had one, is answered **401** with an empty body,
+and the client offers again under the rule now in force.
+
 A `DELETE` on `/whip/{sid}` ends only a WHIP session, and one on
 `/whep/{sid}` only a WHEP session, so being admitted on one surface's rule
 never ends a session of the other. These routes also sit outside the
