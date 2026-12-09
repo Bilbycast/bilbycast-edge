@@ -651,23 +651,11 @@ impl TsEsDemuxer {
     /// types replaced the program's in the catalogue the assembler reads, at
     /// every repetition.
     fn ingest_pat(&mut self, pkt: &[u8]) {
-        if super::ts_parse::pat_announces_next(pkt) {
+        // The PAT in force may sit behind an announced one in the packet.
+        let Some(sec_off) = super::ts_parse::pat_section_offset(pkt) else {
             return;
-        }
-        let mut sec_off = 4;
-        if ts_has_adaptation(pkt) {
-            let af_len = pkt[4] as usize;
-            sec_off = 5 + af_len;
-        }
-        if sec_off >= TS_PACKET_SIZE {
-            return;
-        }
-        let pointer = pkt[sec_off] as usize;
-        sec_off += 1 + pointer;
+        };
         if sec_off + 8 > TS_PACKET_SIZE {
-            return;
-        }
-        if pkt[sec_off] != 0x00 {
             return;
         }
         let version = (pkt[sec_off + 5] >> 1) & 0x1F;
@@ -675,7 +663,7 @@ impl TsEsDemuxer {
             return;
         }
         self.last_pat_version = Some(version);
-        let programs = parse_pat_programs(pkt);
+        let programs = super::ts_parse::parse_pat_programs_at(pkt, sec_off);
         self.pmt_pids = programs.iter().map(|(_, p)| *p).collect();
         for (_, pmt_pid) in &programs {
             self.declare(*pmt_pid);
@@ -899,6 +887,37 @@ mod tests {
         buf.extend_from_slice(&build_es(0x103, 0));
         demux.process(&wrap(buf));
         assert_eq!(rx.try_recv().expect("the new ES").stream_type, 0x24);
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The bus reads the PAT in force behind it,
+    /// and its version, so the program's PMT declares its streams, and the
+    /// PMT the next PAT names does once the source applies it. Passing the
+    /// whole packet over, a bus starting during the announcement read no
+    /// PMT: it published the PMT PID as an elementary stream, and every ES
+    /// undeclared (stream_type 0) (edge#212).
+    #[test]
+    fn a_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let bus = Arc::new(NodeEsBus::new());
+        let mut demux = TsEsDemuxer::new("in-a", bus.clone());
+        let mut rx = bus.subscribe("in-a", 0x101);
+        let mut pmt_rx = bus.subscribe("in-a", 0x100);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&next_pat_then_pat_in_force(&[(1, 0x200)], &[(1, 0x100)], 0, 0));
+        buf.extend_from_slice(&build_pmt(0x100, &[(0x1B, 0x101)], 0x101, 0));
+        buf.extend_from_slice(&build_es(0x101, 0));
+        demux.process(&wrap(buf));
+        assert_eq!(rx.try_recv().expect("the program's ES").stream_type, 0x1B);
+        assert!(pmt_rx.try_recv().is_err(), "the PMT PID is no elementary stream");
+        // The source applies the PAT it announced (version 1).
+        let mut rx = bus.subscribe("in-a", 0x201);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_pat(&[(1, 0x200)], 1));
+        buf.extend_from_slice(&build_pmt(0x200, &[(0x24, 0x201)], 0x201, 0));
+        buf.extend_from_slice(&build_es(0x201, 0));
+        demux.process(&wrap(buf));
+        assert_eq!(rx.try_recv().expect("the ES of the PAT applied").stream_type, 0x24);
     }
 
     /// VH1.ts: the PMT sits behind a 0xC0 section on its PID. The bus used

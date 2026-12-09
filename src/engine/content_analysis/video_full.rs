@@ -382,7 +382,7 @@ fn decode_and_metrics(
 #[cfg(feature = "media-codecs")]
 fn extract_video(ts: &[u8]) -> Option<(Vec<u8>, video_codec::VideoCodec)> {
     use crate::engine::ts_parse::{
-        parse_pat_programs, ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, PAT_PID,
+        pat_programs_in_force, ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, PAT_PID,
     };
     use video_codec::VideoCodec;
 
@@ -400,9 +400,8 @@ fn extract_video(ts: &[u8]) -> Option<(Vec<u8>, video_codec::VideoCodec)> {
         if pkt[0] == TS_SYNC_BYTE
             && ts_pid(pkt) == PAT_PID
             && ts_pusi(pkt)
-            && !crate::engine::ts_parse::pat_announces_next(pkt)
         {
-            let progs = parse_pat_programs(pkt);
+            let progs = pat_programs_in_force(pkt).unwrap_or_default();
             if let Some((_, pid)) = progs.into_iter().next() {
                 pmt_pid = Some(pid);
                 break;

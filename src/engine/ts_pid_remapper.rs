@@ -187,23 +187,11 @@ impl TsPidRemapper {
     /// PIDs took the program's real PMT out of the catalog, so it went out
     /// with its PIDs unmapped until the next PAT in force.
     fn observe_pat(&mut self, pkt: &[u8]) {
-        if super::ts_parse::pat_announces_next(pkt) {
+        // The PAT in force may sit behind an announced one in the packet.
+        let Some(sec_off) = super::ts_parse::pat_section_offset(pkt) else {
             return;
-        }
-        let mut sec_off = 4;
-        if ts_has_adaptation(pkt) {
-            let af_len = pkt[4] as usize;
-            sec_off = 5 + af_len;
-        }
-        if sec_off >= TS_PACKET_SIZE {
-            return;
-        }
-        let pointer = pkt[sec_off] as usize;
-        sec_off += 1 + pointer;
+        };
         if sec_off + 8 > TS_PACKET_SIZE {
-            return;
-        }
-        if pkt[sec_off] != 0x00 {
             return;
         }
         let version = (pkt[sec_off + 5] >> 1) & 0x1F;
@@ -212,7 +200,7 @@ impl TsPidRemapper {
         }
         self.last_pat_version = Some(version);
 
-        let programs = parse_pat_programs(pkt);
+        let programs = super::ts_parse::parse_pat_programs_at(pkt, sec_off);
         self.pmt_pids.clear();
         for (_, pmt_pid) in programs {
             self.pmt_pids.insert(pmt_pid);
@@ -517,6 +505,36 @@ mod tests {
         let s = find_section_in_packet(pkts[2], 0x02, None).unwrap();
         let v = crate::engine::ts_pmt_edit::parse_pmt(&pkts[2][s.start..s.end()]).unwrap();
         assert_eq!((v.pcr_pid, v.es[0].pid), (0x400, 0x400), "the PMT in force remapped");
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The remapper reads the PAT in force behind
+    /// it, and its version, so the program's PMT goes out remapped, and
+    /// again on the PMT PID the next PAT names once the source applies it.
+    /// Passing the whole packet over, a remapper starting during the
+    /// announcement built no catalog of PMT PIDs, and the PMT went out with
+    /// its ES and PCR PIDs unmapped while the ES packets were remapped
+    /// (edge#212).
+    #[test]
+    fn a_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let map: BTreeMap<u16, u16> = [(0x200, 0x400), (0x210, 0x410)].into_iter().collect();
+        let mut r = TsPidRemapper::new(&map);
+        let pmt_es = |out: &[u8]| {
+            let s = find_section_in_packet(out, 0x02, None).unwrap();
+            let v = crate::engine::ts_pmt_edit::parse_pmt(&out[s.start..s.end()]).unwrap();
+            (v.pcr_pid, v.es[0].pid)
+        };
+        let mut out = Vec::new();
+        r.process(&next_pat_then_pat_in_force(&[(1, 0x101)], &[(1, 0x100)], 0, 0), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x200)], 0x200, 0), &mut out);
+        assert_eq!(pmt_es(&out), (0x400, 0x400), "the PMT of the PAT in force remapped");
+        // The source applies the PAT it announced (version 1).
+        r.process(&build_pat_packet(&[(1, 0x101)], 1), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x101, &[(0x1B, 0x210)], 0x210, 0), &mut out);
+        assert_eq!(pmt_es(&out), (0x410, 0x410), "the PMT of the PAT applied remapped");
     }
 
     /// A PAT packet starting no section (PUSI 0, the rest of a PAT

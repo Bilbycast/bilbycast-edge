@@ -250,7 +250,7 @@ fn sync_run_len(buf: &[u8], stride: usize, start: usize) -> usize {
 /// bytes and hands them in. Bitrate / duration are filled in by the async
 /// wrapper after a separate tail read.
 pub fn scan_programs_in_buf(buf: &[u8]) -> MediaScanResult {
-    use crate::engine::ts_parse::{TS_PACKET_SIZE, TS_SYNC_BYTE, parse_pat_programs, ts_pid, ts_pusi};
+    use crate::engine::ts_parse::{TS_PACKET_SIZE, TS_SYNC_BYTE, ts_pid, ts_pusi};
 
     let (stride, start) = match detect_ts_stride(buf) {
         Some(d) => d,
@@ -281,10 +281,12 @@ pub fn scan_programs_in_buf(buf: &[u8]) -> MediaScanResult {
         // The PAT in force: one announcing the next
         // (`current_next_indicator` 0) is not. (`scan_pmt_in_buf` reads the
         // PMT in force alike.)
-        if !ts_pusi(pkt) || crate::engine::ts_parse::pat_announces_next(pkt) {
+        if !ts_pusi(pkt) {
             continue;
         }
-        let entries = parse_pat_programs(pkt);
+        let Some(entries) = crate::engine::ts_parse::pat_programs_in_force(pkt) else {
+            continue;
+        };
         programs_raw = entries
             .into_iter()
             .filter(|(num, _)| *num != 0)

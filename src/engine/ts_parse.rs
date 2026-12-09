@@ -384,12 +384,12 @@ pub fn pts_delta_ms(pts_a: u64, pts_b: u64) -> i64 {
 /// Parse a single-packet PAT to extract `(program_number, pmt_pid)` pairs.
 ///
 /// Skips the NIT reference (program_number 0). Only processes PATs that
-/// start in this packet (PUSI set).
+/// start in this packet (PUSI set), and reads the section at the pointer
+/// target whatever its `current_next_indicator`: a reader of the PAT in
+/// force takes [`pat_programs_in_force`].
 pub fn parse_pat_programs(pkt: &[u8]) -> Vec<(u16, u16)> {
-    let mut programs = Vec::new();
-
     if !ts_pusi(pkt) {
-        return programs;
+        return Vec::new();
     }
 
     // Find payload start offset
@@ -399,27 +399,35 @@ pub fn parse_pat_programs(pkt: &[u8]) -> Vec<(u16, u16)> {
         offset = 5 + af_len;
     }
     if offset >= TS_PACKET_SIZE {
-        return programs;
+        return Vec::new();
     }
 
     // pointer_field: number of bytes before section start
     let pointer = pkt[offset] as usize;
-    offset += 1 + pointer;
+    parse_pat_programs_at(pkt, offset + 1 + pointer)
+}
+
+/// The `(program_number, pmt_pid)` pairs of the PAT section starting at
+/// `start` in one TS packet, clipped to the packet (a PAT continuing into
+/// the next packet yields the programs this one holds). Skips the NIT
+/// reference (program_number 0); empty when no PAT header fits at `start`.
+pub fn parse_pat_programs_at(pkt: &[u8], start: usize) -> Vec<(u16, u16)> {
+    let mut programs = Vec::new();
 
     // PAT section header: table_id(1) + flags+length(2) + ts_id(2) +
     // version/cni(1) + section_number(1) + last_section(1) = 8 bytes
-    if offset + 8 > TS_PACKET_SIZE {
+    if start + 8 > TS_PACKET_SIZE {
         return programs;
     }
-    let table_id = pkt[offset];
+    let table_id = pkt[start];
     if table_id != 0x00 {
         return programs; // Not a PAT
     }
     let section_length =
-        (((pkt[offset + 1] & 0x0F) as usize) << 8) | (pkt[offset + 2] as usize);
-    let data_start = offset + 8;
+        (((pkt[start + 1] & 0x0F) as usize) << 8) | (pkt[start + 2] as usize);
+    let data_start = start + 8;
     // section_length includes 4-byte CRC at end
-    let data_end = (offset + 3 + section_length).min(TS_PACKET_SIZE).saturating_sub(4);
+    let data_end = (start + 3 + section_length).min(TS_PACKET_SIZE).saturating_sub(4);
 
     let mut pos = data_start;
     while pos + 4 <= data_end {
@@ -437,8 +445,10 @@ pub fn parse_pat_programs(pkt: &[u8]) -> Vec<(u16, u16)> {
 
 /// Parse a single-packet PAT to extract PMT PIDs only (drops program_number).
 ///
-/// Thin wrapper around [`parse_pat_programs`] for callers that don't need
-/// the program identity.
+/// Thin wrapper around [`parse_pat_programs`] for tests that don't need the
+/// program identity; a reader of the PAT in force takes
+/// [`pat_programs_in_force`].
+#[cfg(test)]
 pub fn parse_pat_pmt_pids(pkt: &[u8]) -> Vec<u16> {
     parse_pat_programs(pkt).into_iter().map(|(_, pid)| pid).collect()
 }
@@ -638,14 +648,11 @@ fn section_program_matches(buf: &[u8], s: &PsiSectionRef, program_number: Option
     }
 }
 
-/// First section in a PUSI=1 packet with `table_id` (and, when
-/// `program_number` is `Some`, that program_number / table_id_extension).
-/// The returned section may be incomplete (`complete == false`) when it
-/// continues in the next packet — single-packet parsers keep their
-/// historical clipped-to-the-packet behaviour, rewriters must refuse it.
-///
-/// For a packet whose first section IS the wanted table the answer is the
-/// pointer target, i.e. exactly what every parser computed before.
+/// [`find_section_in_force`] whatever the section's `current_next_indicator`:
+/// the first section in a PUSI=1 packet with `table_id` (tests only — a
+/// reader takes the table in force, and a rewriter walks every section with
+/// [`sections_in_packet`]).
+#[cfg(test)]
 pub fn find_section_in_packet(
     pkt: &[u8],
     table_id: u8,
@@ -668,18 +675,16 @@ pub fn announces_next(buf: &[u8], start: usize) -> bool {
     buf.get(start + 5).is_some_and(|b| b & 0x01 == 0)
 }
 
-/// Whether the PAT starting in a PUSI=1 packet — the section
-/// [`parse_pat_programs`] reads — announces the next PAT
-/// ([`announces_next`]). A reader of the PAT in force passes such a packet
-/// over: read as the PAT, one naming other PMT PIDs moved the reader's
-/// program, or emptied it, and back at the next PAT in force, at every
-/// repetition (edge#212).
-pub fn pat_announces_next(pkt: &[u8]) -> bool {
-    find_section_in_packet(pkt, 0x00, None).is_some_and(|s| announces_next(pkt, s.start))
-}
-
-/// [`find_section_in_packet`] among the tables in force: the first such
-/// section that does not announce the next table ([`announces_next`]).
+/// First section in a PUSI=1 packet with `table_id` (and, when
+/// `program_number` is `Some`, that program_number / table_id_extension)
+/// among the tables in force: the first such section that does not announce
+/// the next table ([`announces_next`]). The returned section may be
+/// incomplete (`complete == false`) when it continues in the next packet —
+/// single-packet parsers keep their historical clipped-to-the-packet
+/// behaviour, rewriters must refuse it.
+///
+/// For a packet whose first section IS the wanted table in force the answer
+/// is the pointer target, i.e. exactly what every parser computed before.
 pub fn find_section_in_force(
     pkt: &[u8],
     table_id: u8,
@@ -703,6 +708,30 @@ pub fn find_section_in_force_in_payload(
             && section_program_matches(payload, s, program_number)
             && !announces_next(payload, s.start)
     })
+}
+
+/// Offset of the PAT in force in a PUSI=1 packet: the first PAT section
+/// that does not announce the next PAT ([`announces_next`]), or `None`. A
+/// payload unit may carry several sections (ISO/IEC 13818-1 §2.4.4), so a
+/// source announcing its next PAT may send it ahead of the PAT in force in
+/// one packet; the reader takes the PAT in force behind it. Read as the
+/// PAT, an announced one naming other PMT PIDs moved the reader's program,
+/// or emptied it, and back at the next PAT in force, at every repetition;
+/// and a reader that passed over every packet whose first PAT announced
+/// the next never read the PAT in force packed behind it (edge#212). The
+/// section may continue into the next packet, as
+/// [`find_section_in_force`]'s may.
+#[inline]
+pub fn pat_section_offset(pkt: &[u8]) -> Option<usize> {
+    find_section_in_force(pkt, 0x00, None).map(|s| s.start)
+}
+
+/// The `(program_number, pmt_pid)` pairs of the PAT in force in a PUSI=1
+/// packet ([`pat_section_offset`]), clipped to the packet as
+/// [`parse_pat_programs_at`] reads them; `None` when no PAT in force starts
+/// in it.
+pub fn pat_programs_in_force(pkt: &[u8]) -> Option<Vec<(u16, u16)>> {
+    pat_section_offset(pkt).map(|at| parse_pat_programs_at(pkt, at))
 }
 
 /// Offset of the first PMT section (`table_id` 0x02) in force in a PUSI=1
@@ -1392,8 +1421,8 @@ pub fn verify_psi_crc(pkt: &[u8], section_start: usize) -> bool {
 ///
 /// This stamps **the section at the pointer target** — correct for the PAT
 /// (PID 0 carries nothing else). A PMT PID may carry other tables ahead of
-/// the PMT, so PMT callers locate the section with
-/// [`find_section_in_packet`] and use [`set_psi_version_at`] (or
+/// the PMT, so PMT callers locate the section with the shared walker
+/// ([`sections_in_packet`]) and use [`set_psi_version_at`] (or
 /// `ts_pmt_edit::restamp_psi_unit` for a whole unit). The adaptation field
 /// is honoured, and a short-form (SSI=0) section is never
 /// touched: it has no version field and no CRC, so "stamping" one would
@@ -2081,8 +2110,38 @@ mod tests {
         assert_eq!(pmt_section_offset_for(&only_next, 1, false), None);
         assert_eq!(find_section_in_force_in_payload(&only_next[4..], 0x02, None), None);
         let pat = pat_packet(&[(1, 0x100)], 0, 0);
-        assert!(!pat_announces_next(&pat));
-        assert!(pat_announces_next(&announced(pat)));
+        assert_eq!(pat_section_offset(&pat), Some(5));
+        assert_eq!(pat_programs_in_force(&pat), Some(vec![(1, 0x100)]));
+        assert_eq!(pat_section_offset(&announced(pat)), None);
+        assert_eq!(pat_programs_in_force(&announced(pat)), None);
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in the same packet. A reader of the PAT in force reads the PAT
+    /// behind it, wherever it lies in the packet; passing over every packet
+    /// whose first PAT announced the next, a reader starting during the
+    /// announcement never read the PAT in force at all (edge#212).
+    #[test]
+    fn the_pat_in_force_is_read_behind_an_announced_one() {
+        use crate::engine::ts_test_fixtures::{
+            announced_section, next_pat_then_pat_in_force, pat_section,
+        };
+        let both = next_pat_then_pat_in_force(&[(1, 0x101)], &[(1, 0x100)], 0, 0);
+        let at_now = 5 + pat_section(&[(1, 0x101)], 1).len();
+        assert_eq!(pat_section_offset(&both), Some(at_now));
+        assert_eq!(pat_programs_in_force(&both), Some(vec![(1, 0x100)]));
+        assert_eq!(parse_pat_programs_at(&both, at_now), vec![(1, 0x100)]);
+        assert_eq!(parse_pat_programs(&both), vec![(1, 0x101)], "the pointer target");
+        // The PAT in force first, the next one behind it.
+        let now = pat_section(&[(1, 0x100), (2, 0x200)], 0);
+        let next = announced_section(pat_section(&[(1, 0x101)], 1));
+        let now_first = packetize_sections(PAT_PID, &[&now, &next], 0)[0];
+        assert_eq!(pat_programs_in_force(&now_first), Some(vec![(1, 0x100), (2, 0x200)]));
+        // A packet starting no section holds no PAT in force.
+        let mut cont = both;
+        cont[1] &= !0x40;
+        assert_eq!(pat_section_offset(&cont), None);
+        assert_eq!(pat_programs_in_force(&cont), None);
     }
 
     /// A unit is handed out to a PSI cache only when it carries its table in

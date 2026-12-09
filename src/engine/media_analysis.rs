@@ -417,8 +417,10 @@ fn process_ts_packet(pkt: &[u8], state: &mut MediaAnalysisState) {
     // force: read as it, one leaving out a program dropped what was learned
     // of its streams at every repetition. (Nor is a PMT so announced the
     // program's: `pmt_section_offset_for` finds the PMT in force.)
-    if pid == PAT_PID && ts_pusi(pkt) && !crate::engine::ts_parse::pat_announces_next(pkt) {
-        let found = parse_pat_programs(pkt);
+    if pid == PAT_PID
+        && ts_pusi(pkt)
+        && let Some(found) = crate::engine::ts_parse::pat_programs_in_force(pkt)
+    {
         // Drop programs no longer in the PAT
         state
             .programs

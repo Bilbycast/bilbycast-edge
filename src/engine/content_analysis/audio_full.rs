@@ -508,23 +508,19 @@ impl AudioFullState {
     }
 
     fn parse_pat(&mut self, payload: &[u8]) {
-        if payload.is_empty() {
-            return;
-        }
-        let pointer = payload[0] as usize;
-        if 1 + pointer + 8 > payload.len() {
-            return;
-        }
-        let section = &payload[1 + pointer..];
         // A PAT announcing the next one (`current_next_indicator` 0) is not
         // the PAT in force: read as it, one naming other PMT PIDs moved the
-        // analysis off the program's PMT at every repetition.
-        if section.is_empty()
-            || section[0] != 0x00
-            || crate::engine::ts_parse::announces_next(section, 0)
-        {
+        // analysis off the program's PMT at every repetition. The PAT in
+        // force may sit behind one in the same packet.
+        let Some(found) =
+            crate::engine::ts_parse::find_section_in_force_in_payload(payload, 0x00, None)
+        else {
+            return;
+        };
+        if found.start + 8 > payload.len() {
             return;
         }
+        let section = &payload[found.start..];
         let section_length = (((section[1] as usize) & 0x0F) << 8) | section[2] as usize;
         if 3 + section_length > section.len() || section_length < 9 {
             return;
@@ -1083,6 +1079,28 @@ mod pmt_walk_tests {
             packetize_sections(0x100, &[&pmt(0x102, 0)], 0)[0],
             packetize_sections(0x100, &[&announced_section(pmt(0x103, 1))], 1)[0],
             announced(pat_packet(&[(1, 0x110)], 1, 1)),
+        ] {
+            st.process_ts_packet(&pkt);
+        }
+        assert_eq!(st.pmt_pids.values().copied().collect::<Vec<_>>(), [0x100]);
+        assert_eq!(st.audio_pids.keys().copied().collect::<Vec<_>>(), [0x102]);
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The meter reads the PAT in force behind
+    /// it: passing the whole packet over, a meter starting during the
+    /// announcement found no PMT, and no audio to meter, until the source
+    /// applied the next PAT (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force, packetize_sections, pmt_section,
+        };
+        let es: &[(u8, u16, &[u8])] = &[(0x1B, 0x101, &[]), (0x0F, 0x102, &[])];
+        let mut st = AudioFullState::new(AudioFullMode::Ts);
+        for pkt in [
+            next_pat_then_pat_in_force(&[(1, 0x110)], &[(1, 0x100)], 0, 0),
+            packetize_sections(0x100, &[&pmt_section(1, 0, 0x101, &[], es)], 0)[0],
         ] {
             st.process_ts_packet(&pkt);
         }

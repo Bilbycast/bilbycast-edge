@@ -192,6 +192,24 @@ pub fn pat_packet(programs: &[(u16, u16)], version: u8, cc: u8) -> [u8; TS_PACKE
     packetize_sections(0, &[&sec], cc)[0]
 }
 
+/// One PAT packet carrying the PAT its source will apply next
+/// (`current_next_indicator` 0, version `version + 1`, naming `next`) ahead
+/// of the PAT in force (version `version`, naming `now`): ISO/IEC 13818-1
+/// lets one payload unit carry several sections, and a source announcing
+/// its next PAT may send both in every PAT packet.
+pub fn next_pat_then_pat_in_force(
+    next: &[(u16, u16)],
+    now: &[(u16, u16)],
+    version: u8,
+    cc: u8,
+) -> [u8; TS_PACKET_SIZE] {
+    let next = announced_section(pat_section(next, (version + 1) & 0x1F));
+    let now = pat_section(now, version);
+    let unit = packetize_sections(0, &[&next, &now], cc);
+    assert_eq!(unit.len(), 1, "both PATs fit one packet");
+    unit[0]
+}
+
 /// A PMT that spans two packets: 12 audio ES, each carrying an ISO 639
 /// language descriptor and a stream_identifier, with an MP2 target at the
 /// end so it lands in the SECOND packet. Returns `(section, target_pid)`.

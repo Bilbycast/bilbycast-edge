@@ -178,31 +178,18 @@ impl TsProgramFilter {
         // (`extract_pmt_streams` finds the PMT in force). Read as the PAT,
         // one leaving out the target program emptied the allowed PIDs, so
         // every ES packet was dropped until the next PAT and PMT in force,
-        // at every repetition.
-        if super::ts_parse::pat_announces_next(pkt) {
+        // at every repetition. The PAT in force may sit behind one in the
+        // same packet (`pat_section_offset`).
+        let Some(sec_off) = super::ts_parse::pat_section_offset(pkt) else {
             return;
-        }
-        // Locate the PSI section header to read transport_stream_id and version
-        let mut sec_off = 4;
-        if ts_has_adaptation(pkt) {
-            let af_len = pkt[4] as usize;
-            sec_off = 5 + af_len;
-        }
-        if sec_off >= TS_PACKET_SIZE {
-            return;
-        }
-        let pointer = pkt[sec_off] as usize;
-        sec_off += 1 + pointer;
+        };
         if sec_off + 8 > TS_PACKET_SIZE {
             return;
-        }
-        if pkt[sec_off] != 0x00 {
-            return; // not a PAT table_id
         }
         let ts_id = ((pkt[sec_off + 3] as u16) << 8) | pkt[sec_off + 4] as u16;
         let version = (pkt[sec_off + 5] >> 1) & 0x1F;
 
-        let programs = parse_pat_programs(pkt);
+        let programs = super::ts_parse::parse_pat_programs_at(pkt, sec_off);
         let pmt_pid = programs
             .iter()
             .find(|(num, _)| *num == self.target_program)
@@ -520,6 +507,37 @@ mod tests {
         let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
         assert_eq!(pids, vec![PAT_PID, 0x1500, 0x1600]);
         assert_eq!(parse_pat_programs(&out[..TS_PACKET_SIZE]), vec![(2, 0x1500)], "the PAT in force");
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. A filter starting then reads the PAT in
+    /// force behind it, and its version: passing the whole packet over, it
+    /// never learned the program's PMT PID, so the output carried no PAT, no
+    /// PMT and no ES until the source applied the next PAT (edge#212). When
+    /// the source applies it, the program moves with it.
+    #[test]
+    fn a_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let mut filter = TsProgramFilter::new(2);
+        let both = next_pat_then_pat_in_force(&[(2, 0x1510)], &[(1, 0x1000), (2, 0x1500)], 0, 0);
+        let mut input = both.to_vec();
+        input.extend_from_slice(&build_pmt_packet(0x1500, 2, &[(0x1B, 0x1600)], 0));
+        input.extend_from_slice(&build_es_packet(0x1600, 0));
+        input.extend_from_slice(&build_es_packet(0x1100, 0));
+        let mut out = Vec::new();
+        filter.filter_into(&input, &mut out);
+        let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
+        assert_eq!(pids, vec![PAT_PID, 0x1500, 0x1600]);
+        let pat_out = parse_pat_programs(&out[..TS_PACKET_SIZE]);
+        assert_eq!(pat_out, vec![(2, 0x1500)], "the PAT in force");
+        // The source applies the PAT it announced (version 1).
+        let mut input = build_pat_packet(&[(2, 0x1510)], false, 1).to_vec();
+        input.extend_from_slice(&build_pmt_packet(0x1510, 2, &[(0x1B, 0x1602)], 0));
+        input.extend_from_slice(&build_es_packet(0x1602, 0));
+        let mut out = Vec::new();
+        filter.filter_into(&input, &mut out);
+        let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
+        assert_eq!(pids, vec![PAT_PID, 0x1510, 0x1602], "the PAT applied");
     }
 
     /// Two programs sharing one PMT PID: each program's filter follows its

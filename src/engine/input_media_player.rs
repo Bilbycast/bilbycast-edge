@@ -644,13 +644,12 @@ impl PsiRepeat {
             if !pusi {
                 return;
             }
-            let programs = crate::engine::ts_parse::parse_pat_programs(pkt);
-            let off = crate::engine::ts_parse::ts_payload_offset(pkt);
-            let start = off + 1 + pkt.get(off).copied().unwrap_or(0xFF) as usize;
-            if programs.is_empty()
-                || !crate::engine::ts_parse::verify_psi_crc(pkt, start)
-                || crate::engine::ts_parse::pat_announces_next(pkt)
-            {
+            // The PAT in force, which may sit behind an announced one.
+            let Some(start) = crate::engine::ts_parse::pat_section_offset(pkt) else {
+                return;
+            };
+            let programs = crate::engine::ts_parse::parse_pat_programs_at(pkt, start);
+            if programs.is_empty() || !crate::engine::ts_parse::verify_psi_crc(pkt, start) {
                 return;
             }
             self.pmt_pids = programs.iter().map(|(_, p)| *p).collect();
@@ -2612,8 +2611,9 @@ impl TsFileSplice {
         let pkt_pusi = (packet[1] & 0x40) != 0;
         // The tables in force: a PAT or PMT announcing the next one
         // (`current_next_indicator` 0) is not the program's.
-        if pkt_pid == 0x0000 && pkt_pusi && !crate::engine::ts_parse::pat_announces_next(&packet) {
-            let programs = crate::engine::ts_parse::parse_pat_programs(&packet);
+        if pkt_pid == 0x0000 && pkt_pusi {
+            let programs =
+                crate::engine::ts_parse::pat_programs_in_force(&packet).unwrap_or_default();
             if !programs.is_empty() {
                 self.pat_pmt_pids = programs.iter().map(|(_, p)| *p).collect();
                 let pids = &self.pat_pmt_pids;
@@ -3389,11 +3389,10 @@ pub(super) fn scan_ts_head(head: &[u8], stride: usize, program: Option<u16>) -> 
         // The tables in force: a PAT or PMT announcing the next one
         // (`current_next_indicator` 0) is not the program's.
         if pid == 0 && pkt[1] & 0x40 != 0 {
-            if pmt_pids.is_empty() && !crate::engine::ts_parse::pat_announces_next(&pkt) {
-                pmt_pids = crate::engine::ts_parse::parse_pat_programs(&pkt)
-                    .iter()
-                    .map(|(_, p)| *p)
-                    .collect();
+            if pmt_pids.is_empty()
+                && let Some(pat) = crate::engine::ts_parse::pat_programs_in_force(&pkt)
+            {
+                pmt_pids = pat.iter().map(|(_, p)| *p).collect();
                 asms = pmt_pids
                     .iter()
                     .map(|p| (*p, crate::engine::ts_parse::SectionAssembler::new()))
@@ -3594,8 +3593,8 @@ pub(super) fn scan_ts_tail(
         // The tables in force: a PAT or PMT announcing the next one
         // (`current_next_indicator` 0) is not the program's.
         if pid == 0 && pkt[1] & 0x40 != 0 && asms.is_empty() {
-            if !crate::engine::ts_parse::pat_announces_next(pkt) {
-                asms = crate::engine::ts_parse::parse_pat_programs(pkt)
+            if let Some(programs) = crate::engine::ts_parse::pat_programs_in_force(pkt) {
+                asms = programs
                     .iter()
                     .map(|(_, p)| (*p, crate::engine::ts_parse::SectionAssembler::new()))
                     .collect();
@@ -7440,6 +7439,40 @@ mod tests {
         assert_eq!(splice.pat_pmt_pids, [0x1000]);
         assert!(splice.psi_learned());
         assert_eq!(splice.audio_pids, HashSet::from([0x101]));
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The splice, its PSI repetition and the
+    /// head scan read the PAT in force behind it. Passing the whole packet
+    /// over, they learned no PMT PID from a file holding only such PAT
+    /// packets: the splice no program, the repetition nothing to repeat
+    /// across a splice, the head scan no stream (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force, packetize_sections, pmt_section,
+        };
+        let both = next_pat_then_pat_in_force(&[(1, 0x1100)], &[(1, 0x1000)], 0, 0);
+        let es: &[(u8, u16, &[u8])] = &[(0x1B, 0x100, &[]), (0x03, 0x101, &[])];
+        let pmt = packetize_sections(0x1000, &[&pmt_section(1, 0, 0x100, &[], es)], 0)[0];
+        let mut splice = TsFileSplice::new(0, None);
+        let mut cont = SpliceContinuity::default();
+        let mut out = Vec::new();
+        for pkt in [both, pmt] {
+            splice.push(pkt, Some(0x100), &mut cont, &mut out);
+        }
+        assert_eq!(splice.pat_pmt_pids, [0x1000]);
+        assert_eq!(splice.audio_pids, HashSet::from([0x101]));
+        let ms = 1_000_000u64;
+        let mut r = PsiRepeat::default();
+        r.observe(&both, Some(1_000 * ms));
+        r.observe(&pmt, Some(1_000 * ms));
+        assert_eq!(r.pmt_pids, [0x1000]);
+        r.open_file();
+        assert_eq!(r.due(1_301 * ms), vec![both, pmt], "the PAT and PMT repeated");
+        let mut ts = both.to_vec();
+        ts.extend_from_slice(&pmt);
+        assert_eq!(scan_ts_head(&ts, TS_PACKET, None).es_pids, vec![0x100, 0x101]);
     }
 
     /// An ADTS frame of `len` bytes (AAC-LC, 48 kHz, stereo, no CRC) whose

@@ -30,7 +30,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::engine::ts_parse::{
-    extract_pcr, extract_pes_pts, parse_pat_programs, pts_delta_ms, ts_pid, ts_pusi,
+    extract_pcr, extract_pes_pts, pat_programs_in_force, pts_delta_ms, ts_pid, ts_pusi,
 };
 
 const TS_PACKET: usize = 188;
@@ -139,8 +139,8 @@ impl TsAvRealigner {
             // `current_next_indicator` 0, is not), and the PMT in force
             // (`refresh_audio_pids_from_pmt` finds it).
             if pid == 0 && ts_pusi(pkt)
-                && !crate::engine::ts_parse::pat_announces_next(pkt)
-                && let Some((_, pmt)) = parse_pat_programs(pkt).into_iter().next() {
+                && let Some((_, pmt)) =
+                    pat_programs_in_force(pkt).and_then(|p| p.into_iter().next()) {
                     self.pmt_pid = Some(pmt);
                 }
             if Some(pid) == self.pmt_pid

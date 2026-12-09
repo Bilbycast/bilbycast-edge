@@ -814,7 +814,7 @@ impl HlsAudioChain {
     /// Re-encode one segment's audio (see the type doc).
     fn remux(&mut self, segment: &[u8]) -> Result<Vec<u8>, String> {
     use super::ts_parse::{ts_pid, ts_pusi, ts_has_payload, ts_payload_offset,
-                          parse_pat_programs, PAT_PID};
+                          pat_programs_in_force, PAT_PID};
 
     const TS_PACKET_SIZE: usize = 188;
     const TS_SYNC_BYTE: u8 = 0x47;
@@ -852,9 +852,8 @@ impl HlsAudioChain {
         if pid == PAT_PID
             && ts_pusi(pkt)
             && pmt_pid.is_none()
-            && !super::ts_parse::pat_announces_next(pkt)
         {
-            let mut programs = parse_pat_programs(pkt);
+            let mut programs = pat_programs_in_force(pkt).unwrap_or_default();
             if !programs.is_empty() {
                 programs.sort_by_key(|(num, _)| *num);
                 let (pn, ppid) = programs[0];

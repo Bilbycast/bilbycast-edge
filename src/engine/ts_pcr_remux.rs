@@ -119,8 +119,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::ts_parse::{
-    extract_pcr, extract_pes_dts, extract_pes_pts, mpeg2_crc32, parse_pat_programs, pcr_diff_27mhz,
-    pcr_only_packet, set_discontinuity_indicator, strip_to_af_only, ts_cc,
+    extract_pcr, extract_pes_dts, extract_pes_pts, mpeg2_crc32, pat_programs_in_force,
+    pcr_diff_27mhz, pcr_only_packet, set_discontinuity_indicator, strip_to_af_only, ts_cc,
     ts_discontinuity_indicator, ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, write_pcr,
     CcRenumber, SectionAssembler, PAT_PID, PCR_MODULUS_27MHZ, TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
@@ -654,10 +654,9 @@ impl TsPcrRemux {
     /// announced PMT is in [`Self::observe_pmt`]. Read as the table, either
     /// moved the PCR PID this stage follows, and back, at every repetition.
     fn observe_pat(&mut self, pkt: &[u8]) {
-        let mut programs = parse_pat_programs(pkt);
-        if programs.is_empty() || super::ts_parse::pat_announces_next(pkt) {
+        let Some(mut programs) = pat_programs_in_force(pkt).filter(|p| !p.is_empty()) else {
             return;
-        }
+        };
         programs.sort_by_key(|(n, _)| *n);
         let (program, pmt_pid) = programs[0];
         self.pmt_pid_shared = programs.iter().filter(|(_, p)| *p == pmt_pid).count() > 1;

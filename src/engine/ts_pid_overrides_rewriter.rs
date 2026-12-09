@@ -64,8 +64,9 @@ use crate::config::models::{TsPidOverridesEntry, TsPidOverridesMap};
 
 use super::packet::RtpPacket;
 use super::ts_parse::{
-    descriptor_audio_kind, descriptors_indicate_text_service, mpeg2_crc32, parse_pat_programs,
-    psi_crc_offset, ts_has_adaptation, ts_pid, ts_pusi, PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
+    descriptor_audio_kind, descriptors_indicate_text_service, mpeg2_crc32, parse_pat_programs_at,
+    pat_section_offset, psi_crc_offset, ts_has_adaptation, ts_pid, ts_pusi, PAT_PID,
+    TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
 use super::ts_pmt_edit::{parse_pmt, rebuild_pmt_section, EsEdit, PmtEdit, PsiUnit, PsiUnitStage};
 
@@ -259,17 +260,17 @@ impl TsPidOverridesRewriter {
     /// PMT PIDs took the program's real PMT out of the map, so it went out
     /// unedited until the next PAT in force.
     fn observe_pat(&mut self, pkt: &[u8]) {
-        if crate::engine::ts_parse::pat_announces_next(pkt) {
+        let Some(at) = pat_section_offset(pkt) else {
             return;
-        }
+        };
         // Skip if the version hasn't bumped.
-        let version = pat_version(pkt);
+        let version = pat_version(pkt, at);
         if version.is_some() && self.last_pat_version == version {
             return;
         }
         self.last_pat_version = version;
         self.pmt_pid_to_program.clear();
-        let pat_programs = parse_pat_programs(pkt);
+        let pat_programs = parse_pat_programs_at(pkt, at);
         self.shared_pmt_pids = pat_programs
             .iter()
             .filter(|(_, pid)| pat_programs.iter().filter(|(_, p)| p == pid).count() > 1)
@@ -562,29 +563,10 @@ fn is_unambiguous_audio_stream_type(st: u8) -> bool {
     matches!(st, 0x03 | 0x04 | 0x0F | 0x11 | 0x81 | 0x87)
 }
 
-/// Read PAT `version_number` (5 bits, 0..=31) when PUSI is set, or `None`.
-fn pat_version(pkt: &[u8]) -> Option<u8> {
-    psi_version(pkt, 0x00)
-}
-
-fn psi_version(pkt: &[u8], expect_table_id: u8) -> Option<u8> {
-    if !ts_pusi(pkt) {
-        return None;
-    }
-    let mut offset = 4;
-    if ts_has_adaptation(pkt) {
-        let af_len = pkt[4] as usize;
-        offset = 5 + af_len;
-    }
-    if offset >= TS_PACKET_SIZE {
-        return None;
-    }
-    let pointer = pkt[offset] as usize;
-    offset += 1 + pointer;
-    if offset + 6 > TS_PACKET_SIZE || pkt[offset] != expect_table_id {
-        return None;
-    }
-    Some((pkt[offset + 5] >> 1) & 0x1F)
+/// Read the `version_number` (5 bits, 0..=31) of the PAT section starting at
+/// `at` ([`pat_section_offset`]), or `None` when its header is cut short.
+fn pat_version(pkt: &[u8], at: usize) -> Option<u8> {
+    (at + 6 <= TS_PACKET_SIZE).then(|| (pkt[at + 5] >> 1) & 0x1F)
 }
 
 /// Rewrite PAT in place with new PMT PIDs from the override map.
@@ -1028,6 +1010,35 @@ mod tests {
         out.clear();
         r.process(&build_es_packet(0x101), &mut out);
         assert_eq!(ts_pid(&out), 0x300, "the program's video still renamed");
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The rewriter learns the program from the
+    /// PAT in force behind it, and its version, so the program's PMT is
+    /// rewritten, and again on the PMT PID the next PAT names once the
+    /// source applies it. Passing the whole packet over, a rewriter starting
+    /// during the announcement learned no program, and its PMT went out
+    /// unedited until then (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { video_pid: Some(0x300), ..Default::default() });
+        let mut r = TsPidOverridesRewriter::new(&m);
+        let video_out = |out: &[u8], pmt_pid: u16| {
+            let secs = sections_on(out, pmt_pid);
+            crate::engine::ts_pmt_edit::parse_pmt(&secs[0]).unwrap().es[0].pid
+        };
+        let mut out = Vec::new();
+        r.process(&next_pat_then_pat_in_force(&[(1, 0x110)], &[(1, 0x100)], 0, 0), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+        assert_eq!(video_out(&out, 0x100), 0x300, "the PMT of the PAT in force rewritten");
+        // The source applies the PAT it announced (version 1).
+        r.process(&build_pat_packet(&[(1, 0x110)], 1), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x110, &[(0x1B, 0x105)], 1), &mut out);
+        assert_eq!(video_out(&out, 0x110), 0x300, "the PMT of the PAT applied rewritten");
     }
 
     #[test]

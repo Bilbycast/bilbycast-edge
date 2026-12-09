@@ -92,7 +92,7 @@ use super::transcode_engage::{
     EngageEvent, PassthroughCc, PrePmtGate, TranscodeEngageWatch, TranscodeKind,
 };
 use super::ts_parse::{
-    extract_pcr, parse_pat_programs, pcr_only_packet, ts_discontinuity_indicator,
+    extract_pcr, pat_programs_in_force, pcr_only_packet, ts_discontinuity_indicator,
     ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
 use super::ts_pmt_edit::{
@@ -1233,8 +1233,8 @@ impl TsAudioReplacer {
         // is a PMT so announced the program's (`pmt_index`): read as the
         // table, one naming another PMT PID, audio PID or codec reset the
         // source state at every repetition.
-        if pid == PAT_PID && ts_pusi(pkt) && !super::ts_parse::pat_announces_next(pkt) {
-            let mut programs = parse_pat_programs(pkt);
+        if pid == PAT_PID && ts_pusi(pkt) {
+            let mut programs = pat_programs_in_force(pkt).unwrap_or_default();
             if !programs.is_empty() {
                 programs.sort_by_key(|(num, _)| *num);
                 let (new_program, new_pmt_pid) = programs[0];
@@ -3260,7 +3260,7 @@ mod tests {
     #[test]
     fn synth_pat_round_trips_through_parser() {
         let pkt = synth_pat(0x1000);
-        assert_eq!(parse_pat_programs(&pkt), vec![(1u16, 0x1000u16)]);
+        assert_eq!(crate::engine::ts_parse::parse_pat_programs(&pkt), vec![(1u16, 0x1000u16)]);
     }
 
     #[test]

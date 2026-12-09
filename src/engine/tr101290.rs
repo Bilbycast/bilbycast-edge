@@ -375,8 +375,8 @@ fn process_ts_packet(
             // PAT, one naming other PMT PIDs dropped the program's own from
             // the watch at every repetition. (The ES PIDs PID_error watches
             // come from the PMT in force alike: `pmt_section_offset`.)
-            if !crate::engine::ts_parse::pat_announces_next(pkt) {
-                let pmt_pids = parse_pat_pmt_pids(pkt);
+            if let Some(programs) = crate::engine::ts_parse::pat_programs_in_force(pkt) {
+                let pmt_pids: Vec<u16> = programs.into_iter().map(|(_, pid)| pid).collect();
                 // Update known PMT PIDs — add new ones, keep existing timestamps
                 for &pmt_pid in &pmt_pids {
                     state.pmt_pids.entry(pmt_pid).or_insert(None);
@@ -1154,6 +1154,31 @@ mod tests {
         assert_eq!(state.pmt_pids.keys().copied().collect::<Vec<_>>(), [0x1000]);
         assert_eq!(state.es_pids.keys().copied().collect::<Vec<_>>(), [0x100]);
         assert_eq!(stats.pat_count.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.crc_errors.load(Ordering::Relaxed), 0);
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. PMT_error watches the PMT PIDs of the PAT
+    /// in force behind it. Passing the whole packet over, an analyser
+    /// starting during the announcement watched no PMT PID, and the ES PIDs
+    /// of none (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_watched() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force, packetize_sections, pmt_section,
+        };
+        let stats = Arc::new(Tr101290Accumulator::new());
+        let now = Instant::now();
+        let mut state = stats.state.lock().unwrap();
+        let pmt = pmt_section(1, 0, 0x100, &[], &[(0x1B, 0x100, &[])]);
+        for pkt in [
+            next_pat_then_pat_in_force(&[(1, 0x1001)], &[(1, 0x1000)], 0, 0),
+            packetize_sections(0x1000, &[&pmt], 0)[0],
+        ] {
+            process_ts_packet(&pkt, now, &stats, &mut state);
+        }
+        assert_eq!(state.pmt_pids.keys().copied().collect::<Vec<_>>(), [0x1000]);
+        assert_eq!(state.es_pids.keys().copied().collect::<Vec<_>>(), [0x100]);
         assert_eq!(stats.crc_errors.load(Ordering::Relaxed), 0);
     }
 

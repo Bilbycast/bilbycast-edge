@@ -529,8 +529,9 @@ impl PllPcrPid {
         // repetition.
         let pid = ts_pid(pkt);
         if pid == 0 {
-            let programs = crate::engine::ts_parse::parse_pat_programs(pkt);
-            if !programs.is_empty() && !crate::engine::ts_parse::pat_announces_next(pkt) {
+            if let Some(programs) = crate::engine::ts_parse::pat_programs_in_force(pkt)
+                && !programs.is_empty()
+            {
                 self.pmt_pids = programs.iter().map(|(_, p)| *p).collect();
             }
             return false;
@@ -906,6 +907,26 @@ mod tests {
         assert!(!f.psi(&announced(pat_packet(&[(1, 0x1001)], 1, 1)), 20_000));
         let moved = packetize_sections(0x1000, &[&pmt(0x200, 1)], 2)[0];
         assert!(f.psi(&moved, 30_000), "the PMT in force moves it");
+        assert_eq!(f.followed.map(|(p, _)| p), Some(0x200));
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The PLL reads the PAT in force behind it,
+    /// so the program's PMT names the PCR PID it follows. Passing the whole
+    /// packet over, a PLL starting during the announcement read no PMT and
+    /// followed no PID (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force, packetize_sections, pmt_section,
+        };
+        let pmt = |pcr: u16, version: u8| pmt_section(1, version, pcr, &[], &[(0x1B, pcr, &[])]);
+        let mut f = PllPcrPid::default();
+        assert!(!f.psi(&next_pat_then_pat_in_force(&[(1, 0x1001)], &[(1, 0x1000)], 0, 0), 0));
+        assert!(!f.psi(&packetize_sections(0x1000, &[&pmt(0x100, 0)], 0)[0], 0));
+        assert_eq!(f.admit(0x100, 0), (true, false));
+        let moved = packetize_sections(0x1000, &[&pmt(0x200, 1)], 1)[0];
+        assert!(f.psi(&moved, 10_000), "the program's PMT moves it");
         assert_eq!(f.followed.map(|(p, _)| p), Some(0x200));
     }
 

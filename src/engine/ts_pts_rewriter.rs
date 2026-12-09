@@ -143,7 +143,7 @@ use std::sync::Arc;
 use super::av_sync_mux::AvSyncPacer;
 use super::ts_parse::{
     announces_next, clear_pcr, descriptor_audio_kind, extract_pcr, extract_pes_dts, extract_pes_pts,
-    mpeg2_crc32, parse_pat_programs, pat_announces_next, pcr_add_27mhz, pcr_diff_27mhz,
+    mpeg2_crc32, parse_pat_programs_at, pat_section_offset, pcr_add_27mhz, pcr_diff_27mhz,
     pcr_fwd_27mhz, set_discontinuity_indicator, strip_to_af_only, ts_discontinuity_indicator,
     ts_has_adaptation, ts_has_payload, ts_pid, ts_pusi, CcRenumber, PsiUnitCollector, NULL_PID,
     PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
@@ -1518,10 +1518,12 @@ impl TsPtsRewriter {
     /// repetition could re-send it as the last copy of the PAT, which no
     /// receiver honouring the indicator takes for the PAT in force; one
     /// naming two programs latched the MPTS passthrough for good (edge#212).
+    /// A packet carrying it ahead of the PAT in force is read, and cached,
+    /// for the PAT in force behind it ([`pat_section_offset`]).
     fn observe_pat(&mut self, pkt: &[u8]) {
-        if pat_announces_next(pkt) {
+        let Some(sec_off) = pat_section_offset(pkt) else {
             return;
-        }
+        };
         // Always cache the bytes so PSI_RR injection has something to
         // emit when source PSI cadence is sparse — independent of
         // whether the version actually changed.
@@ -1529,24 +1531,11 @@ impl TsPtsRewriter {
         cached.copy_from_slice(pkt);
         self.cached_pat = Some(cached);
 
-        let mut sec_off: usize = 4;
-        if ts_has_adaptation(pkt) {
-            let af_len = pkt[4] as usize;
-            sec_off = 5 + af_len;
-        }
-        if sec_off >= TS_PACKET_SIZE {
-            return;
-        }
-        let pointer = pkt[sec_off] as usize;
-        sec_off += 1 + pointer;
         if sec_off + 8 > TS_PACKET_SIZE {
             return;
         }
-        if pkt[sec_off] != 0x00 {
-            return;
-        }
         let version = (pkt[sec_off + 5] >> 1) & 0x1F;
-        let programs = parse_pat_programs(pkt);
+        let programs = parse_pat_programs_at(pkt, sec_off);
         if !programs.is_empty() {
             self.pat_seen = true;
         }
@@ -3377,6 +3366,36 @@ mod tests {
         assert_eq!(pkts.len(), 3, "PAT, PMT, then source");
         assert_eq!(&pkts[0][4..], &pat[4..], "the PAT in force");
         assert_eq!(&pkts[1][4..], &pmt[0][4..], "the PMT in force");
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The rewriter learns the program from the
+    /// PAT in force behind it, caches the packet for PSI_RR, and follows the
+    /// source when it applies the next one. Passing the whole packet over, a
+    /// rewriter starting during the announcement learned no program — no
+    /// PMT PID, no PCR PID — and had no PAT to repeat (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force, packetize_sections, pat_packet, pmt_section,
+        };
+        let both = next_pat_then_pat_in_force(&[(1, 0x1001), (2, 0x1002)], &[(1, 0x1000)], 0, 0);
+        let pmt = pmt_section(1, 0, 0x100, &[], &[(0x1B, 0x100, &[])]);
+        let pmt = packetize_sections(0x1000, &[&pmt], 0);
+        let mut r = TsPtsRewriter::new(make_wallclock_pacer());
+        let mut out = Vec::new();
+        for pkt in [both, pmt[0]] {
+            r.process(&pkt, &mut out);
+        }
+        assert!(!r.mpts_passthrough_latch, "one program in force");
+        assert_eq!(r.pmt_pids, HashSet::from([0x1000]));
+        assert_eq!(r.pcr_pids, HashSet::from([0x100]));
+        assert_eq!(r.cached_pat, Some(both));
+        // The source applies the PAT it announced (version 1).
+        let applied = pat_packet(&[(1, 0x1001)], 1, 1);
+        r.process(&applied, &mut out);
+        assert_eq!(r.pmt_pids, HashSet::from([0x1001]));
+        assert_eq!(r.cached_pat, Some(applied));
     }
 
     /// First-emit CC seeding — the rewriter's first emit on a PSI PID
