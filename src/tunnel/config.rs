@@ -195,9 +195,9 @@ impl TunnelConfig {
     /// Refuse a direct tunnel without a `tunnel_psk`: both direct start paths
     /// authenticate the peer with it and will not start without one.
     ///
-    /// A write-route rule only (an upsert, and a tunnel a whole-config `PUT`
-    /// adds or changes). The load-time validator does not apply it, so a node
-    /// whose config holds such a tunnel still boots.
+    /// A write-route rule only (`config::validation::validate_tunnel_write`).
+    /// The load-time validator does not apply it, so a node whose config
+    /// holds such a tunnel still boots.
     pub fn require_direct_psk(&self) -> anyhow::Result<()> {
         if self.mode == TunnelMode::Direct && self.tunnel_psk.is_none() {
             anyhow::bail!("Tunnel '{}': tunnel_psk is required for direct mode", self.id);
@@ -207,19 +207,18 @@ impl TunnelConfig {
 
     /// Settle an upsert of this tunnel (`POST /api/v1/tunnels`, WS
     /// `create_tunnel`) against `held`, the definition the node holds under
-    /// its id, before the upsert reaches the running tunnel.
+    /// its id, before it is validated and reaches the running tunnel.
     ///
-    /// A `tunnel_psk` the request leaves out — absent, or `null` as
-    /// `GET /api/v1/config` returns it — is kept from `held`, as a
-    /// whole-config push keeps the node's tunnel secrets. A direct tunnel
-    /// left with none is refused ([`Self::require_direct_psk`]): the upsert
-    /// replaces a running tunnel by tearing it down first, so a definition
-    /// its start then refused used to leave the tunnel down.
-    pub fn keep_held_psk(&mut self, held: Option<&TunnelConfig>) -> anyhow::Result<()> {
-        if self.tunnel_psk.is_none() {
-            self.tunnel_psk = held.and_then(|t| t.tunnel_psk.clone());
+    /// Each secret the request leaves out (`GET /api/v1/config` shows none)
+    /// or sends `null` — `tunnel_encryption_key`, `tunnel_bind_secret`,
+    /// `tunnel_psk`, `tls_cert_pem`, `tls_key_pem` — is kept from `held`, as
+    /// a whole-config push keeps the node's tunnel secrets
+    /// (`SecretsConfig::merge_into`, through the same
+    /// [`TunnelSecrets::fill_missing`](crate::config::secrets::TunnelSecrets::fill_missing)).
+    pub fn keep_held_secrets(&mut self, held: Option<&TunnelConfig>) {
+        if let Some(held) = held {
+            crate::config::secrets::TunnelSecrets::of(held).fill_missing(self);
         }
-        self.require_direct_psk()
     }
 }
 
@@ -335,36 +334,51 @@ mod tests {
         }
     }
 
-    /// An upsert that leaves `tunnel_psk` out keeps the one the node holds,
-    /// and one that names a PSK sets it. A direct tunnel with none to keep is
-    /// refused; a relay tunnel needs none.
+    /// An upsert keeps each secret it leaves out from the tunnel the node
+    /// holds, and takes each one it names. Nothing is kept with no tunnel
+    /// held.
     #[test]
-    fn an_upsert_keeps_the_held_psk_and_refuses_a_direct_tunnel_without_one() {
+    fn an_upsert_keeps_the_held_secrets_it_leaves_out() {
         let mut held = make_relay_tunnel();
         held.mode = TunnelMode::Direct;
+        held.tunnel_encryption_key = Some("e".repeat(64));
+        held.tunnel_bind_secret = Some("b".repeat(64));
         held.tunnel_psk = Some("held-psk".to_string());
+        held.tls_cert_pem = Some("cert-pem".to_string());
+        held.tls_key_pem = Some("key-pem".to_string());
 
         let mut upsert = held.clone();
+        upsert.tunnel_encryption_key = None;
+        upsert.tunnel_bind_secret = None;
         upsert.tunnel_psk = None;
-        upsert.keep_held_psk(Some(&held)).unwrap();
-        assert_eq!(upsert.tunnel_psk.as_deref(), Some("held-psk"));
+        upsert.tls_cert_pem = None;
+        upsert.tls_key_pem = None;
+        upsert.keep_held_secrets(Some(&held));
+        assert_eq!(upsert, held);
 
         let mut named = held.clone();
         named.tunnel_psk = Some("new-psk".to_string());
-        named.keep_held_psk(Some(&held)).unwrap();
+        named.tunnel_encryption_key = None;
+        named.keep_held_secrets(Some(&held));
         assert_eq!(named.tunnel_psk.as_deref(), Some("new-psk"));
+        assert_eq!(named.tunnel_encryption_key, held.tunnel_encryption_key);
 
         let mut unheld = held.clone();
         unheld.tunnel_psk = None;
-        let err = unheld.keep_held_psk(None).unwrap_err().to_string();
-        assert!(err.contains("tunnel_psk is required for direct mode"), "{err}");
-        let mut from_relay = held.clone();
-        from_relay.tunnel_psk = None;
-        assert!(from_relay.keep_held_psk(Some(&make_relay_tunnel())).is_err());
+        unheld.keep_held_secrets(None);
+        assert_eq!(unheld.tunnel_psk, None);
+    }
 
-        let mut relay = make_relay_tunnel();
-        relay.keep_held_psk(None).unwrap();
-        assert_eq!(relay.tunnel_psk, None);
+    /// A direct tunnel without a PSK is refused; a relay tunnel needs none.
+    #[test]
+    fn a_direct_tunnel_needs_a_psk() {
+        let mut direct = make_relay_tunnel();
+        direct.mode = TunnelMode::Direct;
+        let err = direct.require_direct_psk().unwrap_err().to_string();
+        assert!(err.contains("tunnel_psk is required for direct mode"), "{err}");
+        direct.tunnel_psk = Some("psk".to_string());
+        direct.require_direct_psk().unwrap();
+        make_relay_tunnel().require_direct_psk().unwrap();
     }
 
     #[test]

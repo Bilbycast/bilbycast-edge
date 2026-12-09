@@ -906,8 +906,8 @@ pub async fn replace_config(
 /// the next start forwarded its media in the clear.
 ///
 /// A direct tunnel without its `tunnel_psk` is refused here as on the route
-/// (`TunnelConfig::require_direct_psk`), not in `validate_tunnel`. A tunnel
-/// the body leaves as it runs is not checked:
+/// (`validate_tunnel_write`), not in `validate_tunnel`. A tunnel the body
+/// leaves as it runs is not checked:
 /// `validate_config` does not run these rules either, since it is also the
 /// boot gate, so a node may hold a tunnel they refuse, and refusing it here
 /// would refuse every edit put back around it.
@@ -916,8 +916,7 @@ fn validate_changed_tunnels(
     new: &[crate::tunnel::TunnelConfig],
 ) -> Result<(), ApiError> {
     for tunnel in new.iter().filter(|t| !running.contains(t)) {
-        crate::config::validation::validate_tunnel(tunnel).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        tunnel.require_direct_psk().map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        crate::config::validation::validate_tunnel_write(tunnel).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
     Ok(())
 }

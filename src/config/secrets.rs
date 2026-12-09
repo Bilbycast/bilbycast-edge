@@ -172,6 +172,33 @@ pub struct OutputSecrets {
 }
 
 impl TunnelSecrets {
+    /// The secrets `tunnel` holds.
+    pub fn of(tunnel: &crate::tunnel::TunnelConfig) -> Self {
+        Self {
+            tunnel_encryption_key: tunnel.tunnel_encryption_key.clone(),
+            tunnel_bind_secret: tunnel.tunnel_bind_secret.clone(),
+            tunnel_psk: tunnel.tunnel_psk.clone(),
+            tls_cert_pem: tunnel.tls_cert_pem.clone(),
+            tls_key_pem: tunnel.tls_key_pem.clone(),
+        }
+    }
+
+    /// Give `tunnel` each of these secrets it lacks. A secret it holds is
+    /// left as it is.
+    pub fn fill_missing(&self, tunnel: &mut crate::tunnel::TunnelConfig) {
+        for (held, slot) in [
+            (&self.tunnel_encryption_key, &mut tunnel.tunnel_encryption_key),
+            (&self.tunnel_bind_secret, &mut tunnel.tunnel_bind_secret),
+            (&self.tunnel_psk, &mut tunnel.tunnel_psk),
+            (&self.tls_cert_pem, &mut tunnel.tls_cert_pem),
+            (&self.tls_key_pem, &mut tunnel.tls_key_pem),
+        ] {
+            if slot.is_none() {
+                slot.clone_from(held);
+            }
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.tunnel_encryption_key.is_none()
             && self.tunnel_bind_secret.is_none()
@@ -238,13 +265,7 @@ impl SecretsConfig {
 
         // Tunnel secrets
         for tunnel in &config.tunnels {
-            let ts = TunnelSecrets {
-                tunnel_encryption_key: tunnel.tunnel_encryption_key.clone(),
-                tunnel_bind_secret: tunnel.tunnel_bind_secret.clone(),
-                tunnel_psk: tunnel.tunnel_psk.clone(),
-                tls_cert_pem: tunnel.tls_cert_pem.clone(),
-                tls_key_pem: tunnel.tls_key_pem.clone(),
-            };
+            let ts = TunnelSecrets::of(tunnel);
             if !ts.is_empty() {
                 secrets.tunnels.insert(tunnel.id.clone(), ts);
             }
@@ -318,21 +339,7 @@ impl SecretsConfig {
         // Tunnel secrets
         for tunnel in &mut config.tunnels {
             if let Some(ts) = self.tunnels.get(&tunnel.id) {
-                if ts.tunnel_encryption_key.is_some() && tunnel.tunnel_encryption_key.is_none() {
-                    tunnel.tunnel_encryption_key = ts.tunnel_encryption_key.clone();
-                }
-                if ts.tunnel_bind_secret.is_some() && tunnel.tunnel_bind_secret.is_none() {
-                    tunnel.tunnel_bind_secret = ts.tunnel_bind_secret.clone();
-                }
-                if ts.tunnel_psk.is_some() && tunnel.tunnel_psk.is_none() {
-                    tunnel.tunnel_psk = ts.tunnel_psk.clone();
-                }
-                if ts.tls_cert_pem.is_some() && tunnel.tls_cert_pem.is_none() {
-                    tunnel.tls_cert_pem = ts.tls_cert_pem.clone();
-                }
-                if ts.tls_key_pem.is_some() && tunnel.tls_key_pem.is_none() {
-                    tunnel.tls_key_pem = ts.tls_key_pem.clone();
-                }
+                ts.fill_missing(tunnel);
             }
         }
 

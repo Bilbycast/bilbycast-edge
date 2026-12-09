@@ -42,18 +42,17 @@ pub async fn get_tunnel(
 /// **Auth:** admin. An upsert by id re-points a running tunnel, so a `monitor`
 /// token is refused 403 before the body is parsed.
 ///
-/// A `tunnel_psk` the body leaves out (or `null`, as `GET /api/v1/config`
-/// returns it) keeps the one the tunnel of that id holds, and a direct tunnel
-/// with none to keep is refused 400 before the running tunnel is touched
-/// ([`TunnelConfig::keep_held_psk`]).
+/// Each tunnel secret the body leaves out (`GET /api/v1/config` shows none)
+/// or sends `null` keeps the one the tunnel of that id holds
+/// ([`TunnelConfig::keep_held_secrets`]). The result is then validated, a
+/// direct tunnel's `tunnel_psk` included
+/// ([`validate_tunnel_write`](crate::config::validation::validate_tunnel_write)),
+/// and refused 400 before the running tunnel is touched.
 pub async fn create_tunnel(
     State(state): State<AppState>,
     _admin: RequireAdmin,
     Json(mut config): Json<TunnelConfig>,
 ) -> impl IntoResponse {
-    if let Err(e) = crate::config::validation::validate_tunnel(&config) {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
     // Cheap pre-check so an obviously-clashing tunnel never reaches the runtime
     // at all (NOT authoritative — see the re-check below), plus a snapshot of
     // the definition this upsert may be replacing, so a losing race can put the
@@ -61,7 +60,8 @@ pub async fn create_tunnel(
     let replaced_tunnel = {
         let cfg = state.config.read().await;
         let held = cfg.tunnels.iter().find(|t| t.id == config.id).cloned();
-        if let Err(e) = config.keep_held_psk(held.as_ref()) {
+        config.keep_held_secrets(held.as_ref());
+        if let Err(e) = crate::config::validation::validate_tunnel_write(&config) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": e.to_string() })),
@@ -219,6 +219,12 @@ pub(crate) mod tests {
         .expect("tunnel fixture")
     }
 
+    /// `tunnel` carrying the end-to-end key `key`.
+    pub(crate) fn keyed(mut tunnel: TunnelConfig, key: &str) -> TunnelConfig {
+        tunnel.tunnel_encryption_key = Some(key.to_string());
+        tunnel
+    }
+
     /// A relay ingress tunnel (QUIC) to `local_addr` from the relay [`NOBODY`].
     pub(crate) fn relay(id: &str, local_addr: &str) -> TunnelConfig {
         serde_json::from_value(serde_json::json!({
@@ -242,26 +248,30 @@ pub(crate) mod tests {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// An upsert of a running direct tunnel that leaves the PSK out — as
-    /// `GET /api/v1/config` returns the tunnel, with it `null` — keeps the
-    /// PSK, and the tunnel runs on the edit. The upsert used to tear the
-    /// tunnel down, then fail to start it for want of a PSK.
+    /// An upsert of a running direct tunnel built from `GET /api/v1/config`,
+    /// which shows none of its secrets, keeps them all — the PSK and the
+    /// end-to-end key alike — and the tunnel runs on the edit.
     #[tokio::test]
-    async fn an_upsert_without_the_psk_keeps_it() {
+    async fn an_upsert_without_the_secrets_keeps_them() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let id = uuid::Uuid::new_v4().to_string();
         let local = free_addr();
-        running(&state, direct(&id, &local, "before", Some("held-psk"))).await;
+        let key = "ab".repeat(32);
+        running(&state, keyed(direct(&id, &local, "before", Some("held-psk")), &key)).await;
 
         let mut shown = crate::config::models::AppConfig {
-            tunnels: vec![direct(&id, &local, "after", Some("held-psk"))],
+            tunnels: vec![keyed(direct(&id, &local, "after", Some("held-psk")), &key)],
             ..Default::default()
         };
         shown.mask_secrets();
         let edit = shown.tunnels.remove(0);
-        assert_eq!(edit.tunnel_psk, None, "GET returns the PSK as null");
+        assert_eq!(
+            (edit.tunnel_psk.as_deref(), edit.tunnel_encryption_key.as_deref()),
+            (None, None),
+            "GET shows no tunnel secret"
+        );
 
         let (status, body) = post(&state, edit).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -271,13 +281,13 @@ pub(crate) mod tests {
         assert_eq!(cfg.tunnels.len(), 1);
         assert_eq!(cfg.tunnels[0].name, "after");
         assert_eq!(cfg.tunnels[0].tunnel_psk.as_deref(), Some("held-psk"));
+        assert_eq!(cfg.tunnels[0].tunnel_encryption_key.as_deref(), Some(key.as_str()));
         drop(cfg);
         state.tunnel_manager.stop_all().await;
     }
 
     /// An upsert that makes a running tunnel direct with no PSK to keep is
-    /// refused 400 with the tunnel still running as it was. It used to be
-    /// refused only once the tunnel was down.
+    /// refused 400 with the tunnel still running as it was.
     #[tokio::test]
     async fn a_direct_upsert_with_no_psk_to_keep_leaves_the_tunnel_running() {
         let _ = rustls::crypto::ring::default_provider().install_default();

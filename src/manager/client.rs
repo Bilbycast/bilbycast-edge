@@ -26,7 +26,7 @@ use crate::config::secrets::SecretsConfig;
 use crate::config::validation::{
     validate_config, validate_flow, validate_input_edit, validate_output_edit,
     validate_port_conflicts_with_input, validate_port_conflicts_with_output,
-    validate_port_conflicts_with_tunnel, validate_tunnel,
+    validate_port_conflicts_with_tunnel, validate_tunnel_write,
 };
 use crate::engine::manager::FlowManager;
 use crate::engine::resource_monitor::SystemResourceState;
@@ -3952,20 +3952,20 @@ async fn execute_command(
             let mut tunnel: TunnelConfig = serde_json::from_value(action["tunnel"].clone())
                 .map_err(|e| format!("Invalid tunnel config: {e}"))?;
             tunnel.normalize_relay_addrs();
-            validate_tunnel(&tunnel).map_err(|e| CommandError::from_validation("Invalid tunnel config", e))?;
             // Cheap pre-check so an obviously-clashing tunnel never reaches the
             // runtime at all (NOT authoritative — see the re-check below), plus
             // a snapshot of the definition this upsert may be replacing, so a
             // losing race can put the previous tunnel back.
             //
-            // A PSK the command leaves out keeps the one the tunnel holds, and
-            // a direct tunnel with none to keep is refused here, before the
-            // upsert tears the running tunnel down (`keep_held_psk`).
+            // Each secret the command leaves out keeps the one the tunnel
+            // holds (`keep_held_secrets`), and what results is validated, a
+            // direct tunnel's PSK included, before the upsert tears the
+            // running tunnel down (`validate_tunnel_write`).
             let replaced_tunnel = {
                 let cfg = app_config.read().await;
                 let held = cfg.tunnels.iter().find(|t| t.id == tunnel.id).cloned();
-                tunnel
-                    .keep_held_psk(held.as_ref())
+                tunnel.keep_held_secrets(held.as_ref());
+                validate_tunnel_write(&tunnel)
                     .map_err(|e| CommandError::from_validation("Invalid tunnel config", e))?;
                 validate_port_conflicts_with_tunnel(&cfg, &tunnel)
                     .map_err(|e| CommandError::with_code(e.to_string(), "port_conflict"))?;
@@ -11048,7 +11048,7 @@ async fn persist_config(
 mod create_tunnel_psk_tests {
     //! The manager's `create_tunnel` upserting a tunnel that is running.
     use super::*;
-    use crate::api::tunnels::tests::{direct, free_addr, relay};
+    use crate::api::tunnels::tests::{direct, free_addr, keyed, relay};
     use crate::stats::collector::StatsCollector;
 
     struct Node {
@@ -11098,29 +11098,30 @@ mod create_tunnel_psk_tests {
         }
     }
 
-    /// A push that leaves a running direct tunnel's PSK out keeps it, and the
-    /// tunnel runs on the edit. The upsert used to tear the tunnel down, then
-    /// fail to start it for want of a PSK.
+    /// A push that leaves a running direct tunnel's secrets out keeps them,
+    /// the PSK and the end-to-end key alike, and the tunnel runs on the edit.
     #[tokio::test]
-    async fn create_tunnel_without_the_psk_keeps_it() {
+    async fn create_tunnel_without_the_secrets_keeps_them() {
         let id = uuid::Uuid::new_v4().to_string();
         let local = free_addr();
-        let node = Node::running(direct(&id, &local, "before", Some("held-psk"))).await;
+        let key = "ab".repeat(32);
+        let node = Node::running(keyed(direct(&id, &local, "before", Some("held-psk")), &key)).await;
 
         node.create_tunnel(&direct(&id, &local, "after", None))
             .await
-            .expect("the PSK the tunnel holds is kept");
+            .expect("the secrets the tunnel holds are kept");
         assert_eq!(node.tm.tunnel_status(&id).expect("the tunnel runs").name, "after");
         let cfg = node.cfg.read().await;
         assert_eq!(cfg.tunnels[0].name, "after");
         assert_eq!(cfg.tunnels[0].tunnel_psk.as_deref(), Some("held-psk"));
+        assert_eq!(cfg.tunnels[0].tunnel_encryption_key.as_deref(), Some(key.as_str()));
         drop(cfg);
         node.tm.stop_all().await;
     }
 
     /// A push that makes a running tunnel direct with no PSK to keep is
     /// refused with a validation error and the tunnel still running as it
-    /// was. It used to be refused only once the tunnel was down.
+    /// was.
     #[tokio::test]
     async fn create_tunnel_direct_with_no_psk_to_keep_leaves_the_tunnel_running() {
         let id = uuid::Uuid::new_v4().to_string();

@@ -9245,6 +9245,19 @@ fn validate_ip_addr(addr: &str, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a write route holds a tunnel it adds or changes to:
+/// [`validate_tunnel`], and a direct tunnel's `tunnel_psk`
+/// (`TunnelConfig::require_direct_psk`), without which neither direct start
+/// path starts it. `POST /api/v1/tunnels` and WS `create_tunnel` apply it
+/// after keeping the secrets of the tunnel they replace
+/// (`TunnelConfig::keep_held_secrets`), and `PUT /api/v1/config` to each
+/// tunnel the body adds or changes. The load does not, so a node holding a
+/// tunnel it refuses still boots.
+pub fn validate_tunnel_write(tunnel: &crate::tunnel::TunnelConfig) -> Result<()> {
+    validate_tunnel(tunnel)?;
+    tunnel.require_direct_psk()
+}
+
 /// Validates a tunnel configuration.
 pub fn validate_tunnel(tunnel: &crate::tunnel::TunnelConfig) -> Result<()> {
     validate_id(&tunnel.id, "Tunnel")?;
