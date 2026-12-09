@@ -1575,7 +1575,9 @@ impl CmafState {
 
     /// A source timestamp of `track` on this output's timeline
     /// (`timeline::CmafTimeline`), logging a jump it absorbed — the first,
-    /// then at most one a minute with the count since.
+    /// then at most one a minute, each with the running count of such jumps
+    /// since the output started (`timeline_jumps`), not the count since the
+    /// last line.
     fn map_timestamp(&mut self, track: timeline::Track, pts: u64, output_id: &str) -> u64 {
         let mapped = self.timeline.map(track, pts);
         if let Some(jump) = mapped.jump {
@@ -2797,14 +2799,15 @@ fn watch_random_access(
             };
             // A segment opened on an earlier random-access point — the
             // source's own last one, or the old source's before an input
-            // switch — is open. The source's own runs on, a low-latency
-            // output publishing its parts, until the open-segment cap closes
-            // it (`VideoSegmenter::cap_open_segments`; the threshold is at
-            // most 30 s, so this comes first). The old source's is held,
-            // nothing added to it, until a wait for the new source's
-            // random-access point ends or the cap closes it, 60 s from its
-            // start; nor does a low-latency output publish a part of it
-            // meanwhile.
+            // switch — is open. Where the access units go into it (the
+            // source's own, running on), a low-latency output publishes them
+            // as its parts until the open-segment cap closes it
+            // (`VideoSegmenter::cap_open_segments`; the threshold is at most
+            // 30 s, so this comes first). Where a wait drops every one —
+            // after an input switch, or a seam whose overlap reached media
+            // already released — nothing is added to it and nothing is
+            // published, low-latency parts included, until the wait ends or
+            // the cap closes it, 60 s from its start.
             let open = state.video_seg.as_ref().filter(|s| s.open_segment_base_dts_90k().is_some());
             let segment_open = open.is_some();
             let msg = if open.is_some_and(|s| !s.awaiting_random_access()) {
@@ -2820,8 +2823,9 @@ fn watch_random_access(
             } else if segment_open {
                 format!(
                     "CMAF output '{}': the open segment cannot close after {:.0} s of video \
-                     ({access_units} access units) with no random-access point: {why}; it is \
-                     closed {} s from its start, and no segment opens until one arrives",
+                     ({access_units} access units) with no random-access point: {why}; until \
+                     one arrives the video is dropped: nothing is added to the open segment, \
+                     and no part or segment is published until it is closed {} s from its start",
                     config.id,
                     waited.as_secs_f64(),
                     segmenter::OPEN_SEGMENT_CAP_90K / 90_000,

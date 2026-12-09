@@ -182,7 +182,7 @@ async fn degradation_monitor_loop(
                 (_, Some(kind)) => {
                     let msg = match kind.as_str() {
                         "black" => format!("Flow '{flow_id}' video is black (thumbnail luminance below threshold)"),
-                        "frozen" => format!("Flow '{flow_id}' video is frozen (identical thumbnail across multiple captures)"),
+                        "frozen" => format!("Flow '{flow_id}' video is frozen (the thumbnail picture has stopped changing)"),
                         other => format!("Flow '{flow_id}' thumbnail alarm: {other}"),
                     };
                     event_sender.emit_flow_with_details(

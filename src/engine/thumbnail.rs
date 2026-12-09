@@ -217,10 +217,11 @@ fn reset_thumbnail_state(
 #[cfg(feature = "media-codecs")]
 const MAX_AU_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
-/// How long the ring's wait for the new source's first random-access point
-/// after a stream discontinuity runs before any anchor ends it, an access
-/// unit carrying parameter sets included ([`LiveState::takes`]): the
-/// shortest wait the CMAF output reports, and the re-encoder gives up on.
+/// How long a wait for the new source's first random-access point after a
+/// stream discontinuity — the ring's and the warm decoder's — runs before
+/// any anchor ends it, an access unit carrying parameter sets included
+/// ([`takes_after_discontinuity`]): the shortest wait the CMAF output
+/// reports, and the re-encoder gives up on.
 #[cfg(feature = "media-codecs")]
 const SWITCH_ANCHOR_WAIT: Duration = Duration::from_secs(10);
 
@@ -414,6 +415,10 @@ async fn thumbnail_loop(
     // first slate right after a restart then ends before any preview exists.
     #[cfg(feature = "media-codecs")]
     let mut has_captured_any = false;
+    // The capture whose picture a stream discontinuity's wait has left up
+    // and that has been reported as such (`flag_stale_after_discontinuity`).
+    #[cfg(feature = "media-codecs")]
+    let mut stale_flagged: Option<std::time::Instant> = None;
 
     loop {
         // Hot-apply a live cadence change. Checked every iteration — the loop
@@ -570,8 +575,18 @@ async fn thumbnail_loop(
                 }
                 // `Skip`: packets are still arriving but there is neither a warm
                 // frame nor a buffered AU this tick. Deliberately NOT an alarm
-                // and NOT a warm-decoder teardown — see `capture_gate`.
+                // and NOT a warm-decoder teardown — see `capture_gate` — save a
+                // thumbnail a stream discontinuity's wait has left up for the
+                // freeze window, which is flagged as the frozen picture it is.
                 if gate == CaptureGate::Skip {
+                    #[cfg(feature = "media-codecs")]
+                    flag_stale_after_discontinuity(
+                        &stats,
+                        state.awaits_anchor(),
+                        last_capture,
+                        std::time::Instant::now(),
+                        &mut stale_flagged,
+                    );
                     // Cold-start warm escalation: we have never published a
                     // thumbnail this session and the ring is empty while packets
                     // ARE flowing (Skip implies not silent) — so no decodable AU
@@ -705,7 +720,9 @@ enum CaptureGate {
     /// The feed itself has stopped: raise `no_signal`, drop the warm decoder.
     NoSignal,
     /// Data is still arriving but there is nothing to publish this tick.
-    /// Not an alarm, and the warm decoder must survive.
+    /// Not an alarm, and the warm decoder must survive — save the last
+    /// thumbnail left up by a stream discontinuity's wait for the freeze
+    /// window ([`flag_stale_after_discontinuity`]).
     Skip,
     /// Publish (warm frame if present, else a cold snapshot).
     Capture,
@@ -725,18 +742,22 @@ enum CaptureGate {
 /// byte-budget `pop_front` in `push_frame`. Earlier comments here (and the
 /// `CLAUDE.md` row copied from them) blamed a low-frame-rate source whose AUs
 /// "drain between ticks"; that cannot happen. An empty ring means exactly one
-/// of three things:
+/// of four things:
 ///
 ///  * no AU has arrived yet (cold start, or a source that has not begun);
 ///  * a single AU exceeded `MAX_AU_BUFFER_BYTES` (8 MB) and evicted every
 ///    predecessor on push — which is precisely what the 1.84 Gbps still-image
 ///    encoder bug produced, and what declaring 90 kHz PTS on that encoder
 ///    fixed;
-///  * the flow carries no decodable video PID at all.
+///  * the flow carries no decodable video PID at all;
+///  * a stream discontinuity cleared it, and the new source's first anchor
+///    has not come ([`takes_after_discontinuity`]).
 ///
 /// None of those is a lost signal, and none of them should cost the warm
 /// decoder — which is why `Skip` exists and why it is neither an alarm nor a
-/// teardown.
+/// teardown. The last thumbnail a discontinuity's wait leaves up for the
+/// freeze window is flagged, as an unchanging picture is
+/// ([`flag_stale_after_discontinuity`]).
 ///
 /// A warm frame is publishable even with an empty ring: it was decoded from the
 /// live edge, not from the ring.
@@ -749,6 +770,59 @@ fn capture_gate(stream_silent: bool, has_data: bool, has_warm_frame: bool) -> Ca
     }
     CaptureGate::Skip
 }
+
+/// What a tick with nothing to publish ([`CaptureGate::Skip`]) does while a
+/// stream discontinuity's wait runs ([`takes_after_discontinuity`]): the
+/// last thumbnail stays up, a picture from before the discontinuity. Once it
+/// has stayed up [`FREEZE_WINDOW_SECS`], the alarm an unchanging picture
+/// raises is raised — `frozen`, or `black` kept, as a black picture's
+/// captures keep it — and `last_error` says why, once a picture left up.
+///
+/// Without it a switch to an input whose video the demuxer yields nothing
+/// of (audio only, JPEG 2000 or JPEG XS video, a PMT with no video), or to
+/// a source sending no point to start on, left the previous input's
+/// picture up as the flow's live thumbnail with no alarm and no error for
+/// as long as that input stayed on air: the ring, cleared at the
+/// discontinuity, and the warm decoder, dropped there, had nothing to
+/// publish, and such a tick skips. Before the wait the ring kept the old
+/// source's pictures, their captures came out identical and `frozen` was
+/// raised after the freeze window (edge#212).
+///
+/// `flagged`: the capture already reported, so `capture_errors` counts one
+/// a picture left up, not one a tick.
+#[cfg(feature = "media-codecs")]
+fn flag_stale_after_discontinuity(
+    stats: &ThumbnailAccumulator,
+    awaits_anchor: bool,
+    last_capture: Option<std::time::Instant>,
+    now: std::time::Instant,
+    flagged: &mut Option<std::time::Instant>,
+) {
+    let Some(at) = last_capture else {
+        return;
+    };
+    let up_for = now.saturating_duration_since(at);
+    if !awaits_anchor || up_for < Duration::from_secs(FREEZE_WINDOW_SECS) {
+        return;
+    }
+    if stats.current_alarm().as_deref() != Some("black") {
+        stats.set_alarm(Some("frozen".to_string()));
+    }
+    if *flagged != Some(at) {
+        *flagged = Some(at);
+        tracing::info!(
+            "Thumbnail: {STALE_AFTER_DISCONTINUITY}; flagged frozen, {} s up",
+            up_for.as_secs()
+        );
+        stats.record_error(STALE_AFTER_DISCONTINUITY);
+    }
+}
+
+/// The `last_error` of a thumbnail left up by a stream discontinuity's wait
+/// ([`flag_stale_after_discontinuity`]).
+#[cfg(feature = "media-codecs")]
+const STALE_AFTER_DISCONTINUITY: &str = "no picture since a stream discontinuity (an input switch or a PMT \
+     change): the thumbnail is the last one from before it";
 
 /// Whether a media-player source boundary just occurred in the warm decoder's
 /// input, meaning its persistent decoder must be re-opened.
@@ -893,9 +967,9 @@ impl WarmDecoder {
     }
 }
 
-/// Dedicated-thread loop: owns one persistent decoder + scaler + encoder,
-/// decodes every arriving frame to track the live edge, and republishes the
-/// latest scaled JPEG into the shared slot at most every `WARM_ENCODE_MIN_GAP`.
+/// Dedicated-thread loop: one [`WarmTrack`] decoding every arriving frame to
+/// track the live edge, a scaler and an encoder, republishing the latest
+/// scaled JPEG into the shared slot at most every `WARM_ENCODE_MIN_GAP`.
 #[cfg(feature = "media-codecs")]
 fn warm_decode_loop(
     codec: video_codec::VideoCodec,
@@ -905,119 +979,208 @@ fn warm_decode_loop(
     latest: Arc<std::sync::Mutex<Option<InternalThumbnailResult>>>,
 ) {
     video_engine::silence_ffmpeg_logs();
-    let mut demuxer = TsDemuxer::new(program_number);
-    // Opened on the first access unit, so an H.264 decoder's reorder depth
-    // is seeded from it (`video_engine::ReorderSeed`), as is every re-open.
-    let mut decoder: Option<video_engine::VideoDecoder> = None;
-    let open_on = |codec: video_codec::VideoCodec, au: &[u8]| {
-        video_engine::VideoDecoder::open_opts(
-            codec,
-            video_engine::DecoderOptions {
-                reorder_seed: video_engine::ReorderSeed::FromAccessUnit(au),
-                ..Default::default()
-            },
-        )
-    };
+    let mut track = WarmTrack::new(codec, program_number);
     // Scaler kept for the source it was built for; rebuilt on a change of
     // size or pixel format.
     let mut scaler = SourceScaler::default();
     let encoder = video_engine::JpegEncoder::new(cfg.quality);
     let mut last_encode: Option<std::time::Instant> = None;
-    // The warm decoder is persistent for the whole flow, but a media-player
-    // playlist switches sources underneath it — a new codec (H.264 ↔ MPEG-2),
-    // or the same codec on a fresh PTS timeline. A single long-lived decoder
-    // fed across that boundary can neither switch codecs nor re-anchor its
-    // reference frames: it wedges on the last frame of the *previous* source
-    // and `latest` then serves that stale JPEG forever (the freeze an operator
-    // sees once the loop passes the first clip — the thumbnail sticks on the
-    // last frame of whichever source last decoded cleanly). Re-open a fresh
-    // decoder on any source boundary and drop `latest`, so the warm path
-    // re-locks on the new source's first keyframe instead of staying frozen.
-    let mut current_codec = codec;
-    let mut last_pts: Option<u64> = None;
 
     while let Ok(msg) = rx.recv() {
         let ts = match msg {
             WarmMsg::Ts(b) => b,
             WarmMsg::Shutdown => break,
         };
-        for frame in demuxer.demux(&ts) {
-            let (frame_codec, au, pts): (video_codec::VideoCodec, Vec<u8>, u64) = match frame {
-                DemuxedFrame::H264 { nalus, pts, .. } => {
-                    (video_codec::VideoCodec::H264, build_annex_b(&nalus), pts)
-                }
-                DemuxedFrame::H265 { nalus, pts, .. } => {
-                    (video_codec::VideoCodec::Hevc, build_annex_b(&nalus), pts)
-                }
-                DemuxedFrame::Mpeg2 { es, pts, .. } => (video_codec::VideoCodec::Mpeg2, es, pts),
-                _ => continue,
-            };
-            if au.is_empty() {
-                continue;
+        let fed = track.feed(&ts, |event| match event {
+            // Drop the cached frame the moment its source is left, not once
+            // a decoder for the next one has opened: until then — and for
+            // good, should the open fail — it would serve the previous
+            // source's last picture, the frozen thumbnail the re-open exists
+            // to prevent.
+            WarmEvent::Left => *latest.lock().unwrap() = None,
+            WarmEvent::Opened => {
+                scaler.clear();
+                last_encode = None;
             }
-            // Re-open a fresh decoder at a source boundary so the persistent
-            // one can't wedge on the previous source, and clear `latest` so the
-            // main loop stops serving the stale frame until the new one decodes.
-            let boundary = is_source_boundary(frame_codec, current_codec, pts, last_pts);
-            last_pts = Some(pts);
-            if decoder.is_none() && !boundary {
-                match open_on(frame_codec, &au) {
-                    Ok(d) => {
-                        decoder = Some(d);
-                        current_codec = frame_codec;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Warm thumbnail decoder: open failed: {e}");
-                        return;
-                    }
-                }
-            } else if boundary {
-                // Drop the cached frame BEFORE attempting the re-open, not
-                // inside its success arm. The frame belongs to the source we
-                // have just left, so it is stale the moment the boundary is
-                // detected — and if the open fails (a codec this build cannot
-                // decode, or transient encoder pressure) the old placement left
-                // it published, serving the previous source's last picture
-                // indefinitely. That is exactly the frozen-thumbnail failure
-                // this re-open exists to prevent, surviving on the error path.
-                *latest.lock().unwrap() = None;
-                match open_on(frame_codec, &au) {
-                    Ok(d) => {
-                        decoder = Some(d);
-                        current_codec = frame_codec;
-                        scaler.clear();
-                        last_encode = None;
-                    }
-                    Err(e) => {
-                        tracing::debug!("Warm thumbnail decoder: reopen failed: {e}");
-                    }
-                }
-            }
-            let Some(decoder) = decoder.as_mut() else {
-                continue;
-            };
-            if decoder.send_packet_with_pts(&au, pts as i64).is_err() {
-                continue;
-            }
-            // A `DecodedFrame` is only valid until the next `receive_frame`, so
-            // republish it (rate-limited) the moment it's decoded — never hold
-            // it across another decode.
-            loop {
-                let f = match decoder.receive_frame() {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
+            // A `DecodedFrame` is only valid until the next `receive_frame`,
+            // so republish it (rate-limited) the moment it's decoded — never
+            // hold it across another decode.
+            WarmEvent::Picture(f) => {
                 let due = last_encode
                     .map(|t| t.elapsed() >= WARM_ENCODE_MIN_GAP)
                     .unwrap_or(true);
                 if due
-                    && let Some(result) = warm_scale_encode(&f, &mut scaler, &encoder, &cfg) {
+                    && let Some(result) = warm_scale_encode(f, &mut scaler, &encoder, &cfg) {
                         *latest.lock().unwrap() = Some(result);
                         last_encode = Some(std::time::Instant::now());
                     }
             }
+        });
+        if let Err(e) = fed {
+            tracing::warn!("Warm thumbnail decoder: open failed: {e}");
+            return;
         }
     }
+}
+
+/// What [`WarmTrack::feed`] tells the thread that publishes its pictures.
+#[cfg(feature = "media-codecs")]
+enum WarmEvent<'a> {
+    /// The track has left the source the published picture is of: withdraw
+    /// it.
+    Left,
+    /// A fresh decoder has opened: its first picture is due at once, on a
+    /// scaler built for it.
+    Opened,
+    /// A decoded picture, valid only for the call.
+    Picture(&'a video_engine::DecodedFrame),
+}
+
+/// The warm decoder's video: a demuxer of its own and one persistent
+/// decoder, fed every access unit to track the live edge.
+///
+/// The decoder is persistent for the whole flow, but a media-player playlist
+/// switches sources underneath it — a new codec (H.264 ↔ MPEG-2), or the
+/// same codec on a fresh PTS timeline. A single long-lived decoder fed
+/// across that boundary can neither switch codecs nor re-anchor its
+/// reference frames: it wedges on the last frame of the *previous* source
+/// and the published frame then stays that stale JPEG forever (the freeze an
+/// operator sees once the loop passes the first clip — the thumbnail sticks
+/// on the last frame of whichever source last decoded cleanly). A fresh
+/// decoder is opened on any such boundary ([`is_source_boundary`]) and the
+/// published frame dropped, so the warm path re-locks on the new source
+/// instead of staying frozen.
+///
+/// A stream discontinuity (an input switch, or a PMT version change the
+/// source makes) is such a boundary too, and the PTS need not show it: the
+/// inputs whose timestamps a flow regenerates on its master clock (a TS
+/// input's default) keep close to one timeline across a switch. The decoder
+/// is dropped there and the next one opened on the new source's first
+/// anchor, which the ring waits for alike ([`takes_after_discontinuity`],
+/// its 10 s give-up included). Decoded on across it, the new source's
+/// pictures before that anchor referenced the old source's, and the
+/// published frame, which the main loop prefers to the ring, was garbled
+/// until the anchor, while the ring, cleared at the discontinuity, rightly
+/// had nothing (edge#212).
+#[cfg(feature = "media-codecs")]
+struct WarmTrack {
+    demuxer: TsDemuxer,
+    /// Opened on the first access unit, so an H.264 decoder's reorder depth
+    /// is seeded from it (`video_engine::ReorderSeed`), as is every
+    /// re-open. `None` while a stream discontinuity's wait runs.
+    decoder: Option<video_engine::VideoDecoder>,
+    current_codec: video_codec::VideoCodec,
+    last_pts: Option<u64>,
+    /// Set at a stream discontinuity, to when it came: the decoder was
+    /// dropped, and access units are dropped until the new source's first
+    /// anchor, where the next one opens.
+    awaiting_anchor: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "media-codecs")]
+impl WarmTrack {
+    fn new(codec: video_codec::VideoCodec, program_number: Option<u16>) -> Self {
+        Self {
+            demuxer: TsDemuxer::new(program_number),
+            decoder: None,
+            current_codec: codec,
+            last_pts: None,
+            awaiting_anchor: None,
+        }
+    }
+
+    /// Demux `ts` and decode its video, telling `on` what happened. `Err`:
+    /// no decoder could be opened on the stream's first access unit, and the
+    /// warm path ends.
+    fn feed(&mut self, ts: &[u8], mut on: impl FnMut(WarmEvent<'_>)) -> Result<(), String> {
+        for frame in self.demuxer.demux(ts) {
+            if matches!(frame, DemuxedFrame::Discontinuity) {
+                self.decoder = None;
+                self.last_pts = None;
+                self.awaiting_anchor = Some(std::time::Instant::now());
+                on(WarmEvent::Left);
+                continue;
+            }
+            let Some(au) = VideoAccessUnit::from_frame(frame, self.awaiting_anchor.is_some()) else {
+                continue;
+            };
+            if au.data.is_empty() {
+                continue;
+            }
+            if let Some(since) = self.awaiting_anchor {
+                if !takes_after_discontinuity(&mut self.awaiting_anchor, au.starts, au.anchor) {
+                    continue;
+                }
+                match open_warm_decoder(au.codec, &au.data) {
+                    Ok(d) => {
+                        self.decoder = Some(d);
+                        self.current_codec = au.codec;
+                        on(WarmEvent::Opened);
+                    }
+                    Err(e) => {
+                        // The next anchor tries again.
+                        tracing::debug!(
+                            "Warm thumbnail decoder: reopen after a discontinuity failed: {e}"
+                        );
+                        self.awaiting_anchor = Some(since);
+                        continue;
+                    }
+                }
+                self.last_pts = Some(au.pts);
+            } else {
+                // Re-open a fresh decoder at a source boundary so the
+                // persistent one can't wedge on the previous source, and
+                // withdraw the published frame so the main loop stops
+                // serving the stale one until the new one decodes.
+                let boundary = is_source_boundary(au.codec, self.current_codec, au.pts, self.last_pts);
+                self.last_pts = Some(au.pts);
+                if self.decoder.is_none() && !boundary {
+                    let d = open_warm_decoder(au.codec, &au.data).map_err(|e| e.to_string())?;
+                    self.decoder = Some(d);
+                    self.current_codec = au.codec;
+                    on(WarmEvent::Opened);
+                } else if boundary {
+                    on(WarmEvent::Left);
+                    match open_warm_decoder(au.codec, &au.data) {
+                        Ok(d) => {
+                            self.decoder = Some(d);
+                            self.current_codec = au.codec;
+                            on(WarmEvent::Opened);
+                        }
+                        Err(e) => {
+                            tracing::debug!("Warm thumbnail decoder: reopen failed: {e}");
+                        }
+                    }
+                }
+            }
+            let Some(decoder) = self.decoder.as_mut() else {
+                continue;
+            };
+            if decoder.send_packet_with_pts(&au.data, au.pts as i64).is_err() {
+                continue;
+            }
+            while let Ok(f) = decoder.receive_frame() {
+                on(WarmEvent::Picture(&f));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A decoder for the warm path opened on `au`, so an H.264 decoder's
+/// reorder depth is seeded from it (`video_engine::ReorderSeed`).
+#[cfg(feature = "media-codecs")]
+fn open_warm_decoder(
+    codec: video_codec::VideoCodec,
+    au: &[u8],
+) -> Result<video_engine::VideoDecoder, video_codec::VideoError> {
+    video_engine::VideoDecoder::open_opts(
+        codec,
+        video_engine::DecoderOptions {
+            reorder_seed: video_engine::ReorderSeed::FromAccessUnit(au),
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(feature = "media-codecs")]
@@ -1179,7 +1342,7 @@ struct LiveState {
     codec: Option<video_codec::VideoCodec>,
     /// Set at a stream discontinuity (an input switch), to when it came:
     /// the ring was cleared, and access units are dropped until the new
-    /// source's first anchor ([`Self::takes`]).
+    /// source's first anchor ([`takes_after_discontinuity`]).
     awaiting_anchor: Option<std::time::Instant>,
 }
 
@@ -1199,6 +1362,12 @@ impl LiveState {
         !self.frames.is_empty()
     }
 
+    /// Whether a stream discontinuity's wait for the new source's first
+    /// anchor runs, the ring cleared at it.
+    fn awaits_anchor(&self) -> bool {
+        self.awaiting_anchor.is_some()
+    }
+
     /// The resolved video codec, once the demuxer has classified the stream.
     /// Used to open a warm decoder on escalation.
     fn codec(&self) -> Option<video_codec::VideoCodec> {
@@ -1208,138 +1377,28 @@ impl LiveState {
     fn ingest(&mut self, ts_payload: &[u8]) {
         let demuxed = self.demuxer.demux(ts_payload);
         for frame in demuxed {
-            match frame {
-                DemuxedFrame::H264 {
-                    nalus,
-                    pts,
-                    is_keyframe,
-                    ..
-                } => {
-                    self.codec = Some(video_codec::VideoCodec::H264);
-                    // Classify two-tiered: codec-defined IDR (NAL 5) is
-                    // a clean random-access point. SPS (NAL 7) is only a
-                    // hint — some broadcast encoders re-emit SPS mid-GOP
-                    // every few seconds, so picking an SPS-only AU as
-                    // anchor mis-decodes the stream. The snapshotter
-                    // prefers IDR; ParamSet is the open-GOP fallback.
-                    let has_sps = nalus.iter().any(|n| h264_nal_type(n) == 7);
-                    let anchor = if is_keyframe {
-                        AnchorKind::Idr
-                    } else if has_sps {
-                        AnchorKind::ParamSet
-                    } else {
-                        AnchorKind::None
-                    };
-                    // Where an IDR-less source can be started on, with its
-                    // SPS: an intra picture (an open GOP's, behind a
-                    // recovery point or not), or a gradual-refresh recovery
-                    // point (an intra-refresh encoder's, on a P picture).
-                    // `ParamSet` anchors that end a wait after a switch,
-                    // where an SPS re-sent on any other picture does not.
-                    let starts = anchor == AnchorKind::Idr
-                        || (anchor == AnchorKind::ParamSet
-                            && self.awaiting_anchor.is_some()
-                            && (crate::engine::cmaf::nalu::h264_first_picture_is_intra(&nalus)
-                                || crate::engine::cmaf::nalu::h264_is_gradual_refresh(&nalus)));
-                    if self.takes(starts, anchor) {
-                        let annex_b = build_annex_b(&nalus);
-                        self.push_frame(annex_b, pts, anchor);
-                    }
-                }
-                DemuxedFrame::H265 {
-                    nalus,
-                    pts,
-                    is_keyframe,
-                    ..
-                } => {
-                    self.codec = Some(video_codec::VideoCodec::Hevc);
-                    // VPS (32) / SPS (33) / PPS (34) at GOP boundary —
-                    // same two-tier logic as H.264. Prefer codec-defined
-                    // IDR_W_RADL / IDR_N_LP / CRA_NUT (NAL 19/20/21,
-                    // already folded into `is_keyframe`); fall back to
-                    // a parameter-set-bearing AU only when no IDR has
-                    // been seen.
-                    let has_param_set =
-                        nalus.iter().any(|n| matches!(h265_nal_type(n), 32..=34));
-                    let anchor = if is_keyframe {
-                        AnchorKind::Idr
-                    } else if has_param_set {
-                        AnchorKind::ParamSet
-                    } else {
-                        AnchorKind::None
-                    };
-                    if self.takes(anchor == AnchorKind::Idr, anchor) {
-                        let annex_b = build_annex_b(&nalus);
-                        self.push_frame(annex_b, pts, anchor);
-                    }
-                }
-                DemuxedFrame::Mpeg2 {
-                    es,
-                    pts,
-                    is_keyframe,
-                    ..
-                } => {
-                    self.codec = Some(video_codec::VideoCodec::Mpeg2);
-                    let anchor = mpeg2_anchor(&es, is_keyframe);
-                    if self.takes(anchor == AnchorKind::Idr, anchor) {
-                        self.push_frame(es, pts, anchor);
-                    }
-                }
-                // Audio variants are not consumed for thumbnails — drop them.
-                DemuxedFrame::Opus { .. }
-                | DemuxedFrame::Aac { .. }
-                | DemuxedFrame::OtherAudio { .. } => {}
-                // A stream discontinuity (an input switch): nothing before
-                // it decodes with anything after it. The ring held the old
-                // source's last anchor and the new source's pictures after
-                // it, and a capture anchored there decoded the new source's
-                // pictures against the old one's references — a garbled
-                // thumbnail until the new source's first anchor aged the
-                // old one out (edge#212). The ring starts again, from the
-                // new source's first anchor.
-                DemuxedFrame::Discontinuity => {
-                    self.frames.clear();
-                    self.frames_bytes = 0;
-                    self.awaiting_anchor = Some(std::time::Instant::now());
-                }
-                DemuxedFrame::Scte35(_) => {}
+            // A stream discontinuity (an input switch): nothing before it
+            // decodes with anything after it. The ring held the old source's
+            // last anchor and the new source's pictures after it, and a
+            // capture anchored there decoded the new source's pictures
+            // against the old one's references — a garbled thumbnail until
+            // the new source's first anchor aged the old one out (edge#212).
+            // The ring starts again, from the new source's first anchor.
+            if matches!(frame, DemuxedFrame::Discontinuity) {
+                self.frames.clear();
+                self.frames_bytes = 0;
+                self.awaiting_anchor = Some(std::time::Instant::now());
+                continue;
+            }
+            // Audio and SCTE-35 are not consumed for thumbnails.
+            let Some(au) = VideoAccessUnit::from_frame(frame, self.awaiting_anchor.is_some()) else {
+                continue;
+            };
+            self.codec = Some(au.codec);
+            if takes_after_discontinuity(&mut self.awaiting_anchor, au.starts, au.anchor) {
+                self.push_frame(au.data, au.pts, au.anchor);
             }
         }
-    }
-
-    /// Whether an access unit of `anchor` kind goes into the ring: always,
-    /// but while a stream discontinuity has the ring waiting for the new
-    /// source's first anchor, only one a decoder can start on (`starts`),
-    /// which ends the wait: an IDR / IRAP / MPEG-2 I picture with its
-    /// sequence header, or, from an IDR-less H.264 source, an intra picture
-    /// or a gradual-refresh recovery point carrying its SPS. An SPS re-sent
-    /// on any other picture, which some broadcast encoders do mid-GOP, does
-    /// not: a capture anchored there decodes P pictures from nothing.
-    ///
-    /// Once the wait has run [`SWITCH_ANCHOR_WAIT`], any anchor ends it, an
-    /// access unit carrying parameter sets included — as the ring takes a
-    /// source at its start, before any wait. A source that sends no point to
-    /// start on after its first — an HEVC intra-refresh encoder, or an H.264
-    /// one sending no recovery-point messages — used to keep the ring empty
-    /// until the next switch, and with a thumbnail already published this
-    /// session an empty ring skips the tick with no alarm and no warm
-    /// decoder, so the old source's picture stayed up for good (edge#212).
-    fn takes(&mut self, starts: bool, anchor: AnchorKind) -> bool {
-        let Some(since) = self.awaiting_anchor else {
-            return true;
-        };
-        if !starts {
-            if anchor == AnchorKind::None || since.elapsed() < SWITCH_ANCHOR_WAIT {
-                return false;
-            }
-            tracing::debug!(
-                "Thumbnail: no random-access point {} s after a stream discontinuity; \
-                 anchoring on an access unit carrying parameter sets",
-                SWITCH_ANCHOR_WAIT.as_secs()
-            );
-        }
-        self.awaiting_anchor = None;
-        true
     }
 
     fn push_frame(&mut self, annex_b: Vec<u8>, pts: u64, anchor: AnchorKind) {
@@ -1434,6 +1493,164 @@ impl LiveState {
             jpeg: result.jpeg,
             luminance: result.luminance,
         })
+    }
+}
+
+/// Whether an access unit of `anchor` kind goes in: always, but while a
+/// stream discontinuity has a thumbnail path waiting for the new source's
+/// first anchor (`awaiting_anchor`, set to when it came), only one a
+/// decoder can start on (`starts`), which ends the wait: an IDR / IRAP /
+/// MPEG-2 I picture with its sequence header, or, from an IDR-less H.264
+/// source, an intra picture or a gradual-refresh recovery point carrying
+/// its SPS. An SPS re-sent on any other picture, which some broadcast
+/// encoders do mid-GOP, does not: a decoder started there decodes P
+/// pictures from nothing. The ring ([`LiveState`]) and the warm decoder
+/// ([`WarmTrack`]) wait alike.
+///
+/// Once the wait has run [`SWITCH_ANCHOR_WAIT`], any anchor ends it, an
+/// access unit carrying parameter sets included — as the ring takes a
+/// source at its start, before any wait. A source that sends no point to
+/// start on after its first — an HEVC intra-refresh encoder, or an H.264
+/// one sending no recovery-point messages — used to keep the ring empty
+/// until the next switch, and with a thumbnail already published this
+/// session an empty ring skips the tick with no alarm and no warm decoder,
+/// so the old source's picture stayed up for good (edge#212).
+#[cfg(feature = "media-codecs")]
+fn takes_after_discontinuity(
+    awaiting_anchor: &mut Option<std::time::Instant>,
+    starts: bool,
+    anchor: AnchorKind,
+) -> bool {
+    let Some(since) = *awaiting_anchor else {
+        return true;
+    };
+    if !starts {
+        if anchor == AnchorKind::None || since.elapsed() < SWITCH_ANCHOR_WAIT {
+            return false;
+        }
+        tracing::debug!(
+            "Thumbnail: no random-access point {} s after a stream discontinuity; \
+             anchoring on an access unit carrying parameter sets",
+            SWITCH_ANCHOR_WAIT.as_secs()
+        );
+    }
+    *awaiting_anchor = None;
+    true
+}
+
+/// A demuxed video access unit as the thumbnail paths take it.
+#[cfg(feature = "media-codecs")]
+struct VideoAccessUnit {
+    codec: video_codec::VideoCodec,
+    /// The access unit ready to feed a decoder: Annex B NAL units, or the
+    /// MPEG-2 elementary stream as it came.
+    data: Vec<u8>,
+    /// Presentation timestamp from the source PES (90 kHz ticks).
+    pts: u64,
+    anchor: AnchorKind,
+    /// A decoder can start on it after a stream discontinuity
+    /// ([`takes_after_discontinuity`]). Read only while such a wait runs,
+    /// and `false` outside one for an H.264 picture that is no IDR.
+    starts: bool,
+}
+
+#[cfg(feature = "media-codecs")]
+impl VideoAccessUnit {
+    /// `frame`'s video access unit, or `None` for a frame that is not one.
+    /// `waiting`: a stream discontinuity's wait runs, so whether a decoder
+    /// can start on it is asked — of an H.264 picture that is no IDR, a
+    /// scan of its NAL units.
+    fn from_frame(frame: DemuxedFrame, waiting: bool) -> Option<Self> {
+        match frame {
+            DemuxedFrame::H264 {
+                nalus,
+                pts,
+                is_keyframe,
+                ..
+            } => {
+                // Classify two-tiered: codec-defined IDR (NAL 5) is a clean
+                // random-access point. SPS (NAL 7) is only a hint — some
+                // broadcast encoders re-emit SPS mid-GOP every few seconds,
+                // so picking an SPS-only AU as anchor mis-decodes the
+                // stream. The snapshotter prefers IDR; ParamSet is the
+                // open-GOP fallback.
+                let has_sps = nalus.iter().any(|n| h264_nal_type(n) == 7);
+                let anchor = if is_keyframe {
+                    AnchorKind::Idr
+                } else if has_sps {
+                    AnchorKind::ParamSet
+                } else {
+                    AnchorKind::None
+                };
+                // Where an IDR-less source can be started on, with its SPS:
+                // an intra picture (an open GOP's, behind a recovery point
+                // or not), or a gradual-refresh recovery point (an
+                // intra-refresh encoder's, on a P picture). `ParamSet`
+                // anchors that end a wait after a switch, where an SPS
+                // re-sent on any other picture does not.
+                let starts = anchor == AnchorKind::Idr
+                    || (anchor == AnchorKind::ParamSet
+                        && waiting
+                        && (crate::engine::cmaf::nalu::h264_first_picture_is_intra(&nalus)
+                            || crate::engine::cmaf::nalu::h264_is_gradual_refresh(&nalus)));
+                Some(Self {
+                    codec: video_codec::VideoCodec::H264,
+                    data: build_annex_b(&nalus),
+                    pts,
+                    anchor,
+                    starts,
+                })
+            }
+            DemuxedFrame::H265 {
+                nalus,
+                pts,
+                is_keyframe,
+                ..
+            } => {
+                // VPS (32) / SPS (33) / PPS (34) at GOP boundary — same
+                // two-tier logic as H.264. Prefer codec-defined IDR_W_RADL /
+                // IDR_N_LP / CRA_NUT (NAL 19/20/21, already folded into
+                // `is_keyframe`); fall back to a parameter-set-bearing AU
+                // only when no IDR has been seen.
+                let has_param_set = nalus.iter().any(|n| matches!(h265_nal_type(n), 32..=34));
+                let anchor = if is_keyframe {
+                    AnchorKind::Idr
+                } else if has_param_set {
+                    AnchorKind::ParamSet
+                } else {
+                    AnchorKind::None
+                };
+                Some(Self {
+                    codec: video_codec::VideoCodec::Hevc,
+                    data: build_annex_b(&nalus),
+                    pts,
+                    anchor,
+                    starts: anchor == AnchorKind::Idr,
+                })
+            }
+            DemuxedFrame::Mpeg2 {
+                es,
+                pts,
+                is_keyframe,
+                ..
+            } => {
+                let anchor = mpeg2_anchor(&es, is_keyframe);
+                Some(Self {
+                    codec: video_codec::VideoCodec::Mpeg2,
+                    data: es,
+                    pts,
+                    anchor,
+                    starts: anchor == AnchorKind::Idr,
+                })
+            }
+            // Audio, a stream discontinuity (the caller's) and SCTE-35 are
+            // no video access unit.
+            DemuxedFrame::Opus { .. }
+            | DemuxedFrame::Aac { .. }
+            | DemuxedFrame::OtherAudio { .. }
+            | DemuxedFrame::Discontinuity
+            | DemuxedFrame::Scte35(_) => None,
+        }
     }
 }
 
@@ -2200,6 +2417,217 @@ mod tests {
         );
     }
 
+    /// The vendored MPEG-2 stream (`mpeg2_176x144_25p_40f.m2v`: an I picture
+    /// every twelve, P pictures between) cut into access units, a sequence
+    /// and GOP header going with the picture after them, as a muxer sends
+    /// them.
+    fn mpeg2_access_units() -> Vec<&'static [u8]> {
+        let m2v: &'static [u8] = include_bytes!("testdata/mpeg2_176x144_25p_40f.m2v");
+        let mut starts = vec![0];
+        let mut has_picture = false;
+        for i in 0..m2v.len() - 3 {
+            if m2v[i..i + 3] != [0, 0, 1] || !matches!(m2v[i + 3], 0xB3 | 0xB8 | 0x00) {
+                continue;
+            }
+            if has_picture {
+                starts.push(i);
+                has_picture = false;
+            }
+            has_picture |= m2v[i + 3] == 0x00;
+        }
+        starts.push(m2v.len());
+        let aus: Vec<&[u8]> = starts.windows(2).map(|w| &m2v[w[0]..w[1]]).collect();
+        assert_eq!(aus.len(), 40);
+        for (n, au) in aus.iter().enumerate() {
+            let anchor = mpeg2_anchor(au, crate::engine::ts_demux::mpeg2_au_is_keyframe(au));
+            let want = if n % 12 == 0 { AnchorKind::Idr } else { AnchorKind::None };
+            assert_eq!(anchor, want, "access unit {n}");
+        }
+        aus
+    }
+
+    /// One MPEG-2 program's TS (video on PID 0x200), each access unit a PES
+    /// of its own at `(slot, au)`'s PTS, 900 000 + slot × 3 600: a flow's
+    /// timeline that a switch does not break, as the master clock keeps it.
+    struct Mpeg2Ts {
+        cc: u8,
+    }
+
+    impl Mpeg2Ts {
+        fn pts(slot: u64) -> u64 {
+            900_000 + slot * 3_600
+        }
+
+        /// The PAT and the PMT at `version`; a new version is a switch.
+        fn psi(version: u8) -> Vec<u8> {
+            use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
+            let mut ts = if version == 0 { pat_packet(&[(1, 0x100)], 0, 0).to_vec() } else { Vec::new() };
+            let section = pmt_section(1, version, 0x200, &[], &[(0x02, 0x200, &[])]);
+            ts.extend(packetize_sections(0x100, &[&section], version)[0]);
+            ts
+        }
+
+        fn pictures(&mut self, pictures: &[(u64, &[u8])]) -> Vec<u8> {
+            let mut ts = Vec::new();
+            for (slot, au) in pictures {
+                ts.extend(crate::engine::ts_test_fixtures::pes_packets(0x200, 0xE0, au, Self::pts(*slot), &mut self.cc));
+            }
+            ts
+        }
+    }
+
+    /// What [`WarmTrack::feed`] told its caller, the pictures by PTS.
+    #[derive(Debug, PartialEq)]
+    enum Warm {
+        Left,
+        Opened,
+        Picture(i64),
+    }
+
+    fn warm_feed(track: &mut WarmTrack, ts: &[u8]) -> Vec<Warm> {
+        let mut seen = Vec::new();
+        track
+            .feed(ts, |event| {
+                seen.push(match event {
+                    WarmEvent::Left => Warm::Left,
+                    WarmEvent::Opened => Warm::Opened,
+                    WarmEvent::Picture(f) => Warm::Picture(f.pts().expect("a picture's PTS")),
+                })
+            })
+            .expect("the decoder opens");
+        seen
+    }
+
+    /// The old source's twelve pictures (a GOP of the stream) into a fresh
+    /// warm track; what came out of it.
+    fn warm_track_on_the_old_source(aus: &[&'static [u8]], ts: &mut Mpeg2Ts) -> (WarmTrack, Vec<Warm>) {
+        let mut track = WarmTrack::new(video_codec::VideoCodec::Mpeg2, None);
+        let mut feed = Mpeg2Ts::psi(0);
+        let old: Vec<(u64, &[u8])> = (0..12).map(|n| (n as u64, aus[n])).collect();
+        feed.extend(ts.pictures(&old));
+        let seen = warm_feed(&mut track, &feed);
+        (track, seen)
+    }
+
+    /// The warm decoder at an input switch to a source caught mid-GOP, on a
+    /// timeline the switch does not break (the flow's master clock): its
+    /// published frame is withdrawn at the discontinuity, nothing is decoded
+    /// until the new source's first anchor, and a fresh decoder opened there
+    /// publishes the new source from it. The decoder used to run on across
+    /// the switch — the PTS showed no boundary — decoding the new source's
+    /// P pictures against the old source's references, and its garbled
+    /// pictures were published (preferred to the ring, which a switch
+    /// clears) until the new source's first I picture (edge#212).
+    #[test]
+    fn the_warm_decoder_starts_again_at_a_discontinuity_on_the_new_anchor() {
+        video_engine::silence_ffmpeg_logs();
+        let aus = mpeg2_access_units();
+        let mut ts = Mpeg2Ts { cc: 0 };
+        let (mut track, seen) = warm_track_on_the_old_source(&aus, &mut ts);
+        assert_eq!(seen.first(), Some(&Warm::Opened), "{seen:?}");
+        assert!(seen.len() > 5, "the old source decodes: {seen:?}");
+
+        // The switch, and the new source's P pictures ahead of its next I
+        // picture (the stream's 18th to 23rd), on the clock's next slots.
+        let mut feed = Mpeg2Ts::psi(1);
+        let before: Vec<(u64, &[u8])> = (18..24).map(|n| (n as u64 - 6, aus[n])).collect();
+        feed.extend(ts.pictures(&before));
+        let seen = warm_feed(&mut track, &feed);
+        let left = seen.iter().position(|s| *s == Warm::Left).expect("the published frame withdrawn");
+        assert_eq!(left, seen.len() - 1, "nothing decoded after the switch: {seen:?}");
+        assert!(
+            seen[..left].iter().all(|s| matches!(s, Warm::Picture(p) if *p < Mpeg2Ts::pts(12) as i64)),
+            "the old source's last pictures alone before it: {seen:?}"
+        );
+
+        // The new source's I picture with its sequence header, and on. The
+        // last one waits in the demuxer for the next PES start.
+        let from: Vec<(u64, &[u8])> = (24..31).map(|n| (n as u64 - 6, aus[n])).collect();
+        let seen = warm_feed(&mut track, &ts.pictures(&from));
+        assert_eq!(seen.first(), Some(&Warm::Opened), "{seen:?}");
+        let pictures: Vec<i64> = seen[1..]
+            .iter()
+            .map(|s| match s {
+                Warm::Picture(p) => *p,
+                other => panic!("{other:?} in {seen:?}"),
+            })
+            .collect();
+        let want: Vec<i64> = (18..24).map(|slot| Mpeg2Ts::pts(slot) as i64).collect();
+        // A single-threaded MPEG-2 decoder holds one picture back.
+        assert_eq!(pictures, &want[..want.len() - 1], "the new source, from its I picture");
+    }
+
+    /// The warm decoder's wait after a switch ends as the ring's does
+    /// ([`takes_after_discontinuity`]): within [`SWITCH_ANCHOR_WAIT`] an
+    /// access unit carrying parameter sets that is no anchor (an MPEG-2 P
+    /// picture behind a sequence header) does not end it; past it, it does,
+    /// and an access unit without them still does not.
+    #[test]
+    fn the_warm_decoders_wait_after_a_switch_gives_up_on_its_limit() {
+        video_engine::silence_ffmpeg_logs();
+        let aus = mpeg2_access_units();
+        let mut ts = Mpeg2Ts { cc: 0 };
+        let (mut track, _) = warm_track_on_the_old_source(&aus, &mut ts);
+        // The sequence header and its extension, ahead of the GOP header.
+        let gop = aus[0].windows(4).position(|w| w == [0, 0, 1, 0xB8]).unwrap();
+        let with_sets: Vec<u8> = [&aus[0][..gop], aus[18]].concat();
+        assert_eq!(
+            mpeg2_anchor(&with_sets, crate::engine::ts_demux::mpeg2_au_is_keyframe(&with_sets)),
+            AnchorKind::ParamSet
+        );
+
+        let mut feed = Mpeg2Ts::psi(1);
+        feed.extend(ts.pictures(&[(12, &with_sets), (13, aus[19])]));
+        let seen = warm_feed(&mut track, &feed);
+        assert_eq!(seen.last(), Some(&Warm::Left), "within the wait: {seen:?}");
+
+        track.awaiting_anchor = track.awaiting_anchor.map(|since| since - SWITCH_ANCHOR_WAIT);
+        let seen = warm_feed(&mut track, &ts.pictures(&[(14, aus[20])]));
+        assert!(seen.is_empty(), "no sets: {seen:?}");
+        let seen = warm_feed(&mut track, &ts.pictures(&[(15, &with_sets), (16, aus[22])]));
+        assert_eq!(seen.first(), Some(&Warm::Opened), "the sets past the limit: {seen:?}");
+        assert!(track.awaiting_anchor.is_none());
+    }
+
+    /// The warm decoder thread at an input switch: the frame it publishes is
+    /// withdrawn at the discontinuity, so the main loop serves nothing of a
+    /// source it has left, and the new source's first anchor is published
+    /// at once.
+    #[test]
+    fn the_warm_decoder_thread_withdraws_its_frame_at_a_discontinuity() {
+        let wait_for = |warm: &WarmDecoder, published: bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while warm.latest().is_some() != published {
+                assert!(std::time::Instant::now() < deadline, "published = {published} not reached");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let aus = mpeg2_access_units();
+        let mut ts = Mpeg2Ts { cc: 0 };
+        let cfg = video_codec::ThumbnailConfig {
+            width: THUMBNAIL_WIDTH,
+            height: THUMBNAIL_HEIGHT,
+            quality: 5,
+        };
+        let warm = WarmDecoder::spawn(video_codec::VideoCodec::Mpeg2, None, cfg);
+        let mut feed = Mpeg2Ts::psi(0);
+        let old: Vec<(u64, &[u8])> = (0..12).map(|n| (n as u64, aus[n])).collect();
+        feed.extend(ts.pictures(&old));
+        warm.feed(Bytes::from(feed));
+        wait_for(&warm, true);
+
+        let mut feed = Mpeg2Ts::psi(1);
+        let before: Vec<(u64, &[u8])> = (18..24).map(|n| (n as u64 - 6, aus[n])).collect();
+        feed.extend(ts.pictures(&before));
+        warm.feed(Bytes::from(feed));
+        wait_for(&warm, false);
+
+        let from: Vec<(u64, &[u8])> = (24..31).map(|n| (n as u64 - 6, aus[n])).collect();
+        warm.feed(Bytes::from(ts.pictures(&from)));
+        wait_for(&warm, true);
+        warm.shutdown();
+    }
+
     /// An input switch starts the ring again: until the new source's first
     /// anchor there is nothing to capture, and then the capture starts
     /// there. The ring used to keep the old source's last IDR, and a capture
@@ -2376,6 +2804,98 @@ mod tests {
             let pts: Vec<i64> = packets.iter().map(|p| p.1).collect();
             assert_eq!(pts, [5_021_600, 5_025_200], "0x{stream_type:02X}: from the sets past the limit");
         }
+    }
+
+    /// A switch to an input whose video the demuxer yields nothing of (here
+    /// audio alone; JPEG 2000 or JPEG XS video alike): the ring, cleared at
+    /// the discontinuity, waits for good and every tick skips, so the last
+    /// thumbnail, the previous input's, stays up. Once it has stayed up the
+    /// freeze window it is flagged `frozen`, its reason in `last_error`,
+    /// counted once, and the next picture clears both. It stayed up with no
+    /// alarm and no error for as long as that input was on air (edge#212);
+    /// before the wait the ring kept the old pictures, and their identical
+    /// captures raised `frozen`.
+    #[test]
+    fn a_thumbnail_a_switch_leaves_up_is_flagged_frozen_after_the_freeze_window() {
+        use crate::engine::ts_test_fixtures::{
+            packetize_sections, pat_packet, pes_packets, pmt_section, sine_aac_lc_frames,
+        };
+        let mut idr = vec![0, 0, 0, 1, 0x65];
+        idr.resize(300, 0xA1);
+        let mut state = LiveState::new(None);
+        let mut cc = 0;
+        let mut ts = pat_packet(&[(1, 0x100)], 0, 0).to_vec();
+        let video = pmt_section(1, 0, 0x200, &[], &[(0x1B, 0x200, &[])]);
+        ts.extend(packetize_sections(0x100, &[&video], 0)[0]);
+        ts.extend(pes_packets(0x200, 0xE0, &idr, 900_000, &mut cc));
+        ts.extend(pes_packets(0x200, 0xE0, &idr, 903_600, &mut cc));
+        state.ingest(&ts);
+        assert!(state.has_data() && !state.awaits_anchor(), "the old input's pictures");
+
+        // The switch: the new input's PMT names its audio alone.
+        let audio = pmt_section(1, 1, 0x201, &[], &[(0x0F, 0x201, &[])]);
+        let mut ts = packetize_sections(0x100, &[&audio], 1)[0].to_vec();
+        let mut audio_cc = 0;
+        for (i, frame) in sine_aac_lc_frames().iter().take(8).enumerate() {
+            ts.extend(pes_packets(0x201, 0xC0, frame, 5_000_000 + i as u64 * 1_920, &mut audio_cc));
+        }
+        state.ingest(&ts);
+        assert!(state.awaits_anchor(), "the wait runs");
+        assert_eq!(capture_gate(false, state.has_data(), false), CaptureGate::Skip);
+
+        let stats = ThumbnailAccumulator::new();
+        stats.store(Bytes::from_static(b"the old input's picture"));
+        let captured = std::time::Instant::now();
+        let window = Duration::from_secs(FREEZE_WINDOW_SECS);
+        let mut flagged = None;
+        let mut tick = |up_for: Duration| {
+            flag_stale_after_discontinuity(&stats, state.awaits_anchor(), Some(captured), captured + up_for, &mut flagged)
+        };
+        tick(window - Duration::from_secs(1));
+        assert_eq!(stats.current_alarm(), None, "within the freeze window");
+        assert_eq!(stats.snapshot().capture_errors, 0);
+        tick(window);
+        assert_eq!(stats.current_alarm().as_deref(), Some("frozen"), "up for the freeze window");
+        assert_eq!(stats.snapshot().last_error.as_deref(), Some(STALE_AFTER_DISCONTINUITY));
+        tick(window * 2);
+        assert_eq!(stats.current_alarm().as_deref(), Some("frozen"));
+        assert_eq!(stats.snapshot().capture_errors, 1, "once a picture left up");
+
+        let timing = resolve_thumbnail_timing(None);
+        let (mut last_sample, mut last_frozen) = (Some(captured), false);
+        let next = InternalThumbnailResult {
+            jpeg: Bytes::from_static(b"the new input's picture"),
+            luminance: 100.0,
+        };
+        process_capture(&stats, &timing, &next, captured + window * 2, &mut last_sample, &mut last_frozen);
+        assert_eq!(stats.current_alarm(), None, "the next picture clears the alarm");
+        assert_eq!(stats.snapshot().last_error, None, "and the reason");
+    }
+
+    /// What the flag leaves alone: a tick that skips with no discontinuity's
+    /// wait running, and a generator that has published no thumbnail; and a
+    /// black picture's alarm, which is kept, as a black picture's captures
+    /// keep it, though the reason is given. A picture captured later is
+    /// reported again once it too is left up.
+    #[test]
+    fn the_stale_thumbnail_flag_keeps_to_a_discontinuitys_wait() {
+        let window = Duration::from_secs(FREEZE_WINDOW_SECS);
+        let captured = std::time::Instant::now();
+        let stats = ThumbnailAccumulator::new();
+        let mut flagged = None;
+        flag_stale_after_discontinuity(&stats, false, Some(captured), captured + window * 2, &mut flagged);
+        flag_stale_after_discontinuity(&stats, true, None, captured + window * 2, &mut flagged);
+        assert_eq!(stats.current_alarm(), None);
+        assert_eq!(stats.snapshot().capture_errors, 0);
+
+        stats.set_alarm(Some("black".to_string()));
+        flag_stale_after_discontinuity(&stats, true, Some(captured), captured + window, &mut flagged);
+        assert_eq!(stats.current_alarm().as_deref(), Some("black"), "a black picture stays black");
+        assert_eq!(stats.snapshot().last_error.as_deref(), Some(STALE_AFTER_DISCONTINUITY));
+
+        let later = captured + window;
+        flag_stale_after_discontinuity(&stats, true, Some(later), later + window, &mut flagged);
+        assert_eq!(stats.snapshot().capture_errors, 2, "a later picture left up is reported");
     }
 
     #[test]
