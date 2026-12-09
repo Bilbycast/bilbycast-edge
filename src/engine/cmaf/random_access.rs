@@ -27,10 +27,13 @@
 //! with no random-access point in it.
 //!
 //! Past [`threshold`] a wait is reported, once; the random-access point that
-//! ends a reported wait reports that. An output reports one wait for each run
-//! of a source — from its start, and from each discontinuity — so a source
-//! whose random-access points are a little further apart than the threshold
-//! is reported once, not at every one.
+//! ends a reported wait reports that. After a reported wait has ended, no
+//! other is reported until the source has shown [`REARM_AFTER`] of video in
+//! waits that each ended within the threshold, or a discontinuity — so a
+//! source whose random-access points are a little further apart than the
+//! threshold is reported once, not at every one, while one that recovers and
+//! later loses random access (an encoder switched to periodic intra refresh
+//! under the same connection) is reported again.
 
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,11 @@ const MIN_THRESHOLD: Duration = Duration::from_secs(10);
 
 /// The most one step between two access units counts towards a wait.
 const MAX_STEP: Duration = Duration::from_secs(1);
+
+/// How much video, in waits that each ended within the threshold, turns
+/// reporting back on after a reported wait has ended. A wait past the
+/// threshold meanwhile, reported or not, starts the count again.
+const REARM_AFTER: Duration = Duration::from_secs(300);
 
 /// How long a wait runs before it is reported: three segments, and never
 /// under [`MIN_THRESHOLD`].
@@ -69,9 +77,13 @@ pub(super) enum Change {
 /// One output's wait for a random-access point.
 #[derive(Debug)]
 pub(super) struct RandomAccessWatch {
-    /// A wait may be reported: from the output's start, and again from each
-    /// stream discontinuity, until a reported wait ends.
+    /// A wait may be reported: from the output's start, again from each
+    /// stream discontinuity, and again once [`REARM_AFTER`] of video has
+    /// come in waits within the threshold — until a reported wait ends.
     reportable: bool,
+    /// While no wait may be reported: the video in the waits since the last
+    /// one that ran past the threshold, or since the reported wait ended.
+    within_threshold: Duration,
     /// The wait began at a random-access point the segmenter took, rather
     /// than at the output's start or a discontinuity.
     after_random_access: bool,
@@ -90,6 +102,7 @@ impl RandomAccessWatch {
     pub(super) fn new() -> Self {
         Self {
             reportable: true,
+            within_threshold: Duration::ZERO,
             after_random_access: false,
             last: None,
             waited: Duration::ZERO,
@@ -122,6 +135,20 @@ impl RandomAccessWatch {
         }
     }
 
+    /// A wait of `waited` ended while none may be reported: within the
+    /// threshold it counts towards [`REARM_AFTER`], past it the count starts
+    /// again.
+    fn rearm_after(&mut self, waited: Duration, threshold: Duration) {
+        if waited >= threshold {
+            self.within_threshold = Duration::ZERO;
+            return;
+        }
+        self.within_threshold = self.within_threshold.saturating_add(waited);
+        if self.within_threshold >= REARM_AFTER {
+            self.reportable = true;
+        }
+    }
+
     fn restart(&mut self, after_random_access: bool) {
         self.after_random_access = after_random_access;
         self.waited = Duration::ZERO;
@@ -150,6 +177,9 @@ impl RandomAccessWatch {
             let found = self.reported.then_some(Change::Found { waited: self.waited });
             if found.is_some() {
                 self.reportable = false;
+                self.within_threshold = Duration::ZERO;
+            } else if !self.reportable {
+                self.rearm_after(self.waited, threshold);
             }
             self.restart(true);
             return found;
@@ -274,6 +304,40 @@ mod tests {
         assert!(
             matches!(reports[..], [Change::Missing { .. }, Change::Found { .. }]),
             "{reports:?}",
+        );
+    }
+
+    /// After a reported wait has ended, a source that shows five minutes of
+    /// video with its random-access points within the threshold and then
+    /// loses random access is reported again; a wait past the threshold in
+    /// those five minutes starts them again.
+    #[test]
+    fn a_source_that_recovers_and_loses_random_access_again_is_reported_again() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        assert_eq!(w.access_unit(start, true, false, T), None);
+        // One 12 s GOP: reported, and its end.
+        let reports = feed(&mut w, start, 40, 12_040, Some(12_000));
+        assert!(
+            matches!(reports[..], [Change::Missing { .. }, Change::Found { .. }]),
+            "{reports:?}",
+        );
+        // 298 s of 2 s GOPs, then a 14 s wait: not reported, and it starts
+        // the count again.
+        assert_eq!(feed(&mut w, start, 12_040, 310_040, Some(2_000)), []);
+        assert_eq!(feed(&mut w, start, 310_040, 324_000, None), []);
+        // 10 s of 2 s GOPs and a 12 s wait: still not reported.
+        assert_eq!(feed(&mut w, start, 324_000, 334_040, Some(2_000)), []);
+        assert_eq!(feed(&mut w, start, 334_040, 346_000, None), []);
+        // Five minutes of 2 s GOPs, then none: reported, and its end.
+        assert_eq!(feed(&mut w, start, 346_000, 646_040, Some(2_000)), []);
+        assert_eq!(
+            feed(&mut w, start, 646_040, 658_000, None),
+            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 0 }],
+        );
+        assert_eq!(
+            w.access_unit(after(start, 658_000), true, false, T),
+            Some(Change::Found { waited: Duration::from_secs(12) }),
         );
     }
 

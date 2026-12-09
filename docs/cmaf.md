@@ -314,12 +314,16 @@ whose `segment_open` whether a segment is open that cannot close (the old
 source's after an input switch, or the source's own after its last
 random-access point) or none has started; the random-access point that
 ends a reported wait raises Info `cmaf_random_access_found`. Both are in
-[`events-and-alarms.md`](events-and-alarms.md#cmaf). One wait is reported
-for each run of a source — from the output's start and from each
-discontinuity — so a source whose random-access points are a little further
-apart than the threshold raises the pair once, not at every one. An output
-with `video_encode` is not watched: its segments start on its own encoder's
-IDRs.
+[`events-and-alarms.md`](events-and-alarms.md#cmaf). After a reported wait
+has ended, no other is reported until a discontinuity, or until the source
+has shown five minutes of video in waits that each ended within the
+threshold (a wait past it meanwhile, reported or not, starts the five
+minutes again). So a source whose random-access points are a little further
+apart than the threshold raises the pair once, not at every one, while one
+that recovers and later loses random access — an encoder switched to
+periodic intra refresh under the same connection and PMT, which brings no
+discontinuity — raises it again. An output with `video_encode` is not
+watched: its segments start on its own encoder's IDRs.
 
 ### One media timeline, whatever the source does
 
