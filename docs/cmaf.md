@@ -251,7 +251,8 @@ presenting after it decode from it, and only its leading pictures — decoded
 after it, presented before it — may reference the GOP before. That is stream
 access point type 3 (ISO/IEC 14496-12 Annex I), an HEVC CRA's kind, and it
 is taken exactly as a CRA is: the [parameter-set rule](#every-parameter-set-by-id)
-(it defines each kind it carries), the check for a changed set that opens a
+(the first random-access point of a new coded sequence cuts the table down to
+what that sequence sent), the check for a changed set that opens a
 new [init generation](#init-generations), the segment it may start (at or
 past the target, or at once on a rotation), and its sample's sync flag
 (`first_sample_flags` 0x02000000 when it opens the fragment). A count above 0
@@ -697,8 +698,10 @@ So the parameter sets are re-checked **on every IDR** — on every
 [random-access point](#random-access-points), an HEVC IRAP or an H.264
 recovery point of count 0 included (only there: that is where new sets take
 effect, and a source that re-sends a differing PPS between them must not
-rotate on every frame). When the source has sent a set the track does not
-hold — a new id, or an id whose bytes differ:
+rotate on every frame). When the source has sent, by that random-access
+point, a set the track does not hold — a new id, or an id whose bytes differ
+(an id first sent between random-access points counts at the next one, since
+the table keeps it; see [Every parameter set, by id](#every-parameter-set-by-id)):
 
 - The segment open at that IDR is **cut first**, whatever the elapsed time
   says, so no segment ever carries samples from both sides of the change. A
@@ -753,12 +756,32 @@ the whole datagram had been demuxed, so the sets it held could belong to a
 picture later in the batch than the one being handled; the table is now fed
 one access unit at a time, before that access unit is checked or segmented.
 
-The table (`engine/cmaf/param_sets.rs`) follows one rule: **a random-access
-access unit defines each kind of parameter set it carries** — one a segment
-can start on, as [Random-access points](#random-access-points) says. After it, that
-kind holds exactly the sets the access unit carried (the last of an id within
-it winning); kinds it does not carry are left as they were. Any other access
-unit merges its sets in by id. So:
+The table (`engine/cmaf/param_sets.rs`) follows one rule, the **sequence
+epoch**: an id leaves only where the source starts a new coded sequence, or
+where the table starts again.
+
+- **Every access unit merges its sets in by id**, a random-access point or
+  not, the last of an id winning. A set replaced under its id with new bytes
+  always wins, and a random-access point's own sets — the latest in decode
+  order — win over what was sent before it.
+- **An access unit carrying an SPS or VPS the table does not hold byte for
+  byte** — a new id, or other bytes under a held one — starts a new coded
+  sequence, a random-access point or not, and from there the table records
+  which ids of each kind arrive.
+- **At the first random-access point** (one a segment can start on, as
+  [Random-access points](#random-access-points) says) at or after that start,
+  each kind the new sequence has sent is cut down to exactly the ids it sent,
+  and the recording ends. Kinds it sent nothing of are left as they were.
+  When the new SPS rides the random-access point itself — the normal case —
+  each kind the point carries holds exactly what it carried.
+- **A stream discontinuity** the demuxer reports — the PMT version bump each
+  operator switch makes — starts the table again (as does a change of codec).
+
+A decoder keeps every set it was sent until it is replaced, so a set's
+absence from a random-access point, or a stretch in which no slice names it,
+is no evidence that it is dead. A new SPS or VPS is where an encoder
+changed, and the old PPSs may no longer parse against it, so that is where
+its predecessor's extra ids go. So:
 
 - The table always holds the last set seen of every kind, with its bytes —
   never less than the single-slot cache the track used to be built from.
@@ -767,19 +790,30 @@ unit merges its sets in by id. So:
 - A random-access point that **leaves out** an id the track carries is not a
   change: the track keeps it. Rotation is on a set the track does not hold,
   so an encoder that re-sends a varying subset does not churn generations.
+- **An id first sent between random-access points reaches the init at the
+  next one**, as a new [generation](#init-generations), and stays in it — and
+  in every later generation, whatever else rotates — until the source starts
+  a new sequence or the table starts again. The lab's `BTS204.ts` (PID 0x111)
+  sends PPS1 only so, its IDRs carrying SPS0 and PPS0. Until edge#212 the
+  table dropped such an id at the next random-access point, before the
+  rotation check saw it, so the init kept SPS0 + PPS0 for the life of the
+  output and every picture naming PPS1 failed to decode. The pictures naming
+  it before that point still decode against an init without it: see
+  [Known limitations](#known-limitations).
 - A source that changes underneath drops its predecessor's extra ids at its
-  first random-access point that re-sends them. And every stream
-  discontinuity the demuxer reports — the PMT version bump each operator
-  switch makes — starts the table again, dropping what the old source sent
-  before the switch. Until the next sets arrive the table is incomplete and
-  the track stays as it is. It is not a clean cut: on a switch that keeps the
-  video PID and codec, the old source's last picture is still being
-  reassembled when the switch is seen, and reaches the table after the
-  reset. If it carries parameter sets they are in the new table; the new
-  source's first random-access point that re-sends a kind replaces them, but
-  a new source that sends its sets only outside a random-access point merges
-  its sets in beside them, and an extra PPS of the old source's can reach
-  the next init — as it could with no reset at all.
+  first random-access point, whether its new sets ride that point or come in
+  an access unit ahead of it. A new source whose SPS (and VPS) is byte for
+  byte the old one's is the same sequence: the old extra ids stay, and parse
+  against that same SPS.
+- Every stream discontinuity starts the table again, dropping what the old
+  source sent before the switch. Until the next sets arrive the table is
+  incomplete and the track stays as it is. It is not a clean cut: on a
+  switch that keeps the video PID and codec, the old source's last picture
+  is still being reassembled when the switch is seen, and reaches the table
+  after the reset. If it carries parameter sets they are in the new table,
+  as a sequence of their own; the new source's SPS, when its bytes differ,
+  starts another, and its first random-access point drops the old picture's
+  extra ids, whether the new sets ride that point or come ahead of it.
 
 A parameter set is stored under the id it names. One that names none — cut
 short (a PES truncated by loss can end on a one-byte NAL), an id out of the
@@ -1948,25 +1982,32 @@ backward decode steps to none.
 ## Known limitations
 
 - **A parameter set first sent outside a random-access point, or one whose
-  content changes between IDRs, is not followed until the next IDR that
-  carries it.** `avc1` / `hvc1` samples carry no parameter sets, and the init
-  can change only at an IDR (a new [generation](#init-generations)). A new id
-  sent mid-GOP is merged into the table, but the next random-access point
-  that re-sends that kind without it drops it again; slices naming it are
-  undecodable meanwhile, as they were before. A PPS re-sent mid-GOP with new
-  content leaves the pictures after it decoding against the old content until
-  the next IDR. The lab's `BTS204.ts` (PID 0x111) does the first: its IDRs
-  carry SPS0 and PPS0, PPS1 arrives only in access units between them, and
-  the 15 pictures of the 558 in its first 40 MiB that name PPS1 do not
-  decode — as before edge#204, when the init held PPS0 alone too. The
+  content changes between IDRs, is followed only from the next random-access
+  point.** `avc1` / `hvc1` samples carry no parameter sets, and the init can
+  change only at a random-access point (a new [generation](#init-generations)).
+  A new id sent mid-GOP stays in the table and goes into the init at the next
+  random-access point, where it stays (see [Every parameter set, by
+  id](#every-parameter-set-by-id)); slices naming it before then are
+  undecodable, once per id per coded sequence — and again after a switch whose
+  first random-access point rebuilds the track without it. A PPS re-sent
+  mid-GOP with new content leaves the pictures after it decoding against the
+  old content until the next random-access point. The lab's `BTS204.ts` (PID
+  0x111) does the first: its IDRs carry SPS0 and PPS0, PPS1 arrives only in
+  access units between them, and the pictures naming PPS1 in the GOP where it
+  first arrives do not decode; from the IDR after it, a new generation carries
+  PPS1 and they do. Before edge#212 none ever did: the init held PPS0 alone
+  for the life of the output (825 `non-existing PPS 1` errors in 521 s). The
   `sky-sports-arena` capture does the second to its only PPS: 104
   distinct contents of PPS0 in its first 80 MiB, 23 of them on its 44 IDRs, so
   its init rotates at almost every IDR and its mid-GOP pictures decode against
   a stale PPS0 — no better and no worse than before edge#204, though the IDR
   a rotation lands on can differ, since the comparison now reads each IDR's
-  own PPS rather than the demuxer's look-ahead. Following both needs in-band
-  parameter sets (`avc3` / `hev1` sample entries), which iOS Safari refuses
-  for HEVC (see [HEVC `hvc1` vs `hev1`](#hevc-hvc1-vs-hev1)).
+  own PPS rather than the demuxer's look-ahead. A source that changes the
+  bytes of an id it sends only between random-access points, GOP after GOP,
+  rotates at each random-access point after a change (a short segment, an
+  `#EXT-X-DISCONTINUITY` and a new init each time). Following all of this
+  exactly needs in-band parameter sets (`avc3` / `hev1` sample entries),
+  which iOS Safari refuses for HEVC (see [HEVC `hvc1` vs `hev1`](#hevc-hvc1-vs-hev1)).
 - **A segment that opens on an open-GOP picture is still called
   independent.** An HEVC CRA, and since edge#212 an H.264 recovery point of
   count 0 (see [Random-access points](#random-access-points)), opens a segment
