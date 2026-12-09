@@ -263,8 +263,9 @@ impl IngressPublisher {
 
 /// Fixed-delay drainer task that owns the `DelayBuffer` and the broadcast
 /// sender. Periodically wakes to release any packets whose
-/// `recv_time_us + delay_us` has passed, forwarding each to the
-/// broadcast channel. (Jitter absorption is the separate
+/// `recv_time_us + delay_us` has passed (counted from the take for the
+/// RTMP input, whose stamps are on the wall clock: `DelayBuffer::push`),
+/// forwarding each to the broadcast channel. (Jitter absorption is the separate
 /// [`crate::engine::ingress_dejitter`] servo drainer; this one only delays.)
 async fn run_drainer(
     mut rx: mpsc::Receiver<RtpPacket>,
@@ -301,7 +302,7 @@ async fn run_drainer(
             }
             r = rx.recv() => match r {
                 Some(p) => {
-                    buffer.push(p);
+                    buffer.push(p, now_us());
                 }
                 None => {
                     // All senders dropped — flush remaining and exit.

@@ -732,7 +732,7 @@ async fn rtp_output_loop(
                         };
 
                         if let Some(ref mut db) = delay_buf {
-                            db.push_for_output(packet, &stats, events, &config.id);
+                            db.push_for_output(packet, now_us(), &stats, events, &config.id);
                             // Don't send yet — the delay_sleep branch will drain
                         } else {
                             packets_to_send.push(packet);
@@ -1084,7 +1084,7 @@ async fn rtp_output_redundant_loop(
                         };
 
                         if let Some(ref mut db) = delay_buf {
-                            db.push_for_output(packet, &stats, events, &config.id);
+                            db.push_for_output(packet, now_us(), &stats, events, &config.id);
                         } else {
                             packets_to_send.push(packet);
                         }

@@ -1453,7 +1453,7 @@ into each other.
 | `program_number` | integer | No | `null` | MPTS → SPTS ingress filter. Accepted and validated (`> 0`) but there is nothing for it to filter: RTMP ingest is remuxed locally by `TsMuxer`, which always emits SPTS **program 1**. See [MPTS → SPTS filtering](#mpts--spts-filtering). |
 | `pid_map` | object | No | `null` | Mechanical ingress PID remap table applied to the synthesised TS. Keys + values in `0x0010..=0x1FFE`; source PIDs not listed pass through. Same shape as the output-side [`pid_map`](#ts-output-pid-remapping-pid_map). |
 | `pid_overrides` | object | No | `null` | Role-keyed PID pinning, applied by `TsMuxer` as it builds the TS. Because RTMP is a synthetic-TS source, the map may hold at most one entry, and it must be keyed `"1"`. See [Per-program PID pinning](#per-program-pid-pinning-pid_overrides). |
-| `ingress_delay_ms` | integer | No | `null` | Fixed ingress delay line, 0–1000 ms — a pure delay that preserves jitter rather than removing it. See [RTP Input](#rtp-input) above. RTMP has no de-jitter path, so this is the only ingress-timing knob it carries. |
+| `ingress_delay_ms` | integer | No | `null` | Fixed ingress delay line, 0–1000 ms — a pure delay that preserves jitter rather than removing it. See [RTP Input](#rtp-input) above. RTMP has no de-jitter path, so this is the only ingress-timing knob it carries. The RTMP input stamps its packets on the Unix wall clock, so the delay counts from when the delay line takes each one; earlier releases counted from the stamp, which the node's monotonic clock never reaches, and an RTMP input with this set sent nothing. |
 | `passthrough_clock` | boolean | No | `false` | Opt out of muxer-mode PCR + PES PTS/DTS regeneration — see [RTP Input](#rtp-input) above. |
 | `audio_encode` / `transcode` / `video_encode` | object | No | `null` | Optional ingress re-encode. Same blocks as the [RTP Input](#rtp-input) — see [the `audio_encode` block](#the-audio_encode-block-phase-b) and [`transcoding.md`](transcoding.md). |
 
@@ -2608,6 +2608,14 @@ per-output buffer and releases it a set time after **the input received
 it** (`recv_time_us + delay`). Use it to line up parallel outputs whose
 processing differs, a clean feed beside a commentary-processed one for
 instance.
+
+An RTMP, WebRTC (WHIP / WHEP) or replay input stamps its packets on the
+Unix wall clock rather than the node's monotonic clock, so on such a flow
+the delay counts from when the output took each packet from the flow
+instead: the buffer counts from whichever of the two is earlier, and a
+monotonic stamp always is. Earlier releases counted from the stamp alone,
+so a delayed output on such a flow held every packet for ever and sent
+nothing.
 
 - `fixed` and `target_ms` run the same code: each packet leaves `ms` after
   the input received it, whatever the processing ahead of the buffer took,

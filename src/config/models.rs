@@ -3919,7 +3919,9 @@ pub const MAX_EPOCH_LOCK_OFFSET_MS: u32 = 800;
 ///
 /// Every mode holds each packet until `recv_time_us + delay` — `delay` after
 /// the input received it — so the output's latency from the input is the
-/// delay, not the delay on top of the processing ahead of the buffer:
+/// delay, not the delay on top of the processing ahead of the buffer. (An
+/// RTMP, WebRTC or replay input stamps the Unix wall clock; its packets are
+/// held `delay` from when the output took them, `DelayBuffer::push`.)
 /// - **Fixed** and **TargetMs** run the same code; `Fixed` also takes 0.
 /// - **TargetFrames**: the delay is expressed in video frames, converted to
 ///   milliseconds at the frame rate detected within 5 seconds of output start

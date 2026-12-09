@@ -423,7 +423,7 @@ async fn rist_output_loop(
             result = rx.recv() => match result {
                 Ok(packet) => {
                     if let Some(ref mut db) = delay_buf {
-                        db.push_for_output(packet, &stats, events, &config.id);
+                        db.push_for_output(packet, now_us(), &stats, events, &config.id);
                     } else {
                         packets_to_send.push(packet);
                     }
