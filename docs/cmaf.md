@@ -286,24 +286,38 @@ HEVC source with CRAs:
   — set on these pictures by a DVB multiplexer — not the NAL type, and is
   not changed.
 
-A source that still gives the segmenter nowhere to start — gradual decoding
-refresh alone (an intra-refresh encoder joined after its one IDR), intra
-pictures with no recovery point, random-access points
-further apart than the wait below, or no parameter sets at all — publishes
-nothing, as before; what changed is that it is reported. Each passthrough
-output times a **wait** from the arrival of its first video access unit (the
-intake's arrival clock, so a backlog in the intake does not count) to the
-first random-access point the segmenter takes. A wait begins when the output
-starts and again at each stream discontinuity (an input switch: the new
-source must bring its own), and one already running carries on across a
-discontinuity, so a flow switching between two such sources faster than the
-threshold is still reported. Past **max(10 s, 3 × `segment_duration_secs`)**
-the wait raises a Warning `cmaf_no_random_access`, once, whose `reason` says
-which case it is; the random-access point that ends a reported wait raises
-Info `cmaf_random_access_found`. Both are in
-[`events-and-alarms.md`](events-and-alarms.md#cmaf). After an input switch the
-segment open at the switch stays open until the new source's first
-random-access point, so the warning there means nothing closes. An output
+A source that still gives the segmenter nowhere to start or close a
+segment — gradual decoding refresh alone (an intra-refresh encoder, whether
+joined after its one IDR or caught at it), intra pictures with no recovery
+point, random-access points further apart than the wait below, or no
+parameter sets at all — publishes nothing, as before: no segment at all, or
+none after the one its last random-access point opened, which standard mode
+then holds in memory, unpublished, for as long as the source runs (a
+low-latency output keeps publishing that segment's parts, and its playlist
+keeps advertising them). What changed is that it is reported.
+
+Each passthrough output times a **wait**: the video that has arrived since
+the last random-access point the segmenter took, or since the output
+started. It counts the time over which access units arrived, by the
+intake's arrival clock (so a backlog in the intake, or an upload the output
+is waiting on, does not count), each step between two access units counted
+up to 1 s, so an input that stops sending for a while — a caller
+reconnecting, a source stalling before a switch — is not taken for video
+with no random-access point in it. A stream discontinuity (an input switch:
+the new source must bring its own) starts the wait again when it began at a
+random-access point of the old source; a wait that did not, or that has
+been reported, carries on, so a flow switching between two such sources
+faster than the threshold is still reported. Past **max(10 s, 3 ×
+`segment_duration_secs`)** the wait raises a Warning
+`cmaf_no_random_access`, once, whose `reason` says which case it is and
+whose `segment_open` whether a segment is open that cannot close (the old
+source's after an input switch, or the source's own after its last
+random-access point) or none has started; the random-access point that
+ends a reported wait raises Info `cmaf_random_access_found`. Both are in
+[`events-and-alarms.md`](events-and-alarms.md#cmaf). One wait is reported
+for each run of a source — from the output's start and from each
+discontinuity — so a source whose random-access points are a little further
+apart than the threshold raises the pair once, not at every one. An output
 with `video_encode` is not watched: its segments start on its own encoder's
 IDRs.
 
@@ -1957,6 +1971,16 @@ backward decode steps to none.
   one playing on through the boundary loses nothing. The tags are written
   for every source alike, since the output does not know at the first
   playlist whether any segment will open on one.
+- **A segment no random-access point closes has no bound.** In standard
+  mode the open segment holds every access unit until a random-access point
+  at or past the target closes it. A source that sends none after the one
+  that opened it — an intra-refresh encoder caught at its one IDR, or an
+  input switch to a source with none — grows it, unpublished, for as long as
+  it runs: about 3.6 GB an hour at 8 Mb/s. It is reported, as Warning
+  `cmaf_no_random_access` with `segment_open: true` after max(10 s, three
+  segments) (see [Random-access points](#random-access-points)), not
+  bounded. A low-latency output sends the segment's samples out as parts as
+  they come, so they do not pile up there.
 - **A source with several SPS: `avcC` and `@codecs` read the lowest-id
   one.** The `avcC` profile, compatibility and level bytes and the DASH
   `@codecs` string are read from the lowest-id SPS — for `avcC`, what FFmpeg

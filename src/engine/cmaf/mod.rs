@@ -941,8 +941,8 @@ struct CmafState {
     /// How long the packet being processed waited in the intake — how far
     /// behind its feed this output is. See [`CmafState::arrival_now`].
     intake_wait: std::time::Duration,
-    /// Passthrough's wait for a random-access point to start a segment on
-    /// (`cmaf_no_random_access`, edge#212).
+    /// Passthrough's wait for a random-access point to start or close a
+    /// segment on (`cmaf_no_random_access`, edge#212).
     random_access: random_access::RandomAccessWatch,
 }
 
@@ -2141,11 +2141,11 @@ async fn handle_frame(
         // ordering this rests on is pinned by
         // `ts_demux::tests::old_source_last_picture_follows_the_discontinuity`.
         //
-        // The new source must bring a random-access point of its own, so the
-        // wait for one starts again (`random_access`).
+        // The new source must bring a random-access point of its own, and a
+        // wait for one may be reported again (`random_access`).
         DemuxedFrame::Discontinuity => {
             state.source_params = ParamSetCollector::default();
-            state.random_access.rearm();
+            state.random_access.discontinuity();
         }
         DemuxedFrame::Scte35(_) => {}
     }
@@ -2440,11 +2440,18 @@ async fn handle_video(
         _ => None,
     };
     let random_access = is_keyframe || recovery == Some(0);
-    // Asked only while the output waits for one, to say why none comes.
+    // Asked only while a wait for one may still be reported, to say why
+    // none comes.
     let gradual_refresh = codec == VideoCodec::H264
         && !random_access
-        && state.random_access.waiting()
+        && state.random_access.may_report()
         && nalu::h264_is_gradual_refresh(&nalus);
+    // When the access unit arrived, read before the push: an upload on that
+    // path can wait on the origin for its request timeout, and a wait for a
+    // random-access point read after it would count the origin's stall as
+    // video with no random-access point in it (see `CmafState::arrival_now`,
+    // which dates segments on the same rule).
+    let arrived = state.arrival_instant();
     let ready = passthrough_track_ready(state, codec, &nalus, random_access, config);
     if ready {
         // Passthrough keeps the source's decode order: each picture goes in
@@ -2465,6 +2472,7 @@ async fn handle_video(
     watch_random_access(
         state,
         codec,
+        arrived,
         took_random_access,
         gradual_refresh,
         config,
@@ -2473,23 +2481,23 @@ async fn handle_video(
     );
 }
 
-/// One passthrough access unit into the output's wait for a random-access
-/// point (`random_access`), and what the wait has come to reported:
-/// Warning `cmaf_no_random_access` once a wait passes its threshold, Info
-/// `cmaf_random_access_found` when a random-access point ends a wait that
-/// was reported.
+/// One passthrough access unit, which arrived `arrived`, into the output's
+/// wait for a random-access point (`random_access`), and what the wait has
+/// come to reported: Warning `cmaf_no_random_access` once a wait passes its
+/// threshold, Info `cmaf_random_access_found` when a random-access point
+/// ends a wait that was reported.
 fn watch_random_access(
     state: &mut CmafState,
     codec: VideoCodec,
+    arrived: std::time::Instant,
     took_random_access: bool,
     gradual_refresh: bool,
     config: &CmafOutputConfig,
     event_sender: &EventSender,
     flow_id: &str,
 ) {
-    let at = state.arrival_instant();
     let threshold = random_access::threshold(config.segment_duration_secs);
-    match state.random_access.access_unit(at, took_random_access, gradual_refresh, threshold) {
+    match state.random_access.access_unit(arrived, took_random_access, gradual_refresh, threshold) {
         None => {}
         Some(random_access::Change::Missing { waited, access_units, gradual_refresh }) => {
             let (reason, why) = if state.video_seg.is_none() {
@@ -2511,15 +2519,33 @@ fn watch_random_access(
                     VideoCodec::H264 => "no IDR and no intra picture with a recovery point",
                     VideoCodec::H265 => "no IRAP picture",
                 };
-                ("no_random_access_point", format!("the source has sent {none}"))
+                ("no_random_access_point", format!("the source has sent {none} in that time"))
             };
-            let msg = format!(
-                "CMAF output '{}': no segment can start after {:.0} s of video \
-                 ({access_units} access units): {why}; nothing is published until a \
-                 random-access point arrives",
-                config.id,
-                waited.as_secs_f64(),
-            );
+            // A segment opened on an earlier random-access point — the old
+            // source's, before an input switch, or the source's own last one
+            // — stays open, and a low-latency output keeps publishing its
+            // parts; it is closing it that waits.
+            let segment_open = state
+                .video_seg
+                .as_ref()
+                .is_some_and(|s| s.open_segment_base_dts_90k().is_some());
+            let msg = if segment_open {
+                format!(
+                    "CMAF output '{}': the open segment cannot close after {:.0} s of video \
+                     ({access_units} access units) with no random-access point: {why}; no \
+                     segment closes until one arrives",
+                    config.id,
+                    waited.as_secs_f64(),
+                )
+            } else {
+                format!(
+                    "CMAF output '{}': no segment can start after {:.0} s of video \
+                     ({access_units} access units): {why}; nothing is published until a \
+                     random-access point arrives",
+                    config.id,
+                    waited.as_secs_f64(),
+                )
+            };
             tracing::warn!("{msg}");
             event_sender.emit_output_with_details(
                 EventSeverity::Warning,
@@ -2532,6 +2558,7 @@ fn watch_random_access(
                     "waited_secs": waited.as_secs_f64(),
                     "access_units": access_units,
                     "gradual_refresh_points": gradual_refresh,
+                    "segment_open": segment_open,
                     "flow_id": flow_id,
                 }),
             );

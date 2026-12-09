@@ -175,9 +175,10 @@ pub fn h264_recovery_frame_cnt(nalus: &[Vec<u8>]) -> Option<u32> {
 /// Whether an access unit carries a recovery point that CMAF passthrough
 /// does not start a segment on: gradual decoding refresh, on a P or B picture
 /// (an intra-refresh encoder's) or on an intra picture with a count other
-/// than 0. Asked only while an output waits for a random-access point, to say
-/// why none came (`cmaf_no_random_access`, edge#212), so the SEI walk it runs
-/// on every picture costs nothing once the wait is over.
+/// than 0. Asked of each picture that is not a random-access point while an
+/// output may still report its wait for one, to say why none came
+/// (`cmaf_no_random_access`, edge#212): on a picture with no SEI ahead of its
+/// first slice, a walk of the NAL headers before it.
 pub fn h264_is_gradual_refresh(nalus: &[Vec<u8>]) -> bool {
     let Some(first) = nalus.iter().position(|n| matches!(h264_nal_type(n), 1..=5)) else {
         return false;

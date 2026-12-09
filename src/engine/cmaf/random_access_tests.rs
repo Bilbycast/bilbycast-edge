@@ -16,9 +16,10 @@
 //! One test drives the whole output from a flow's broadcast to an origin of
 //! its own, TS muxed and demuxed, and reads back what it published. The
 //! others drive [`handle_frame`] as the output loop does, setting
-//! `intake_wait` — how long a packet waited in the intake — so the arrival
-//! clock the random-access watch times its wait by runs twenty seconds in a
-//! moment.
+//! `intake_wait` — how long a packet waited in the intake — so that each
+//! access unit arrived on a clock of the test's own, 25 fps apart and a
+//! minute in the past: the random-access watch, which times its wait by
+//! arrival, sees a wait of seconds in a moment.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -113,21 +114,34 @@ fn annex_b(nalus: &[Vec<u8>]) -> Vec<u8> {
 #[derive(Default)]
 struct Origin {
     puts: Mutex<Vec<(String, Bytes)>>,
+    /// How long it takes to answer a PUT of `init.mp4`.
+    init_stall: Duration,
 }
 
 async fn serve(State(origin): State<Arc<Origin>>, method: Method, uri: Uri, body: Bytes) -> StatusCode {
     if method != Method::PUT {
         return StatusCode::NOT_FOUND;
     }
+    if uri.path().ends_with("/init.mp4") {
+        tokio::time::sleep(origin.init_stall).await;
+    }
     origin.puts.lock().unwrap().push((uri.path().to_string(), body));
     StatusCode::OK
 }
 
-/// A running origin and its `ingest_url`.
-async fn origin() -> (Arc<Origin>, String, tokio::task::JoinHandle<()>) {
+/// A running origin, its `ingest_url` and its server task.
+type Running = (Arc<Origin>, String, tokio::task::JoinHandle<()>);
+
+/// A running origin.
+async fn origin() -> Running {
+    stalling_origin(Duration::ZERO).await
+}
+
+/// A running origin that takes `init_stall` to answer a PUT of `init.mp4`.
+async fn stalling_origin(init_stall: Duration) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let origin = Arc::new(Origin::default());
+    let origin = Arc::new(Origin { init_stall, ..Origin::default() });
     let app = axum::Router::new().fallback(serve).with_state(origin.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (origin, format!("http://{addr}/live"), server)
@@ -210,13 +224,16 @@ fn fragment(seg: &[u8]) -> Fragment {
     }
 }
 
-/// The random-access events raised: each one's `error_code` and details.
-fn random_access_events(rx: &mut mpsc::Receiver<Event>) -> Vec<(String, serde_json::Value)> {
+/// The random-access events raised: each one's `error_code`, details and
+/// message.
+fn random_access_events(
+    rx: &mut mpsc::Receiver<Event>,
+) -> Vec<(String, serde_json::Value, String)> {
     std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|e| {
             let details = e.details?;
             let code = details["error_code"].as_str()?.to_string();
-            code.contains("random_access").then_some((code, details))
+            code.contains("random_access").then_some((code, details, e.message))
         })
         .collect()
 }
@@ -307,8 +324,16 @@ async fn an_idr_less_source_publishes_segments_from_its_recovery_points() {
     assert!(raised.is_empty(), "{raised:?}");
 }
 
+
+/// How far back the test's arrival clock starts: past every access unit a
+/// test feeds, so each arrived in the past.
+const HORIZON: Duration = Duration::from_secs(60);
+/// One picture at 25 fps, on the arrival clock.
+const TICK: Duration = Duration::from_millis(40);
+
 /// [`handle_frame`] fed as the output loop feeds it, one H.264 access unit
-/// at a time, with what each waited in the intake.
+/// at a time, each arriving 25 fps after the last on the test's arrival
+/// clock unless the test leaves a gap.
 struct Direct {
     state: CmafState,
     demuxer: TsDemuxer,
@@ -318,12 +343,20 @@ struct Direct {
     events: EventSender,
     rx: mpsc::Receiver<Event>,
     frame: u64,
+    /// The arrival clock's zero.
+    epoch: std::time::Instant,
+    /// When the next access unit arrives, from `epoch`.
+    clock: Duration,
+    origin: Arc<Origin>,
     _server: tokio::task::JoinHandle<()>,
 }
 
 impl Direct {
     async fn new() -> Self {
-        let (_, ingest_url, server) = origin().await;
+        Self::on(origin().await)
+    }
+
+    fn on((origin, ingest_url, server): Running) -> Self {
         let (events, rx) = crate::manager::events::event_channel();
         Self {
             state: CmafState::new(),
@@ -334,21 +367,48 @@ impl Direct {
             events,
             rx,
             frame: 0,
+            epoch: std::time::Instant::now().checked_sub(HORIZON).expect("a host up a minute"),
+            clock: Duration::ZERO,
+            origin,
             _server: server,
         }
     }
 
-    /// The next access unit, 25 fps apart, which waited `waited` in the
-    /// intake: arrived that long before it is handled.
-    async fn au(&mut self, nalus: Vec<Vec<u8>>, waited: Duration) {
-        let pts = BASE + self.frame * 3_600;
-        self.frame += 1;
-        let frame = DemuxedFrame::H264 { nalus, pts, is_keyframe: false, pts_known: true, dts: None };
-        self.frame_in(frame, waited).await;
+    /// The next access unit, 25 fps on from the last.
+    async fn au(&mut self, nalus: Vec<Vec<u8>>) {
+        self.picture(nalus, false).await;
     }
 
-    async fn frame_in(&mut self, frame: DemuxedFrame, waited: Duration) {
-        self.state.intake_wait = waited;
+    /// The next access unit, an IDR.
+    async fn idr(&mut self, nalus: Vec<Vec<u8>>) {
+        self.picture(nalus, true).await;
+    }
+
+    async fn picture(&mut self, nalus: Vec<Vec<u8>>, is_keyframe: bool) {
+        let pts = BASE + self.frame * 3_600;
+        self.frame += 1;
+        let frame = DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known: true, dts: None };
+        self.frame_in(frame).await;
+        self.clock += TICK;
+    }
+
+    /// `n` access units, 25 fps apart: the `i`th is `nalus(i)`.
+    async fn run(&mut self, n: usize, mut nalus: impl FnMut(usize) -> Vec<Vec<u8>>) {
+        for i in 0..n {
+            self.au(nalus(i)).await;
+        }
+    }
+
+    /// Nothing arrives for `gap`: the input stopped sending.
+    fn gap(&mut self, gap: Duration) {
+        self.clock += gap;
+    }
+
+    /// `frame`, which arrived at `epoch + clock` and waited in the intake
+    /// from then until now.
+    async fn frame_in(&mut self, frame: DemuxedFrame) {
+        let arrived = self.epoch + self.clock;
+        self.state.intake_wait = std::time::Instant::now().saturating_duration_since(arrived);
         let base = self.base_url.clone();
         handle_frame(
             frame,
@@ -375,58 +435,91 @@ impl Direct {
     }
 }
 
-const NOW: Duration = Duration::ZERO;
-/// Past the threshold for one-second segments, ten seconds.
-const LONG_AGO: Duration = Duration::from_secs(20);
+/// Ten seconds of access units at 25 fps: the threshold for one-second
+/// segments. The watch reports at the first access unit at or past it.
+const THRESHOLD_AUS: usize = 250;
+/// A little more than that, and a little less: clear of the microseconds
+/// between the test stamping an access unit's arrival and the output reading
+/// it, which put the access unit at the threshold either side of it.
+const PAST: usize = THRESHOLD_AUS + 10;
+const SHORT: usize = THRESHOLD_AUS - 10;
+
+/// What a `cmaf_no_random_access` counted: its access units and, among
+/// them, its gradual-refresh points. The report comes at the access unit at
+/// the threshold or the one after it, and a wait that starts again at a
+/// discontinuity counts the step into its first access unit.
+fn counted(details: &serde_json::Value) -> (usize, usize) {
+    let access_units = details["access_units"].as_u64().unwrap() as usize;
+    assert!((THRESHOLD_AUS..=THRESHOLD_AUS + 2).contains(&access_units), "{details}");
+    let waited = details["waited_secs"].as_f64().unwrap();
+    assert!((10.0..10.1).contains(&waited), "{details}");
+    (access_units, details["gradual_refresh_points"].as_u64().unwrap() as usize)
+}
+
+fn p() -> Vec<Vec<u8>> {
+    vec![AUD.to_vec(), slice(Pic::P)]
+}
+
+/// An IDR slice (`nal_unit_type` 5) naming PPS 0, filler behind its header.
+fn idr_slice() -> Vec<u8> {
+    let mut nal = Bits::new(&[0x65]).ue(0).ue(7).ue(0).put(0x5A, 8).done();
+    nal.extend((0..200u32).map(|i| (i as u8) | 1));
+    nal
+}
 
 /// A source whose only recovery points are gradual decoding refresh starts
 /// no segment, and is reported once, as such; the first recovery point with
 /// a count of 0 starts one and ends the report. A stream discontinuity
-/// arms the watch again, and a new source with no random access at all is
-/// reported again. Before this fix nothing was ever reported.
+/// arms the watch again, and a new source with no random access at all,
+/// behind the segment the old one opened, is reported again — as a segment
+/// that cannot close. Before this fix nothing was ever reported.
 #[tokio::test]
 async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
     let mut out = Direct::new().await;
-    // The first access unit arrived twenty seconds before the second.
-    out.au(access_unit(Pic::I, SEI_GDR), LONG_AGO).await;
-    for i in 1..3 * GOP {
-        let pic = if i % GOP == 0 { Pic::I } else { Pic::P };
-        out.au(access_unit(pic, SEI_GDR), NOW).await;
-    }
+    out.run(PAST, |i| {
+        let pic = if i as i64 % GOP == 0 { Pic::I } else { Pic::P };
+        access_unit(pic, SEI_GDR)
+    })
+    .await;
     assert!(!out.segment_open(), "gradual decoding refresh starts no segment");
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
-    let (code, details) = &raised[0];
+    let (code, details, message) = &raised[0];
     assert_eq!(code, "cmaf_no_random_access");
     assert_eq!(details["reason"], "gradual_refresh_only");
-    assert_eq!(details["access_units"], 2);
-    assert_eq!(details["gradual_refresh_points"], 1);
-    assert!(details["waited_secs"].as_f64().unwrap() >= 20.0);
+    let (access_units, gradual_refresh) = counted(details);
+    assert_eq!(gradual_refresh, access_units.div_ceil(GOP as usize), "the I pictures among them");
+    assert_eq!(details["segment_open"], false);
     assert_eq!(details["flow_id"], "edge212-direct");
+    assert!(message.contains("no segment can start"), "{message}");
+    assert!(message.contains("nothing is published"), "{message}");
 
     // A recovery point with a count of 0 opens a segment and ends the wait.
-    out.au(access_unit(Pic::I, SEI_RP), NOW).await;
+    out.au(access_unit(Pic::I, SEI_RP)).await;
     assert!(out.segment_open());
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].0, "cmaf_random_access_found");
-    assert!(raised[0].1["waited_secs"].as_f64().unwrap() >= 20.0);
-    for _ in 0..GOP {
-        out.au(access_unit(Pic::P, SEI_RP), NOW).await;
-    }
+    let waited = raised[0].1["waited_secs"].as_f64().unwrap();
+    assert!((10.3..10.5).contains(&waited), "{waited}");
+    out.run(GOP as usize, |_| p()).await;
     assert!(random_access_events(&mut out.rx).is_empty());
 
-    // An input switch to a source of P pictures alone.
-    out.frame_in(DemuxedFrame::Discontinuity, NOW).await;
-    let p = || vec![AUD.to_vec(), slice(Pic::P)];
-    out.au(p(), LONG_AGO).await;
-    out.au(p(), NOW).await;
-    out.au(p(), NOW).await;
+    // An input switch to a source of P pictures alone: what it sends goes
+    // into the segment open at the switch, which no random-access point
+    // closes.
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    out.run(PAST, |_| p()).await;
+    assert!(out.segment_open());
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
-    assert_eq!(raised[0].0, "cmaf_no_random_access");
-    assert_eq!(raised[0].1["reason"], "no_random_access_point");
-    assert_eq!(raised[0].1["access_units"], 2);
+    let (code, details, message) = &raised[0];
+    assert_eq!(code, "cmaf_no_random_access");
+    assert_eq!(details["reason"], "no_random_access_point");
+    assert_eq!(counted(details).1, 0);
+    assert_eq!(details["segment_open"], true);
+    assert!(message.contains("the open segment cannot close"), "{message}");
+    assert!(!message.contains("nothing is published"), "{message}");
 }
 
 /// An intra-refresh encoder joined after its one IDR: its recovery points
@@ -434,44 +527,119 @@ async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
 #[tokio::test]
 async fn an_intra_refresh_source_is_reported_as_gradual_refresh() {
     let mut out = Direct::new().await;
-    out.au(vec![sky_sps(), sky_pps(), SEI_RP.to_vec(), slice(Pic::P)], LONG_AGO).await;
-    out.au(vec![SEI_RP.to_vec(), slice(Pic::P)], NOW).await;
+    out.au(vec![sky_sps(), sky_pps(), SEI_RP.to_vec(), slice(Pic::P)]).await;
+    out.run(PAST, |_| vec![SEI_RP.to_vec(), slice(Pic::P)]).await;
     assert!(!out.segment_open());
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].1["reason"], "gradual_refresh_only");
-    assert_eq!(raised[0].1["gradual_refresh_points"], 2);
+    let (access_units, gradual_refresh) = counted(&raised[0].1);
+    assert_eq!(gradual_refresh, access_units);
+}
+
+/// An intra-refresh encoder caught at its one IDR: the IDR opens a segment
+/// and nothing after it can close it — in standard mode nothing is
+/// published past the init, as before edge#212 — and that is reported. The
+/// watch used to switch off at the first random-access point, and said
+/// nothing.
+#[tokio::test]
+async fn an_intra_refresh_source_caught_at_its_idr_is_reported() {
+    let mut out = Direct::new().await;
+    out.idr(vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]).await;
+    assert!(out.segment_open());
+    let gdr = || vec![AUD.to_vec(), SEI_RP.to_vec(), slice(Pic::P)];
+    out.run(PAST, |_| gdr()).await;
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    let (code, details, message) = &raised[0];
+    assert_eq!(code, "cmaf_no_random_access");
+    assert_eq!(details["reason"], "gradual_refresh_only");
+    let (access_units, gradual_refresh) = counted(details);
+    assert_eq!(gradual_refresh, access_units);
+    assert_eq!(details["segment_open"], true);
+    assert!(message.contains("the open segment cannot close"), "{message}");
+    assert!(
+        !out.origin.puts.lock().unwrap().iter().any(|(path, _)| path.ends_with(".m4s")),
+        "no segment closed",
+    );
+    // Once a wait: twenty seconds more is not reported again.
+    out.run(500, |_| gdr()).await;
+    assert!(random_access_events(&mut out.rx).is_empty());
 }
 
 /// A source with no parameter sets at all is reported as that.
 #[tokio::test]
 async fn a_source_with_no_parameter_sets_is_reported_as_such() {
     let mut out = Direct::new().await;
-    out.au(vec![SEI_RP.to_vec(), slice(Pic::I)], LONG_AGO).await;
-    out.au(vec![slice(Pic::P)], NOW).await;
+    out.au(vec![SEI_RP.to_vec(), slice(Pic::I)]).await;
+    out.run(PAST, |_| vec![slice(Pic::P)]).await;
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].1["reason"], "no_parameter_sets");
+    assert_eq!(raised[0].1["segment_open"], false);
 }
 
 /// A recovery point with a count of 0 is the random-access point the wait
-/// is for: a source joined mid-GOP whose first one comes twenty seconds
-/// after its first picture is not reported, and its segment opens there.
-/// Judged by the IDR alone, the recovery point would have been one more
-/// picture past the threshold.
+/// is for: it ends one wait and starts the next, and a source joined
+/// mid-GOP whose recovery points come a little under the threshold apart is
+/// not reported. Its segment opens on the first. Judged by the IDR alone,
+/// the wait would have run on through the recovery point and been reported.
 #[tokio::test]
 async fn a_recovery_point_ends_the_wait_unreported() {
     let mut out = Direct::new().await;
-    out.au(vec![AUD.to_vec(), slice(Pic::P)], LONG_AGO).await;
-    out.au(access_unit(Pic::I, SEI_RP), NOW).await;
+    out.run(SHORT, |_| p()).await;
+    out.au(access_unit(Pic::I, SEI_RP)).await;
     assert!(out.segment_open());
     let base = out.state.video_seg.as_ref().unwrap().open_segment_base_pts_90k();
-    assert_eq!(base, Some(BASE + 3_600), "the segment opens on the recovery point");
-    for _ in 0..GOP {
-        out.au(vec![AUD.to_vec(), slice(Pic::P)], NOW).await;
-    }
+    assert_eq!(base, Some(BASE + SHORT as u64 * 3_600), "the segment opens on the recovery point");
+    out.run(SHORT, |_| p()).await;
     let raised = random_access_events(&mut out.rx);
     assert!(raised.is_empty(), "{raised:?}");
+}
+
+/// An input that stops sending is not a source without random access. A
+/// source joined mid-GOP that drops for fifteen seconds and comes back,
+/// with no discontinuity to say so (an SRT caller reconnecting), brings its
+/// recovery point within a second of video and is not reported. The wait
+/// used to be wall time from its first access unit, gap and all.
+#[tokio::test]
+async fn a_gap_in_the_input_is_not_a_source_without_random_access() {
+    let mut out = Direct::new().await;
+    out.run(10, |_| p()).await;
+    out.gap(Duration::from_secs(15));
+    out.run(GOP as usize, |_| p()).await;
+    out.au(access_unit(Pic::I, SEI_RP)).await;
+    assert!(out.segment_open());
+    // The same after a random-access point.
+    out.run(10, |_| p()).await;
+    out.gap(Duration::from_secs(15));
+    out.run(GOP as usize, |_| p()).await;
+    out.au(access_unit(Pic::I, SEI_RP)).await;
+    let raised = random_access_events(&mut out.rx);
+    assert!(raised.is_empty(), "{raised:?}");
+}
+
+/// The wait is timed by when each access unit arrived, read before the push
+/// — which can wait on the origin: here the init's first upload, which an
+/// origin takes a second and a half to answer. Read after it, the stall
+/// counted as video with no random-access point in it.
+#[tokio::test]
+async fn an_origin_stall_is_not_counted_as_video() {
+    let stall = Duration::from_millis(1_500);
+    let mut out = Direct::on(stalling_origin(stall).await);
+    // The init goes up as soon as the track exists, video only.
+    out.state.audio_muxing = Some(false);
+    out.au(p()).await;
+    let started = std::time::Instant::now();
+    // The first parameter sets: the track is built and the init published.
+    out.au(vec![AUD.to_vec(), sky_sps(), sky_pps(), slice(Pic::P)]).await;
+    assert!(started.elapsed() >= stall, "the push waited on the origin");
+    assert!(
+        out.origin.puts.lock().unwrap().iter().any(|(path, _)| path.ends_with("/init.mp4")),
+        "the init was published",
+    );
+    let waited = out.state.random_access.waited();
+    assert!(waited <= 2 * TICK, "one picture's wait, not the origin's: {waited:?}");
 }
 
 /// The parameter-set rule at a recovery point is an IDR's: one carrying a
@@ -481,16 +649,13 @@ async fn a_recovery_point_ends_the_wait_unreported() {
 async fn a_recovery_point_with_new_parameter_sets_opens_a_generation_there() {
     let mut out = Direct::new().await;
     let rp = |tag: u8| vec![h264_sps(0, tag), h264_pps(0, 1), SEI_RP.to_vec(), slice(Pic::I)];
-    let p = || vec![slice(Pic::P)];
     for gop in 0..3 {
-        out.au(rp(1), NOW).await;
-        for _ in 1..25 {
-            out.au(p(), NOW).await;
-        }
+        out.au(rp(1)).await;
+        out.run(24, |_| vec![slice(Pic::P)]).await;
         assert_eq!(out.state.video_seg.as_ref().unwrap().generation(), 0, "GOP {gop}");
     }
     let at = BASE + out.frame * 3_600;
-    out.au(rp(2), NOW).await;
+    out.au(rp(2)).await;
     let seg = out.state.video_seg.as_ref().unwrap();
     assert_eq!(seg.generation(), 1, "a new generation at the recovery point");
     assert_eq!(seg.open_segment_base_pts_90k(), Some(at), "its segment opens there");
