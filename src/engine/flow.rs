@@ -385,6 +385,9 @@ pub struct FlowRuntime {
 pub struct ForeignDemuxer {
     pub(crate) release: CancellationToken,
     pub(crate) shim: JoinHandle<()>,
+    /// [`crate::engine::manager::DemuxerHandle::stopped`] of the handle the
+    /// shim holds.
+    pub(crate) stopped: CancellationToken,
 }
 
 impl ForeignDemuxer {
@@ -421,7 +424,10 @@ fn plan_input_ids(plan: &AssemblyPlan) -> HashSet<String> {
 /// demuxer publishes the input's ES onto the bus the assembler's slots read.
 /// An input-host flow runs no demuxer of its own, so without one the slots
 /// on its input stay dark. An input with no publisher on the node (its flow
-/// not running) is skipped and tried again by the next swap.
+/// not running) is skipped and tried again by the next swap. A held demuxer
+/// that has stopped (the input's owning flow stopped or restarted, which
+/// ends it) is let go and the input's taken again, so a swap that still
+/// reads the input brings its slots back.
 fn hold_foreign_demuxers(
     wanted: &HashSet<String>,
     held: &mut HashMap<String, ForeignDemuxer>,
@@ -432,8 +438,13 @@ fn hold_foreign_demuxers(
     flow_cancel: &CancellationToken,
 ) {
     for iid in wanted {
-        if held.contains_key(iid) {
-            continue;
+        match held.remove(iid) {
+            Some(live) if !live.stopped.is_cancelled() => {
+                held.insert(iid.clone(), live);
+                continue;
+            }
+            Some(stopped) => stopped.release.cancel(),
+            None => {}
         }
         // The `spawn_fn` only fires on the first reference node-wide; a
         // later one reuses the running task. When this flow is the first
@@ -471,11 +482,12 @@ fn hold_foreign_demuxers(
         };
         let release = flow_cancel.child_token();
         let until = release.clone();
+        let stopped = handle.stopped();
         let shim = tokio::spawn(async move {
             let _handle = handle;
             until.cancelled().await;
         });
-        held.insert(iid.clone(), ForeignDemuxer { release, shim });
+        held.insert(iid.clone(), ForeignDemuxer { release, shim, stopped });
     }
 }
 
