@@ -203,11 +203,23 @@ pub fn next_pat_then_pat_in_force(
     version: u8,
     cc: u8,
 ) -> [u8; TS_PACKET_SIZE] {
-    let next = announced_section(pat_section(next, (version + 1) & 0x1F));
-    let now = pat_section(now, version);
-    let unit = packetize_sections(0, &[&next, &now], cc);
+    let unit = next_pat_then_pat_in_force_unit(next, now, version, cc);
     assert_eq!(unit.len(), 1, "both PATs fit one packet");
     unit[0]
+}
+
+/// [`next_pat_then_pat_in_force`] as the whole payload unit, however many
+/// packets it takes: with enough programs the PAT in force runs past the
+/// first packet.
+pub fn next_pat_then_pat_in_force_unit(
+    next: &[(u16, u16)],
+    now: &[(u16, u16)],
+    version: u8,
+    cc: u8,
+) -> Vec<[u8; TS_PACKET_SIZE]> {
+    let next = announced_section(pat_section(next, (version + 1) & 0x1F));
+    let now = pat_section(now, version);
+    packetize_sections(0, &[&next, &now], cc)
 }
 
 /// A PMT that spans two packets: 12 audio ES, each carrying an ISO 639

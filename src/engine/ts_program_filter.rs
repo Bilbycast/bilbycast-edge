@@ -540,6 +540,39 @@ mod tests {
         assert_eq!(pids, vec![PAT_PID, 0x1510, 0x1602], "the PAT applied");
     }
 
+    /// A PAT in force behind the next one that runs past the packet is
+    /// passed over, so the filter keeps the whole PAT in force it read
+    /// before the announcement. Read clipped to the packet, an MPTS of 24
+    /// programs lost programs 16 to 24, and a filter for program 24 sent no
+    /// PAT, no PMT and no ES for as long as the source announced its next
+    /// PAT (edge#212).
+    #[test]
+    fn a_pat_in_force_running_past_the_packet_behind_the_next_one_keeps_the_program() {
+        use crate::engine::ts_test_fixtures::{next_pat_then_pat_in_force_unit, pat_packet};
+        let now: Vec<(u16, u16)> = (1..=24).map(|p| (p, 0x1000 + p)).collect();
+        let next: Vec<(u16, u16)> = (1..=24).map(|p| (p, 0x1100 + p)).collect();
+        let mut filter = TsProgramFilter::new(24);
+        let pmt = build_pmt_packet(0x1018, 24, &[(0x1B, 0x200)], 0);
+        let mut input = pat_packet(&now, 0, 0).to_vec();
+        input.extend_from_slice(&pmt);
+        input.extend_from_slice(&build_es_packet(0x200, 0));
+        let mut out = Vec::new();
+        filter.filter_into(&input, &mut out);
+        let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
+        assert_eq!(pids, vec![PAT_PID, 0x1018, 0x200], "before the announcement");
+        // The source announces its next PAT, packed ahead of the PAT in force.
+        let unit = next_pat_then_pat_in_force_unit(&next, &now, 0, 1);
+        assert_eq!(unit.len(), 2, "the PAT in force runs into a second packet");
+        let mut input = unit.concat();
+        input.extend_from_slice(&pmt);
+        input.extend_from_slice(&build_es_packet(0x200, 1));
+        let mut out = Vec::new();
+        filter.filter_into(&input, &mut out);
+        let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
+        assert_eq!(pids, vec![PAT_PID, PAT_PID, 0x1018, 0x200], "during it");
+        assert_eq!(parse_pat_programs(&out[..TS_PACKET_SIZE]), vec![(24, 0x1018)]);
+    }
+
     /// Two programs sharing one PMT PID: each program's filter follows its
     /// own PMT section, not whichever comes first in the packet.
     #[test]

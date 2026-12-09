@@ -1519,7 +1519,8 @@ impl TsPtsRewriter {
     /// receiver honouring the indicator takes for the PAT in force; one
     /// naming two programs latched the MPTS passthrough for good (edge#212).
     /// A packet carrying it ahead of the PAT in force is read, and cached,
-    /// for the PAT in force behind it ([`pat_section_offset`]).
+    /// for the PAT in force behind it where that ends in the packet
+    /// ([`pat_section_offset`]); one running on is passed over.
     fn observe_pat(&mut self, pkt: &[u8]) {
         let Some(sec_off) = pat_section_offset(pkt) else {
             return;

@@ -718,18 +718,29 @@ pub fn find_section_in_force_in_payload(
 /// PAT, an announced one naming other PMT PIDs moved the reader's program,
 /// or emptied it, and back at the next PAT in force, at every repetition;
 /// and a reader that passed over every packet whose first PAT announced
-/// the next never read the PAT in force packed behind it (edge#212). The
-/// section may continue into the next packet, as
-/// [`find_section_in_force`]'s may.
+/// the next never read the PAT in force packed behind it (edge#212).
+///
+/// Only the section at the pointer target may continue into the next
+/// packet, where every reader clips it to the packet, as it always has. A
+/// PAT in force behind another section is taken only when it ends in the
+/// packet: one running past it is passed over, as the whole packet was
+/// before. Clipped there, it was a truncated program list — an empty one
+/// where its header was cut — and every single-packet reader took it in
+/// place of the whole PAT in force it already held, at every repetition: a
+/// program filter whose program fell past the cut sent nothing for as long
+/// as the source announced its next PAT.
 #[inline]
 pub fn pat_section_offset(pkt: &[u8]) -> Option<usize> {
-    find_section_in_force(pkt, 0x00, None).map(|s| s.start)
+    let first = sections_in_packet(pkt).next()?.start;
+    find_section_in_force(pkt, 0x00, None)
+        .filter(|s| s.complete || s.start == first)
+        .map(|s| s.start)
 }
 
 /// The `(program_number, pmt_pid)` pairs of the PAT in force in a PUSI=1
 /// packet ([`pat_section_offset`]), clipped to the packet as
 /// [`parse_pat_programs_at`] reads them; `None` when no PAT in force starts
-/// in it.
+/// in it, or one behind another section runs past it.
 pub fn pat_programs_in_force(pkt: &[u8]) -> Option<Vec<(u16, u16)>> {
     pat_section_offset(pkt).map(|at| parse_pat_programs_at(pkt, at))
 }
@@ -2142,6 +2153,39 @@ mod tests {
         cont[1] &= !0x40;
         assert_eq!(pat_section_offset(&cont), None);
         assert_eq!(pat_programs_in_force(&cont), None);
+    }
+
+    /// A PAT in force behind an announced one that runs past the packet is
+    /// passed over, as the whole packet was before. Clipped to the packet it
+    /// was a truncated program list (15 of 24 programs), or an empty one
+    /// where its header was cut (41 programs), which every single-packet
+    /// reader took in place of the whole PAT in force it already held, at
+    /// every repetition (edge#212). The PAT in force at the pointer target is
+    /// still read clipped to the packet, as it always has been.
+    #[test]
+    fn a_pat_in_force_behind_another_is_read_only_when_it_ends_in_the_packet() {
+        use crate::engine::ts_test_fixtures::{next_pat_then_pat_in_force_unit, pat_section};
+        let programs =
+            |n: u16, base: u16| (1..=n).map(|p| (p, base + p)).collect::<Vec<(u16, u16)>>();
+        for n in [24, 41] {
+            let unit =
+                next_pat_then_pat_in_force_unit(&programs(n, 0x1100), &programs(n, 0x1000), 0, 0);
+            assert_eq!(unit.len(), 2, "{n} programs: the PAT in force runs on");
+            let now = sections_in_packet(&unit[0]).nth(1).expect("the PAT in force starts");
+            assert!(!now.complete && !announces_next(&unit[0], now.start));
+            assert_eq!(pat_section_offset(&unit[0]), None, "{n} programs");
+            assert_eq!(pat_programs_in_force(&unit[0]), None, "{n} programs");
+        }
+        // A PAT in force behind the next one that ends in the packet is read.
+        let unit =
+            next_pat_then_pat_in_force_unit(&programs(19, 0x1100), &programs(19, 0x1000), 0, 0);
+        assert_eq!(unit.len(), 1);
+        assert_eq!(pat_programs_in_force(&unit[0]), Some(programs(19, 0x1000)));
+        // The PAT in force at the pointer target, running on: read clipped.
+        let alone = packetize_sections(PAT_PID, &[&pat_section(&programs(48, 0x1000), 0)], 0);
+        assert_eq!(alone.len(), 2);
+        assert_eq!(pat_section_offset(&alone[0]), Some(5));
+        assert_eq!(pat_programs_in_force(&alone[0]), Some(programs(42, 0x1000)));
     }
 
     /// A unit is handed out to a PSI cache only when it carries its table in

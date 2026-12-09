@@ -2400,6 +2400,37 @@ mod tests {
         assert_eq!(p.audio_streams.iter().map(|a| a.pid).collect::<Vec<_>>(), [0x101]);
     }
 
+    /// A PAT in force behind the next one that runs past the packet leaves
+    /// the programs the analyser holds as they are. Read clipped to the
+    /// packet it dropped 9 of 24 programs and what was learned of their
+    /// streams, and with its header cut (41 programs) every program, at
+    /// every repetition (edge#212).
+    #[test]
+    fn a_pat_in_force_running_past_the_packet_drops_no_program() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force_unit, packetize_sections, pat_section, pmt_section,
+        };
+        for n in [24u16, 41] {
+            let now: Vec<(u16, u16)> = (1..=n).map(|p| (p, 0x1000 + p)).collect();
+            let next: Vec<(u16, u16)> = (1..=n).map(|p| (p, 0x1100 + p)).collect();
+            let acc =
+                MediaAnalysisAccumulator::new("udp".into(), "raw_ts".into(), false, None, false, None);
+            let mut state = acc.state.lock().unwrap();
+            let pmt = pmt_section(n, 0, 0x200, &[], &[(0x1B, 0x200, &[])]);
+            let mut packets = packetize_sections(PAT_PID, &[&pat_section(&now, 0)], 0);
+            packets.extend(packetize_sections(0x1000 + n, &[&pmt], 0));
+            packets.extend(next_pat_then_pat_in_force_unit(&next, &now, 0, 2));
+            for pkt in &packets {
+                process_ts_packet(pkt, &mut state);
+            }
+            assert_eq!(state.programs.len(), n as usize, "{n} programs");
+            let last = state.programs.last().unwrap();
+            assert_eq!(last.program_number, n);
+            let video: Vec<u16> = last.video_streams.iter().map(|v| v.pid).collect();
+            assert_eq!(video, [0x200], "{n} programs: the last program's streams kept");
+        }
+    }
+
     /// The frame rate an analyser reports, frame by frame, for an H.264
     /// stream whose bitstream states none (no SPS at all) stamped `steps`
     /// ticks apart.
