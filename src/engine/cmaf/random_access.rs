@@ -8,12 +8,16 @@
 //! H.264 intra picture carrying a recovery point with `recovery_frame_cnt`
 //! 0, or an HEVC IRAP. A source with none of those — gradual decoding
 //! refresh alone, intra pictures with no recovery-point message — publishes
-//! `init.mp4` and no segment, or holds open the segment its last one opened,
-//! and until edge#212 it did either without a word; a feed whose
-//! random-access points are further apart than the wait below publishes
-//! segments as long as its GOP. H.264 sources whose only random-access points
-//! were recovery points (IDR-less DVB) were the common case, and they now
-//! start segments; what is left is reported.
+//! `init.mp4` and no segment, or none after the one its last random-access
+//! point opened, which the open-segment cap closes
+//! (`segmenter::OPEN_SEGMENT_CAP_90K`, past the longest [`threshold`]) and
+//! publishes, its video dropped from there until one arrives; until edge#212
+//! it did either without a word, and held that segment open, unpublished,
+//! for as long as it ran. A feed whose random-access points are further apart
+//! than the wait below publishes segments as long as its GOP, up to the cap.
+//! H.264 sources whose only random-access points were recovery points
+//! (IDR-less DVB) were the common case, and they now start segments; what is
+//! left is reported.
 //!
 //! [`RandomAccessWatch`] times a **wait**: the video arriving since the last
 //! random-access point the segmenter took, or since the output started. A
@@ -41,9 +45,9 @@
 //! [`LeadingPictures`] is the rule that drops the leading pictures of the
 //! random-access point a wait for one ended on: after an input switch, the
 //! new source's first (`VideoSegmenter::await_random_access`, and the
-//! `video_encode` re-encoder's own wait), and at a seam, the point stepping
-//! back that the passthrough segmenter took or waited past
-//! (`VideoSegmenter::push`).
+//! `video_encode` re-encoder's own wait), after the open-segment cap, the
+//! source's next, and at a seam, the point stepping back that the
+//! passthrough segmenter took or waited past (`VideoSegmenter::push`).
 
 use std::time::{Duration, Instant};
 

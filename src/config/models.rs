@@ -5581,7 +5581,10 @@ fn default_max_segments() -> usize {
 ///   LL-CMAF with 500 ms chunks targets <3 s glass-to-glass.
 /// - Source must have a random-access point at least every
 ///   `segment_duration_secs` unless `video_encode` is set; one with none for
-///   max(10 s, three segments) raises Warning `cmaf_no_random_access`.
+///   max(10 s, three segments) raises Warning `cmaf_no_random_access`, and a
+///   passthrough segment none closes is closed at 60 s or 48 MiB, the
+///   source's video dropped until its next one (`docs/cmaf.md`, A segment no
+///   random-access point closes).
 /// - Phase 1 MVP: H.264 video + AAC audio; HEVC and encryption come in later
 ///   phases.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

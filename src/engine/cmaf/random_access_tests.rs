@@ -347,6 +347,9 @@ struct Direct {
     epoch: std::time::Instant,
     /// When the next access unit arrives, from `epoch`.
     clock: Duration,
+    /// The flow the output is on: the key its segments are dated under
+    /// (`FLOW_EPOCHS`), shared with every test that keeps the default.
+    flow: &'static str,
     origin: Arc<Origin>,
     _server: tokio::task::JoinHandle<()>,
 }
@@ -369,9 +372,19 @@ impl Direct {
             frame: 0,
             epoch: std::time::Instant::now().checked_sub(HORIZON).expect("a host up a minute"),
             clock: Duration::ZERO,
+            flow: "edge212-direct",
             origin,
             _server: server,
         }
+    }
+
+    /// On a flow of its own, its arrival clock reaching `horizon` back: for
+    /// a test that reads dates, or feeds more than [`HORIZON`] of video.
+    async fn on_flow(flow: &'static str, horizon: Duration) -> Self {
+        let mut out = Self::new().await;
+        out.flow = flow;
+        out.epoch = std::time::Instant::now().checked_sub(horizon).expect("a host up that long");
+        out
     }
 
     /// The next access unit, 25 fps on from the last.
@@ -441,7 +454,7 @@ impl Direct {
             false,
             &self.stats,
             &self.events,
-            "edge212-direct",
+            self.flow,
             0,
         )
         .await;
@@ -556,8 +569,8 @@ async fn an_intra_refresh_source_is_reported_as_gradual_refresh() {
 }
 
 /// An intra-refresh encoder caught at its one IDR: the IDR opens a segment
-/// and nothing after it can close it — in standard mode nothing is
-/// published past the init, as before edge#212 — and that is reported. The
+/// and nothing after it can close it — until the open-segment cap does, a
+/// minute in (the next test) — and that is reported, ahead of the cap. The
 /// watch used to switch off at the first random-access point, and said
 /// nothing.
 #[tokio::test]
@@ -575,7 +588,8 @@ async fn an_intra_refresh_source_caught_at_its_idr_is_reported() {
     let (access_units, gradual_refresh) = counted(details);
     assert_eq!(gradual_refresh, access_units);
     assert_eq!(details["segment_open"], true);
-    assert!(message.contains("the open segment cannot close"), "{message}");
+    assert!(message.contains("no random-access point to close on for 10 s"), "{message}");
+    assert!(message.contains("it is closed at 60 s (or 48 MiB)"), "{message}");
     assert!(
         !out.origin.puts.lock().unwrap().iter().any(|(path, _)| path.ends_with(".m4s")),
         "no segment closed",
@@ -583,6 +597,250 @@ async fn an_intra_refresh_source_caught_at_its_idr_is_reported() {
     // Once a wait: twenty seconds more is not reported again.
     out.run(500, |_| gdr()).await;
     assert!(random_access_events(&mut out.rx).is_empty());
+}
+
+// ── The open-segment cap (edge#212) ─────────────────────────────────────
+
+/// Every playlist the origin took, in order.
+fn playlists(origin: &Origin) -> Vec<String> {
+    origin
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.ends_with("/manifest.m3u8"))
+        .map(|(_, body)| String::from_utf8(body.to_vec()).unwrap())
+        .collect()
+}
+
+/// A playlist's rows — each one's URI, `#EXTINF` and whether an
+/// `#EXT-X-DISCONTINUITY` opens it — and the parts listed after the last,
+/// each one's URI and whether it is independent.
+fn rows(playlist: &str) -> (Vec<(String, f64, bool)>, Vec<(String, bool)>) {
+    let (mut rows, mut parts) = (Vec::new(), Vec::new());
+    let mut discontinuity = false;
+    let mut lines = playlist.lines();
+    while let Some(line) = lines.next() {
+        if line == "#EXT-X-DISCONTINUITY" {
+            discontinuity = true;
+        } else if let Some(extinf) = line.strip_prefix("#EXTINF:") {
+            let secs = extinf.trim_end_matches(',').parse().unwrap();
+            let uri = lines.next().unwrap().to_string();
+            rows.push((uri, secs, std::mem::take(&mut discontinuity)));
+        } else if let Some(part) = line.strip_prefix("#EXT-X-PART:") {
+            let uri = part.split("URI=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+            parts.push((uri, part.ends_with(",INDEPENDENT=YES")));
+        }
+    }
+    (rows, parts)
+}
+
+/// A playlist's `#EXT-X-TARGETDURATION`.
+fn target_duration(playlist: &str) -> u64 {
+    playlist.lines().find_map(|l| l.strip_prefix("#EXT-X-TARGETDURATION:")).unwrap().parse().unwrap()
+}
+
+/// The IDR the tests of the cap send, carrying the capture's sets.
+fn cap_idr() -> Vec<Vec<u8>> {
+    vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]
+}
+
+/// An intra-refresh encoder's picture: a recovery point on a P picture.
+fn intra_refresh() -> Vec<Vec<u8>> {
+    vec![AUD.to_vec(), SEI_RP.to_vec(), slice(Pic::P)]
+}
+
+/// An intra-refresh encoder caught at its one IDR publishes the segment the
+/// IDR opened when the open-segment cap closes it, a minute in: one
+/// segment, opening on the IDR, listed at its 60 s, and nothing after it
+/// while the source sends no random-access point — the Warning about it
+/// first. The next random-access point opens a segment after the gap, its
+/// row behind an `#EXT-X-DISCONTINUITY`. The segment used to stay open,
+/// unpublished, growing at the source's bitrate for as long as the source
+/// ran.
+#[tokio::test]
+async fn an_intra_refresh_source_publishes_its_segment_at_the_cap() {
+    let mut out = Direct::on_flow("edge212-cap", Duration::from_secs(300)).await;
+    out.state.audio_muxing = Some(false);
+    out.idr(cap_idr()).await;
+    out.run(25 * 91 - 1, |_| intra_refresh()).await;
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 1, "one segment, closed at the cap");
+    assert_eq!((segs[0].base_dts, segs[0].samples.len()), (BASE, 1_500));
+    assert_eq!(duration(&segs[0]), 60 * 90_000);
+    assert_eq!(segs[0].first_flags, 0x0200_0000, "it opens on the IDR");
+    assert_eq!(segs[0].default_flags, 0x0101_0000);
+    assert!(!out.segment_open());
+    let lists = playlists(&out.origin);
+    let (listed, parts) = rows(lists.last().unwrap());
+    assert_eq!(listed, [("seg-00000.m4s".to_string(), 60.0, false)]);
+    assert!(parts.is_empty());
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert!(raised[0].2.contains("it is closed at 60 s"), "{}", raised[0].2);
+
+    let gap_end = out.frame;
+    out.idr(cap_idr()).await;
+    out.run(24, |_| p()).await;
+    out.idr(cap_idr()).await;
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[1].base_dts, BASE + gap_end * 3_600, "it opens on the random-access point");
+    assert_eq!(segs[1].first_flags, 0x0200_0000);
+    assert_eq!(duration(&segs[1]), 25 * 3_600);
+    let (listed, _) = rows(playlists(&out.origin).last().unwrap());
+    assert_eq!(
+        listed,
+        [("seg-00000.m4s".to_string(), 60.0, false), ("seg-00001.m4s".to_string(), 1.0, true)],
+    );
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["cmaf_random_access_found"]);
+}
+
+/// The same through a low-latency output, whose PUT and parts are those of
+/// the segment while it is open. The cap closes and publishes it — listed
+/// at its 60 s with no open row after it, where its parts were listed
+/// without end — and no playlist lists more parts than the cap holds. The
+/// next random-access point opens a segment after the gap, its first part
+/// independent and its row, open and closed, behind an
+/// `#EXT-X-DISCONTINUITY`; the target duration stays at the cap's. The
+/// open segment's PUT used to run until the client's 30 s deadline cut it
+/// (57 parts of 500 ms), and nothing was published after it.
+#[tokio::test]
+async fn a_low_latency_intra_refresh_source_publishes_its_segment_at_the_cap() {
+    let mut out = Direct::on_flow("edge212-cap-ll", Duration::from_secs(300)).await;
+    out.config.low_latency = true;
+    out.config.chunk_duration_ms = 500;
+    out.idr(cap_idr()).await;
+    out.run(25 * 91 - 1, |_| intra_refresh()).await;
+    let gap_end = out.frame;
+    out.idr(cap_idr()).await;
+    out.run(24, |_| p()).await;
+    out.idr(cap_idr()).await;
+    out.run(24, |_| p()).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 2, "the capped segment and the one after the gap");
+    assert_eq!(segs[0].base_dts, BASE);
+    assert_eq!(segs[1].base_dts, BASE + gap_end * 3_600);
+    assert!(segs.iter().all(|s| s.first_flags == 0x0200_0000));
+    let capped = out
+        .origin
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| path.ends_with("/seg-00000.m4s"))
+        .map(|(_, body)| ll_samples(body))
+        .unwrap();
+    assert_eq!(capped.len(), 1_500, "every picture up to the cap, its last part included");
+    assert_eq!(capped.iter().map(|s| u64::from(s.0)).sum::<u64>(), 60 * 90_000);
+    assert_eq!(capped.iter().filter(|s| s.1).count(), 1, "it opens on the IDR alone");
+    let lists = playlists(&out.origin);
+    let at_cap = [("seg-00000.m4s".to_string(), 60.0, false)];
+    assert!(
+        lists.iter().any(|l| rows(l) == (at_cap.to_vec(), Vec::new())),
+        "the capped segment's row was published with none open after it",
+    );
+    let most = (OPEN_SEGMENT_MAX_RUN_SECS * 1_000.0 / 500.0).ceil() as usize;
+    for list in &lists {
+        assert!(rows(list).1.len() <= most, "{list}");
+        assert!(target_duration(list) <= OPEN_SEGMENT_MAX_RUN_SECS as u64, "{list}");
+    }
+    let open_after_gap = lists
+        .iter()
+        .map(|l| rows(l))
+        .find(|(listed, parts)| listed.len() == 2 && !parts.is_empty())
+        .expect("the segment after the gap listed open");
+    assert_eq!(open_after_gap.0[1].0, "seg-00001.m4s");
+    assert!(open_after_gap.0[1].2, "the open row after the gap breaks the chain");
+    assert_eq!(open_after_gap.1[0], ("seg-00001.m4s?part=0".to_string(), true));
+    let (listed, _) = rows(lists.last().unwrap());
+    assert_eq!(
+        listed.iter().map(|r| (r.0.as_str(), r.2)).collect::<Vec<_>>(),
+        [("seg-00000.m4s", false), ("seg-00001.m4s", true), ("seg-00002.m4s", false)],
+        "the closed row after the gap keeps its tag; the next carries none",
+    );
+}
+
+/// Every video sample of a low-latency segment's PUT, part by part: each
+/// one's duration and whether it is a sync sample.
+fn ll_samples(body: &[u8]) -> Vec<(u32, bool)> {
+    let mut samples = Vec::new();
+    for (fourcc, moof) in boxes(body) {
+        if &fourcc != b"moof" {
+            continue;
+        }
+        let trun = child(child(moof, b"traf"), b"trun");
+        let count = u32_at(trun, 4) as usize;
+        let first_flags = u32_at(trun, 12);
+        for i in 0..count {
+            let duration = u32_at(trun, 16 + 12 * i);
+            samples.push((duration, i == 0 && first_flags == 0x0200_0000));
+        }
+    }
+    samples
+}
+
+/// The longest a capped segment runs, in seconds.
+const OPEN_SEGMENT_MAX_RUN_SECS: f64 = segmenter::OPEN_SEGMENT_MAX_RUN_90K as f64 / 90_000.0;
+
+/// A muxed output's audio through the cap: the capped segment carries its
+/// audio up to where its video ends, the audio of the stretch whose video
+/// was dropped is dropped with it, and the segment after the gap carries
+/// audio from its first picture on. Kept, that stretch's ten seconds went
+/// into the fragment after the gap, ahead of its first picture.
+#[tokio::test]
+async fn the_first_fragment_after_a_gap_carries_no_audio_before_its_video() {
+    let mut out = Direct::on_flow("edge212-cap-audio", Duration::from_secs(300)).await;
+    let mut n = 0;
+    for i in 0..1_800u64 {
+        while n * AAC_90K <= i * PIC_90K {
+            out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+            n += 1;
+        }
+        let key = i == 0 || i == 1_750 || i == 1_775;
+        let au = if key { cap_idr() } else if i < 1_750 { intra_refresh() } else { p() };
+        out.at(false, au, key, BASE + i * PIC_90K, None).await;
+    }
+    let segs = published_runs(&out.origin);
+    assert_eq!(segs.len(), 2, "the capped segment and the one after the gap");
+    let capped = audio_frames(&segs[0]);
+    let cap_end = ts_48k(BASE + 1_500 * PIC_90K);
+    let last = capped.last().expect("the capped segment carries its audio");
+    assert!(last.0 < cap_end && last.0 + 1_024 >= cap_end, "up to where its video ends: {last:?}");
+    let video_base = segs[1][&fmp4::VIDEO_TRACK_ID].base;
+    assert_eq!(video_base, BASE + 1_750 * PIC_90K);
+    let after = audio_frames(&segs[1]);
+    let first = after.first().expect("the segment after the gap carries audio");
+    assert!(
+        first.0 >= ts_48k(video_base) && first.0 < ts_48k(video_base) + 1_024,
+        "its audio starts with its video: {first:?} against {}",
+        ts_48k(video_base),
+    );
+}
+
+/// A video-only output — low latency, here — buffers no audio: no fragment
+/// of it carries any, and it was held until shed, up to a minute of it
+/// once the shed bound rose to the cap.
+#[tokio::test]
+async fn a_video_only_output_buffers_no_audio() {
+    let mut out = Direct::on_flow("edge212-cap-video-only", Duration::from_secs(300)).await;
+    out.config.low_latency = true;
+    out.config.chunk_duration_ms = 500;
+    let mut n = 0;
+    for i in 0..750u64 {
+        while n * AAC_90K <= i * PIC_90K {
+            out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+            n += 1;
+        }
+        let key = i % 25 == 0;
+        out.at(false, if key { cap_idr() } else { p() }, key, BASE + i * PIC_90K, None).await;
+    }
+    assert_eq!(out.state.audio_muxing, Some(false));
+    let audio = out.state.audio_seg.as_mut().expect("the audio track was seen");
+    assert!(audio.take_pending_samples(u64::MAX).is_none(), "audio buffered for nothing");
+    assert_eq!(out.state.last_audio_buffered_90k, None);
 }
 
 /// A source with no parameter sets at all is reported as that.

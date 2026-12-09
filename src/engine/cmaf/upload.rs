@@ -154,9 +154,25 @@ impl ChunkedPutHandle {
     }
 }
 
+/// How long a low-latency segment's chunked PUT may run, first byte to
+/// response: the longest a passthrough segment runs before the open-segment
+/// cap closes it ([`super::segmenter::OPEN_SEGMENT_MAX_RUN_90K`]), and the
+/// client's own 30 s for the response after it.
+///
+/// The PUT is open for as long as its segment is, and the client's 30 s
+/// covers the whole exchange, body included — so under it every segment
+/// longer than 30 s (a GOP past it, or a segment the cap closes at 60 s) was
+/// cut part-way, after 57 chunks of 500 ms, and its row never published
+/// (edge#212). An origin that stops reading the body is still caught sooner,
+/// by the chunk queue filling (`ChunkSendError::Full`). A `video_encode` output's GOP is
+/// whatever its operator set, and one longer than this is still cut.
+const CHUNKED_PUT_DEADLINE: Duration =
+    Duration::from_secs(super::segmenter::OPEN_SEGMENT_MAX_RUN_90K / 90_000 + 30);
+
 /// Open a chunked PUT request. Returns immediately; the caller feeds
 /// bytes via [`ChunkedPutHandle::send_chunk`] and finalises with
-/// [`ChunkedPutHandle::finish`].
+/// [`ChunkedPutHandle::finish`]. Bounded by [`CHUNKED_PUT_DEADLINE`] rather
+/// than the client's 30 s.
 pub fn chunked_put(
     url: &str,
     content_type: &str,
@@ -174,6 +190,7 @@ pub fn chunked_put(
         // it because the body is unsized, but being explicit helps
         // debug with curl -v.
         .header("Transfer-Encoding", "chunked")
+        .timeout(CHUNKED_PUT_DEADLINE)
         .body(body);
     if let Some(token) = auth_token {
         req = req.header("Authorization", format!("Bearer {token}"));

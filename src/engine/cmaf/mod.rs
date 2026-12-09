@@ -945,6 +945,11 @@ struct CmafState {
     /// was logged.
     seams: u64,
     seam_logged: Option<std::time::Instant>,
+    /// Segments closed at the open-segment cap
+    /// ([`VideoSegmenter::cap_open_segments`]), and when the last was
+    /// logged.
+    capped_segments: u64,
+    cap_logged: Option<std::time::Instant>,
     /// An MPEG-2 video source with no `video_encode` has been reported.
     mpeg2_warned: bool,
     /// A decodable non-AAC audio source with no `audio_encode` has been
@@ -1437,6 +1442,10 @@ struct LlSegment {
     /// time it closes. See `CompletedSegment::generation`.
     generation: u32,
     first_of_generation: bool,
+    /// The segment opened after a gap the open-segment cap left
+    /// (`CompletedSegment::after_gap`), read off the segmenter at open as
+    /// `first_of_generation` is.
+    after_gap: bool,
     /// The filename this segment is being uploaded under.
     uri: String,
 }
@@ -1489,6 +1498,8 @@ impl CmafState {
             timeline_jump_logged: None,
             seams: 0,
             seam_logged: None,
+            capped_segments: 0,
+            cap_logged: None,
             mpeg2_warned: false,
             audio_needs_encode_warned: false,
             intake_wait: std::time::Duration::ZERO,
@@ -1574,6 +1585,29 @@ impl CmafState {
         );
     }
 
+    /// Log a segment closed at the open-segment cap, at most once a minute
+    /// (an intra-refresh source would otherwise log nothing more, but a
+    /// source whose GOPs all run past the cap closes one a minute).
+    fn log_cap_close(&mut self, segment: &CompletedSegment, output_id: &str) {
+        self.capped_segments += 1;
+        if self.cap_logged.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        self.cap_logged = Some(std::time::Instant::now());
+        tracing::warn!(
+            output_id,
+            sequence = segment.sequence_number,
+            duration_s = segment.duration_90k as f64 / 90_000.0,
+            bytes = segment.bytes.len(),
+            capped_segments = self.capped_segments,
+            "CMAF output: the open segment had no random-access point to close on and reached the \
+             cap ({} s or {} MiB); it was closed and published, and the source's video is dropped \
+             until its next random-access point, which opens the next segment after the gap",
+            segmenter::OPEN_SEGMENT_CAP_90K / 90_000,
+            segmenter::OPEN_SEGMENT_CAP_BYTES >> 20,
+        );
+    }
+
     /// The `#EXT-X-TARGETDURATION` to publish for `entries`, never below one
     /// already published — see [`CmafState::target_duration_published`].
     fn advertised_target_duration(
@@ -1589,10 +1623,14 @@ impl CmafState {
 
     /// Where the segment that just closed ended, on the media timeline.
     ///
-    /// `push()` has already moved the segmenter on to the new segment — it
-    /// runs in `handle_video`, before the close is published — so the base it
-    /// reports now is the end of the one that just closed, and the difference
-    /// between the two is that segment's real length.
+    /// `push()` has already moved the segmenter on — it runs in
+    /// `handle_video`, before the close is published — and it says where the
+    /// segment it closed ended ([`VideoSegmenter::closed_segment_end_dts_90k`]),
+    /// the difference between that and the segment's base being its real
+    /// length. It used to read the open segment's base, which is the same
+    /// point after a cut at a random-access point, but there is none after
+    /// a close at the open-segment cap, and the capped segment was listed at
+    /// the nominal length.
     ///
     /// This is a named function rather than four lines at the call site
     /// because it is the whole of the fix for a closed low-latency row dated
@@ -1603,12 +1641,12 @@ impl CmafState {
     /// `the_closed_row_takes_its_length_from_the_segmenter`, which drives a
     /// real [`VideoSegmenter`] rather than passing the number in.
     ///
-    /// `None` before the first IDR, when no segment is open yet;
-    /// `closed_ll_entry` then falls back to the nominal length.
+    /// `None` before the first segment has closed; `closed_ll_entry` then
+    /// falls back to the nominal length.
     fn closed_segment_end_dts_90k(&self) -> Option<u64> {
         self.video_seg
             .as_ref()
-            .and_then(|vs| vs.open_segment_base_dts_90k())
+            .and_then(VideoSegmenter::closed_segment_end_dts_90k)
     }
 
     /// Trim the playlist back to the advertised window, counting any
@@ -2676,15 +2714,28 @@ fn watch_random_access(
                 };
                 ("no_random_access_point", format!("the source has sent {none} in that time"))
             };
-            // A segment opened on an earlier random-access point — the old
-            // source's, before an input switch, or the source's own last one
-            // — stays open, and a low-latency output keeps publishing its
-            // parts; it is closing it that waits.
-            let segment_open = state
-                .video_seg
-                .as_ref()
-                .is_some_and(|s| s.open_segment_base_dts_90k().is_some());
-            let msg = if segment_open {
+            // A segment opened on an earlier random-access point — the
+            // source's own last one, or the old source's before an input
+            // switch — is open. The source's own runs on, a low-latency
+            // output publishing its parts, until the open-segment cap closes
+            // it (`VideoSegmenter::cap_open_segments`; the threshold is at
+            // most 30 s, so this comes first). The old source's is held,
+            // nothing added to it, until a wait for the new source's
+            // random-access point ends; nor does a low-latency output publish
+            // a part of it meanwhile.
+            let open = state.video_seg.as_ref().filter(|s| s.open_segment_base_dts_90k().is_some());
+            let segment_open = open.is_some();
+            let msg = if open.is_some_and(|s| !s.awaiting_random_access()) {
+                format!(
+                    "CMAF output '{}': the open segment has had no random-access point to close \
+                     on for {:.0} s ({access_units} access units): {why}; it is closed at {} s \
+                     (or {} MiB) and video is dropped from there until one arrives",
+                    config.id,
+                    waited.as_secs_f64(),
+                    segmenter::OPEN_SEGMENT_CAP_90K / 90_000,
+                    segmenter::OPEN_SEGMENT_CAP_BYTES >> 20,
+                )
+            } else if segment_open {
                 format!(
                     "CMAF output '{}': the open segment cannot close after {:.0} s of video \
                      ({access_units} access units) with no random-access point: {why}; no \
@@ -2875,7 +2926,39 @@ async fn push_video_sample(
     if let Some(seam) = outcome.seam {
         state.log_seam(&seam, &config.id);
     }
+    if outcome.closed_at_cap()
+        && let Some(segment) = outcome.completed_video.as_ref()
+    {
+        state.log_cap_close(segment, &config.id);
+    }
+    // The segment the cap left a gap ahead of has opened: the audio
+    // buffered meanwhile is the dropped stretch's, and kept, it would go
+    // into this segment's fragment ahead of its first picture by as much as
+    // the gap — up to the shed bound.
+    if outcome.new_segment_started
+        && let Some(vs) = state.video_seg.as_ref()
+        && vs.open_segment_after_gap()
+        && let Some(base) = vs.open_segment_base_dts_90k()
+        && let Some(audio) = state.audio_seg.as_mut()
+    {
+        let boundary = base * u64::from(audio.track.sample_rate) / 90_000;
+        let removed_90k = audio.discard_before(boundary);
+        if removed_90k > 0 {
+            tracing::debug!(
+                "CMAF output '{}': dropped {} ms of audio buffered while video was dropped after \
+                 the open-segment cap",
+                config.id,
+                removed_90k / 90,
+            );
+        }
+    }
     match outcome.waited {
+        Some(Waited { access_units, after_cap: true, .. }) => tracing::info!(
+            "CMAF output '{}': a random-access point arrived after the open-segment cap closed \
+             the last segment; {access_units} access units before it were dropped, and the \
+             segment it opens follows a gap",
+            config.id,
+        ),
         Some(Waited { access_units, discontinuity: true, .. }) => tracing::info!(
             "CMAF output '{}': the new source's first random-access point after a stream \
              discontinuity arrived; {access_units} access units before it were dropped, and the \
@@ -3116,9 +3199,13 @@ async fn push_video_sample(
             // the first row of a new generation: different parameter sets
             // are a break in the decode chain, and a player that carries its
             // decoder across one gets garbage.
+            // And the first after a gap the open-segment cap left: video
+            // was dropped up to the random-access point it opens on, so its
+            // media does not follow on from the row before it.
             discontinuity: discontinuity
                 || restored_join
                 || seg.first_of_generation
+                || seg.after_gap
                 || generation_break,
         });
         state.trim_playlist(config.playlist_window_segments());
@@ -3201,10 +3288,14 @@ fn note_switch_video(state: &mut CmafState, dts_90k: u64) {
 /// Buffer AAC frames for the muxed fragment, reporting any the segmenter had
 /// to shed.
 ///
-/// Shedding means the video track has not closed a segment in four segment
-/// durations — no IDR, or no video at all. Nothing is being published in that
-/// state, so the audio is genuinely dead, but it is a real symptom and must
-/// not be dropped on the floor the way the return value used to be.
+/// Shedding means the video track has closed no segment for longer than the
+/// open-segment cap and a segment more (`segmenter::MAX_PENDING_AUDIO_90K`) —
+/// no video at all, or video dropped until a random-access point after the
+/// cap closed one. Nothing is being published in that state, so the audio is
+/// genuinely dead, but it is a real symptom and must not be dropped on the
+/// floor the way the return value used to be. A video-only output
+/// (`audio_muxing` `Some(false)`: low latency, encryption, or audio found
+/// after the init) buffers none.
 ///
 /// A frame at or behind what is buffered is dropped — except just after an
 /// input switch ([`arm_audio_switch`]), where it is the new source's and
@@ -3247,6 +3338,22 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             config.id,
             remedy,
         );
+    }
+    // Nor is it buffered: no fragment of a video-only output carries it, so
+    // it only ever left the buffer shed — every four segments until the
+    // shed bound rose to the open-segment cap (edge#212), and then up to a
+    // minute of audio held for nothing, a shed Warning blaming the video for
+    // it. What was buffered before the output settled on video-only goes
+    // too, and with nothing buffered an input switch arms nothing for it.
+    if state.audio_muxing == Some(false) {
+        if let Some(seg) = state.audio_seg.as_mut() {
+            seg.discard_before(u64::MAX);
+        }
+        state.last_audio_buffered_90k = None;
+        if let Some(arm) = state.audio_switch.take() {
+            end_audio_switch(state, arm, &config.id);
+        }
+        return false;
     }
     // A re-encoder's re-anchor at a switch whose overlap partner is still to
     // come: the batch handed back is all out by now.
@@ -3346,8 +3453,9 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     }
     if shed_90k > 0 {
         tracing::warn!(
-            "CMAF output '{}': shed {} ms of buffered audio — the video track \
-             has not closed a segment, so there is no fragment to carry it",
+            "CMAF output '{}': shed {} ms of buffered audio — the video track has closed no \
+             segment for longer than the open-segment cap (no video, or video dropped until a \
+             random-access point after the cap), so there is no fragment to carry it",
             config.id,
             shed_90k / 90,
         );
@@ -4320,6 +4428,11 @@ fn ensure_video_segmenter(
     );
     let mut seg = VideoSegmenter::new_from_seq(track, segment_duration_secs, resume_seq);
     seg.set_generation(resume_generation);
+    // Passthrough only: a segment no random-access point closes is closed at
+    // the open-segment cap and the video dropped to the next one, rather
+    // than held, unpublished, for as long as the source runs (edge#212). A
+    // `video_encode` output's encoder sends one every `gop_size` frames.
+    seg.cap_open_segments();
     *slot = Some(seg);
     true
 }
@@ -4466,7 +4579,16 @@ async fn handle_ll_cmaf(
     // with the new generation's samples chunked into it. And the init
     // publish wants the closing row in the window when it runs: see the
     // plain path for the three things it gets wrong otherwise.
-    if outcome.new_segment_started {
+    //
+    // A segment the open-segment cap closed is finalised the same way, and
+    // none opens: the video is dropped until a random-access point opens the
+    // next (`VideoSegmenter::cap_open_segments`). Opened on the boundary
+    // alone, as this was, an LL output listed the open segment's parts for
+    // as long as a source sent no random-access point — one every chunk,
+    // every one on every playlist — until the origin's object limit or the
+    // PUT's deadline cut it, and published nothing from then on.
+    let mut closed_row = false;
+    if outcome.new_segment_started || outcome.closed_at_cap() {
         // Close previous LL segment if any.
         if let Some(mut ll) = state.ll_current.take() {
             let uri = ll.uri.clone();
@@ -4568,7 +4690,7 @@ async fn handle_ll_cmaf(
                     config.segment_duration_secs,
                     closed_at,
                     ll.generation,
-                    ll.first_of_generation,
+                    ll.first_of_generation || ll.after_gap,
                 );
                 // The restore's own discontinuity, consumed here too.
                 //
@@ -4586,6 +4708,7 @@ async fn handle_ll_cmaf(
                     || state.generation_break(ll.generation);
                 state.playlist.push_back(row);
                 state.trim_playlist(config.playlist_window_segments());
+                closed_row = true;
             } else {
                 // A segment the origin does not hold is not advertised — the
                 // plain path's rule. The restore flag stays armed for the
@@ -4598,7 +4721,9 @@ async fn handle_ll_cmaf(
             }
         }
         // Open new segment.
-        if let Some(vs) = state.video_seg.as_ref() {
+        if outcome.new_segment_started
+            && let Some(vs) = state.video_seg.as_ref()
+        {
             let seq = vs.next_segment_number();
             let uri = default_segment_uri(seq);
             let url = format!("{}/{}", base_url, uri);
@@ -4621,6 +4746,7 @@ async fn handle_ll_cmaf(
                 base_pts_90k: vs.open_segment_base_pts_90k().unwrap_or(0),
                 generation: vs.generation(),
                 first_of_generation: vs.open_segment_first_of_generation(),
+                after_gap: vs.open_segment_after_gap(),
                 uri,
             });
             if state.availability_start_unix == 0 {
@@ -4761,12 +4887,15 @@ async fn handle_ll_cmaf(
     }
 
     // Update the manifest on every chunk emission so players see the
-    // new part advertised.
-    if did_emit && publish_hls {
+    // new part advertised — and once when a segment closed with none open
+    // after it (the open-segment cap), whose row no chunk follows to
+    // publish until the next random-access point, which may never come.
+    let closed_alone = closed_row && state.ll_current.is_none();
+    if (did_emit || closed_alone) && publish_hls {
         publish_ll_hls(state, config, init_name, m3u8_url, event_sender, flow_id)
             .await;
     }
-    if did_emit && publish_dash {
+    if (did_emit || closed_alone) && publish_dash {
         publish_ll_dash(state, config, mpd_url, event_sender, flow_id).await;
     }
 }
@@ -4859,7 +4988,8 @@ struct OpenSegmentRow<'a> {
     generation: u32,
     /// The open segment breaks the decode chain from the last closed row:
     /// it opened a generation, or names a different init from that row's,
-    /// or is this run's first after a restore. The closed row it becomes
+    /// or is this run's first after a restore, or follows a gap the
+    /// open-segment cap left. The closed row it becomes
     /// carries the same tag, so a player does not see one appear on a row
     /// it already parsed.
     breaks_chain: bool,
@@ -4952,8 +5082,10 @@ fn ll_playlist_entries(
 
 /// The playlist row a low-latency segment contributes when it closes.
 ///
-/// `next_base_dts_90k` is where the *following* segment starts, which is how
-/// long this one actually ran. `base_pts_90k`, the first sample's
+/// `next_base_dts_90k` is where this segment ended — where the *following*
+/// one starts, unless the open-segment cap closed it, which opens none
+/// ([`VideoSegmenter::closed_segment_end_dts_90k`]) — which is how long this
+/// one actually ran. `base_pts_90k`, the first sample's
 /// presentation time, is the key a sibling rendition recognises the segment
 /// by (see `FLOW_EPOCHS`). The segmenter cuts on the first IDR at or past
 /// the target, so that equals the target only when the GOP divides it; a 1.5 s
@@ -4967,6 +5099,10 @@ fn ll_playlist_entries(
 /// because it publishes on the final chunk PUT rather than waiting for the
 /// whole-segment PUT — drags its correct sibling along with it. It is the
 /// open-segment bug one magnitude down.
+///
+/// `breaks_chain`: the segment opened a generation or followed a gap the
+/// open-segment cap left, so its row carries `#EXT-X-DISCONTINUITY` — the
+/// tag its open row carried ([`OpenSegmentRow::breaks_chain`]).
 #[allow(clippy::too_many_arguments)]
 fn closed_ll_entry(
     flow_id: &str,
@@ -4978,7 +5114,7 @@ fn closed_ll_entry(
     nominal_segment_secs: f64,
     now: chrono::DateTime<chrono::Utc>,
     generation: u32,
-    first_of_generation: bool,
+    breaks_chain: bool,
 ) -> M3u8Entry {
     let seg_secs = next_base_dts_90k
         .filter(|next| *next > base_dts_90k)
@@ -4996,7 +5132,7 @@ fn closed_ll_entry(
         parts: Vec::new(),
         init_uri: (generation > 0).then(|| init_object_name(generation)),
         program_date_time: Some(pdt),
-        discontinuity: discontinuity || first_of_generation,
+        discontinuity: discontinuity || breaks_chain,
     }
 }
 
@@ -5019,6 +5155,7 @@ async fn publish_ll_hls(
             generation: ll.generation,
             // Peeked, not taken: the close is what consumes the restore flag.
             breaks_chain: ll.first_of_generation
+                || ll.after_gap
                 || state.restore_discontinuity
                 || state.generation_break(ll.generation),
         }),
@@ -6643,6 +6780,56 @@ seg-00042.m4s?token=abc
             closed += 1;
         }
         assert_eq!(closed, 5, "the segmenter did not close the segments this test is about");
+    }
+
+    /// A segment the open-segment cap closed is listed at the length it ran,
+    /// though no segment opens where it ended (edge#212): read off the open
+    /// segment's base, as this was, the row fell back to the nominal 2 s for
+    /// a 60 s segment, and dated the flow 58 s off.
+    #[test]
+    fn a_row_the_cap_closes_takes_its_length_from_the_segmenter() {
+        let flow = "flow-ll-cap-close";
+        let origin = ts("2026-08-27T00:00:00.000Z");
+        let mut state = CmafState::new();
+        let mut seg = VideoSegmenter::new(
+            VideoTrack::from_h264(vec![0x67, 0x42, 0xC0, 0x1E], vec![0x68, 0xCE]),
+            2.0,
+        );
+        seg.cap_open_segments();
+        state.video_seg = Some(seg);
+        let (idr, p) = (vec![vec![0x65, 0xB8]], vec![vec![0x41, 0x00]]);
+        let mut capped = None;
+        for n in 0..2_000u64 {
+            let outcome = state.video_seg.as_mut().expect("segmenter").push(
+                if n == 0 { &idr } else { &p },
+                Some(n * 3_600),
+                0,
+                n == 0,
+            );
+            if outcome.closed_at_cap() {
+                capped = outcome.completed_video;
+                break;
+            }
+        }
+        let seg = capped.expect("the cap closed the segment");
+        assert_eq!(state.video_seg.as_ref().and_then(|v| v.open_segment_base_dts_90k()), None);
+        let next_base = state.closed_segment_end_dts_90k();
+        assert_eq!(next_base, Some(seg.base_dts_90k + seg.duration_90k));
+        let row = closed_ll_entry(
+            flow,
+            seg.sequence_number,
+            default_segment_uri(seg.sequence_number),
+            seg.base_dts_90k,
+            seg.base_pts_90k,
+            next_base,
+            2.0,
+            at(origin, 60.0),
+            0,
+            false,
+        );
+        assert!((row.duration_secs - 60.0).abs() < 1e-9, "#EXTINF:{:.3}", row.duration_secs);
+        let pdt = row.program_date_time.expect("a closed row is always dated");
+        assert!((pdt - origin).num_milliseconds().abs() <= 5, "dated off its own content");
     }
 
     /// The in-progress row never advertises less media than the parts listed

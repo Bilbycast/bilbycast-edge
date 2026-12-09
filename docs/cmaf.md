@@ -293,16 +293,14 @@ HEVC source with CRAs:
 A source that still gives the segmenter nowhere to start or close a
 segment — gradual decoding refresh alone (an intra-refresh encoder, whether
 joined after its one IDR or caught at it), intra pictures with no recovery
-point, or no parameter sets at all — publishes nothing, as before: no
-segment at all, or none after the one its last random-access point opened,
-which standard mode then holds in memory, unpublished, for as long as the
-source runs (a low-latency output keeps publishing that segment's parts, and
-its playlist lists every one of them, growing with each; see [Known
-limitations](#known-limitations)). A source whose random-access points are
+point, or no parameter sets at all — publishes no segment at all, or none
+after the one its last random-access point opened, which the [open-segment
+cap](#a-segment-no-random-access-point-closes) closes and publishes a
+minute in. A source whose random-access points are
 further apart than the wait below does publish segments: each random-access
 point at or past the target closes the open one, so its segments are as long
-as its GOP, longer than `segment_duration_secs`. What changed is that both
-are reported.
+as its GOP, longer than `segment_duration_secs`, up to the cap. What changed
+is that both are reported.
 
 Each passthrough output times a **wait**: the video that has arrived since
 the last random-access point the segmenter took, or since the output
@@ -324,9 +322,10 @@ been reported, carries on, so a flow switching between two such sources
 faster than the threshold is still reported. Past **max(10 s, 3 ×
 `segment_duration_secs`)** the wait raises a Warning
 `cmaf_no_random_access`, once, whose `reason` says which case it is and
-whose `segment_open` whether a segment is open that cannot close (the old
-source's after an input switch, or the source's own after its last
-random-access point) or none has started; the random-access point that
+whose `segment_open` whether a segment is open that no random-access point
+has closed (the source's own after its last random-access point, which the
+cap below closes, or the old source's after an input switch, which waits
+for the new source's) or none has started; the random-access point that
 ends a reported wait raises Info `cmaf_random_access_found`. Both are in
 [`events-and-alarms.md`](events-and-alarms.md#cmaf). After a reported wait
 has ended, no other is reported until a discontinuity, or until the source
@@ -338,6 +337,63 @@ that recovers and later loses random access — an encoder switched to
 periodic intra refresh under the same connection and PMT, which brings no
 discontinuity — raises it again. An output with `video_encode` is not
 watched: its segments start on its own encoder's IDRs.
+
+### A segment no random-access point closes
+
+A passthrough segment is closed at the next random-access point at or past
+the target, however far that is. One that has run **60 s** of decode time,
+or holds **48 MiB** (each sample charged its bytes and 64 more), with none
+to close on is closed regardless, the **open-segment cap**
+(`segmenter::OPEN_SEGMENT_CAP_90K` / `OPEN_SEGMENT_CAP_BYTES`, edge#212):
+
+- It closes at the first picture presenting after every picture in it, so
+  on a source with B-frames the segment presents frame after frame with no
+  hole; finding none within 2 s or 8 MiB more, it closes at whatever picture
+  is there. Its video is at most 56 MiB, which with its audio stays under
+  the 64 MiB a bilbycast-relay origin takes in one object. It is published
+  at the length it ran — `#EXTINF:60.000`, and a low-latency output closes
+  its PUT and publishes its playlist then, the closed row with no open row
+  after it.
+- From that picture on, the source's video is dropped until a random-access
+  point (one whose parameter sets are complete, as after a switch), and
+  nothing is held meanwhile. That point opens the next segment, with its
+  leading pictures dropped, as after a switch; the segment's row carries
+  `#EXT-X-DISCONTINUITY` (open and closed, on a low-latency output, whose
+  first part is still `INDEPENDENT=YES`), and a muxed output's audio from
+  the dropped stretch is dropped with it, so the fragment's audio starts
+  with its first picture. A parameter-set change waiting for that point is
+  applied there, under the same tag. Every published segment still starts
+  on a sync sample.
+- The wait gives way to nothing else: not an H.264 gradual-refresh recovery
+  point, nor a limit, as a [seam](#decode-order)'s does. So an intra-refresh
+  encoder caught at its one IDR publishes that segment, a minute of it, and
+  nothing after it until it sends a random-access point — and holds nothing
+  meanwhile, where it used to hold its segment, unpublished, growing at its
+  bitrate for as long as it ran (about 3.6 GB an hour at 8 Mb/s), and a
+  low-latency output listed every part of it in a playlist growing without
+  end, until the origin's object limit or the PUT's deadline cut it and
+  nothing more was published. A source like that needs `video_encode`.
+- A random-access point the next GOP would take past 48 MiB, if it is as big
+  as the last, cuts the segment there, short of the target, so a source with
+  random-access points reaches the byte cap only with a GOP bigger than
+  that, and is cut at its random-access points rather than dropped.
+- 60 s is six times x264's default GOP (250 frames, 10 s at 25 fps), so a
+  250-frame GOP is cut only below about 4.2 fps, and past the 30 s `cmaf_no_random_access` waits at most, so that
+  Warning always comes first. The cap itself raises no event; a log line
+  says each close, at most once a minute (see
+  [`events-and-alarms.md`](events-and-alarms.md#cmaf--cmaf-ll-output-cmaf)).
+- Passthrough only. A `video_encode` output's encoder sends a random-access
+  point every `gop_size` frames, which the operator set, and is not capped.
+
+Audio follows it. A muxed output buffers each segment's audio until its
+video closes; it sheds that audio only past the longest a capped segment
+runs and a segment more (64 s at a 2 s target), so a long GOP's segment
+carries all of its audio, where until edge#212 the buffer was shed at four
+segments (8 s at a 2 s target) and a 10 s GOP's segment lost most of its
+audio. A video-only output — low latency, encryption, or audio found after
+the init — buffers none at all.
+
+What it costs is under [Known limitations](#known-limitations).
 
 ### After an input switch
 
@@ -1992,7 +2048,19 @@ Per segment, the edge:
    current PUT and opens the next. The row the closed segment contributes is
    dated — and given its `EXTINF` — by how long it *actually* ran, which is the
    next segment's base DTS minus its own; see [A segment is dated by the length
-   it actually ran](#a-segment-is-dated-by-the-length-it-actually-ran).
+   it actually ran](#a-segment-is-dated-by-the-length-it-actually-ran). At the
+   [open-segment cap](#a-segment-no-random-access-point-closes) it closes the
+   PUT and opens none until the next random-access point, publishing the
+   playlist and MPD then, so the closed row is listed at once.
+
+A segment's PUT is open for as long as the segment is, so it runs under a
+deadline of its own: the longest a passthrough segment runs (62 s, the cap
+and the 2 s it may look for a clean picture past it) and 30 s more, where
+every other upload has the client's 30 s. Under that 30 s, as before
+edge#212, every segment longer than 30 s — a GOP past it, or one the cap
+closes — was cut part-way (57 parts of 500 ms) and never listed. A
+`video_encode` output's GOP is the operator's, and one longer than 62 s is
+still cut.
 
 **Ingest requirements.** The ingest endpoint must support HTTP/1.1
 chunked transfer encoding on PUT requests with indefinite body length.
@@ -2053,6 +2121,14 @@ dash.js 4.x. Edge cases:
 - `@startNumber` is set to the newest segment on every publish, so the MPD
   addresses the live edge rather than the rolling window that
   `timeShiftBufferDepth` advertises. Browser DVR is served over HLS today.
+- **Segment times assume the target length.** The `$Number$` template with a
+  fixed `duration` puts segment `n` at `n ×` the target, so a segment longer
+  than the target (a long GOP, one the [open-segment
+  cap](#a-segment-no-random-access-point-closes) closes) and the gap the cap
+  leaves before the next put the template's times off the media. The gap
+  gets no signal here — HLS has its `#EXT-X-DISCONTINUITY` — for the reason
+  above: one `Period`. `startWithSAP="1"` stays true, since every segment
+  still starts on a sync sample.
 
 ## HEVC `hvc1` vs `hev1`
 
@@ -2254,7 +2330,13 @@ should set up a URL-rewriting reverse proxy in front of their ingest.
   pushed until it cuts) and by the segmenter's own
   `the_open_segment_begins_where_the_closed_one_ended`, which pins the identity
   underneath it. Verified by mutation: reverting the derivation to `None` fails
-  exactly that one test and leaves the other 155 green.
+  exactly that one test and leaves the other 155 green. Since edge#212 it reads
+  where the segmenter says the closed segment ended
+  (`VideoSegmenter::closed_segment_end_dts_90k`), not the open segment's base,
+  which after a close at the [open-segment
+  cap](#a-segment-no-random-access-point-closes) does not exist:
+  `a_row_the_cap_closes_takes_its_length_from_the_segmenter` pins that, and
+  fails when the derivation reads the open base again.
 - **Interop matrix**
   (`testbed/scripts/cmaf_full_interop_test.sh`): 6 scenarios — H.264
   HLS, H.264 HLS+DASH, HEVC DASH, H.264 LL with chunks, CENC `cenc`,
@@ -2432,22 +2514,35 @@ backward decode steps to none.
   one playing on through the boundary loses nothing. The tags are written
   for every source alike, since the output does not know at the first
   playlist whether any segment will open on one.
-- **A segment no random-access point closes has no bound.** In standard
-  mode the open segment holds every access unit until a random-access point
-  at or past the target closes it. A source that sends none after the one
-  that opened it — an intra-refresh encoder caught at its one IDR — grows
-  it, unpublished, for as long as it runs: about 3.6 GB an hour at 8 Mb/s.
-  An input switch to a source with none leaves the old source's segment
-  open too, unpublished, though it no longer grows: what the new source
-  sends is dropped while the output waits for its random-access point. A low-latency output sends the
-  segment's samples out as parts as they come, so the samples do not pile up
-  there, but its list of the open segment's parts does: every part stays
-  listed in the playlist, which is rebuilt and PUT after each part — after an
-  hour of 500 ms parts, some 7,200 `#EXT-X-PART` rows, a playlist of about
-  400 KB PUT twice a second, and still growing. Either is reported, as Warning
-  `cmaf_no_random_access` with `segment_open: true` after max(10 s, three
-  segments) (see [Random-access points](#random-access-points)), not
-  bounded.
+- **The open-segment cap drops video.** A segment no random-access point
+  closes is closed at 60 s or 48 MiB and the source's video dropped until
+  its next random-access point (see [A segment no random-access point
+  closes](#a-segment-no-random-access-point-closes)). A source whose
+  random-access points are further apart than that — a camera at 4 fps or
+  less with 250-frame GOPs, a "smart codec" stretching its GOP over a still
+  scene, or more than 48 MiB between random-access points (about 40 Mb/s at
+  10 s GOPs) — loses video from the cap to its next one in every GOP, behind
+  an `#EXT-X-DISCONTINUITY` each time (a player that handles frequent
+  discontinuities badly stutters), where it used to publish every picture,
+  in segments a bilbycast-relay origin refused past 64 MiB. A
+  source with none after its first (an intra-refresh encoder caught at its
+  one IDR) publishes that segment and nothing after it, and needs
+  `video_encode`. A segment the cap closes raises `#EXT-X-TARGETDURATION` to
+  its length, 60 s or a little more, and the tag never comes down for the
+  life of the output (RFC 8216), so a player joining sits up to three times
+  that behind live (`HOLD-BACK` on a low-latency output); a long GOP does the
+  same at its own length. DASH signals no gap
+  (see [DASH manifest](#dash-manifest)). A random-access point that steps
+  back after the gap, within 3 s of the closed segment's last picture (a
+  source looping back), opens the next segment at its own time, behind the
+  end of the one published, the tag between them. An input switch to a
+  source with no random-access point leaves the old source's segment open,
+  unpublished, though it no longer grows: what the new source sends is
+  dropped while the output waits for its random-access point, and the cap,
+  which closes a segment only as a picture is added to it, does not close
+  it. Both are reported, as Warning `cmaf_no_random_access` with
+  `segment_open: true` after max(10 s, three segments) (see
+  [Random-access points](#random-access-points)).
 - **A seam costs one source's pictures in the overlap.** Where a
   random-access point steps back (see [Decode order](#decode-order)),
   passthrough drops the outgoing source's pictures from the point on, up to

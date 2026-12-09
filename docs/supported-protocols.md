@@ -250,7 +250,7 @@ bilbycast-edge is a media gateway supporting multiple transport protocols for pr
   - Codec work runs in `tokio::task::block_in_place`; each output reads the broadcast through an intake that queues up to 32 MiB while the output waits on the origin, so a slow upload costs latency rather than video; LL chunked PUT uses a per-segment `mpsc` of two segments' chunks with `try_send` + drop-on-full, so the output never waits on it
 - **Limitations:**
   - Output only. Standard mode adds 1-4 s latency; LL targets <3 s
-  - Source must emit a random-access point (an IDR, an H.264 intra picture carrying a recovery point of count 0, an HEVC IRAP) at least every `segment_duration_secs` unless `video_encode` is set; a passthrough output with none for max(10 s, three segments) raises `cmaf_no_random_access`
+  - Source must emit a random-access point (an IDR, an H.264 intra picture carrying a recovery point of count 0, an HEVC IRAP) at least every `segment_duration_secs` unless `video_encode` is set; a passthrough output with none for max(10 s, three segments) raises `cmaf_no_random_access`, and a passthrough segment no random-access point closes is closed at 60 s or 48 MiB, the source's video dropped until the next one
   - LL ingests must accept HTTP/1.1 chunked transfer encoding on PUT (every major CDN does; static nginx does not)
 - **Reference:** [`docs/cmaf.md`](cmaf.md)
 

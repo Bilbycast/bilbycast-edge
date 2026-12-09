@@ -11,11 +11,14 @@
 //!
 //! Video drives segment boundaries. Each random-access point — an IDR, an
 //! HEVC IRAP, or on passthrough an H.264 recovery point of count 0 (edge#212)
-//! — at or after `last_cut_dts + target_duration_90k` opens a new segment. Audio
-//! frames are buffered into the *current* video segment as they arrive
-//! and flushed atomically when the video boundary fires. This keeps
-//! audio and video PTS aligned to the segment without imposing a
-//! second cut decision on the audio path.
+//! — at or after `last_cut_dts + target_duration_90k` opens a new segment. A
+//! passthrough segment that none closes is closed at the open-segment cap
+//! ([`OPEN_SEGMENT_CAP_90K`] or [`OPEN_SEGMENT_CAP_BYTES`]), and the video
+//! dropped until a random-access point opens the next one, after the gap
+//! (edge#212). Audio frames are buffered into the *current* video segment
+//! as they arrive and flushed atomically when the video boundary fires.
+//! This keeps audio and video PTS aligned to the segment without imposing
+//! a second cut decision on the audio path.
 //!
 //! All codec work (audio decode/encode, video decode/encode) runs in
 //! `tokio::task::spawn_blocking` workers fed by bounded mpsc channels.
@@ -171,6 +174,51 @@ pub const MAX_COMPOSITION_OFFSET_90K: u64 = 2 * 90_000;
 /// (`encode::VideoReencoder`).
 pub(super) const REORDER_SLACK_90K: u64 = MAX_COMPOSITION_OFFSET_90K + 90_000;
 
+/// How long (decode time) an open passthrough segment runs with no
+/// random-access point to close on before it is closed regardless
+/// ([`VideoSegmenter::cap_open_segments`], edge#212): six times x264's
+/// default GOP (250 frames, 10 s at 25 fps), so a 250-frame GOP is cut only
+/// below about 4.2 fps; and past the
+/// 30 s that `random_access::threshold` reaches at most, so the
+/// `cmaf_no_random_access` Warning always comes first.
+pub(super) const OPEN_SEGMENT_CAP_90K: u64 = 60 * 90_000;
+
+/// How much an open passthrough segment holds before it is closed regardless
+/// (see [`OPEN_SEGMENT_CAP_90K`]), each sample charged its length-prefixed
+/// bytes and [`SAMPLE_OVERHEAD_BYTES`]. A random-access point cuts early
+/// where the next GOP, if it is like the last, would not fit
+/// ([`VideoSegmenter::push`]), so a source with random-access points
+/// reaches it only with a GOP bigger than this.
+pub(super) const OPEN_SEGMENT_CAP_BYTES: u64 = 48 << 20;
+
+/// How much further than [`OPEN_SEGMENT_CAP_BYTES`] an open segment may grow
+/// while the cap looks for a picture to close it cleanly at. With it, a
+/// capped segment's video is at most 56 MiB, and its muxed fragment — with
+/// up to [`OPEN_SEGMENT_MAX_RUN_90K`] and a segment of AAC (2.5 MB at 320
+/// kbit/s) and its `moof` — stays under the 64 MiB a bilbycast-relay origin
+/// takes in one object (`MAX_OBJECT_BYTES`, bilbycast-relay
+/// `src/distribution/origin.rs`; another repository, so nothing checks the
+/// two agree).
+const OPEN_SEGMENT_CUT_SLACK_BYTES: u64 = 8 << 20;
+
+/// The longest an open passthrough segment runs: [`OPEN_SEGMENT_CAP_90K`],
+/// and [`MAX_COMPOSITION_OFFSET_90K`] past it looking for a clean picture to
+/// close it at — one presenting after every picture in the segment, so that
+/// on a source with B-frames the closed segment presents with no hole —
+/// past which the cut is made whatever the picture.
+pub(super) const OPEN_SEGMENT_MAX_RUN_90K: u64 = OPEN_SEGMENT_CAP_90K + MAX_COMPOSITION_OFFSET_90K;
+
+/// What one queued sample costs besides its bytes, charged against
+/// [`OPEN_SEGMENT_CAP_BYTES`] so the cap bounds memory however small the
+/// access units are.
+const SAMPLE_OVERHEAD_BYTES: u64 = 64;
+
+/// What a sample of `nalus` is charged against [`OPEN_SEGMENT_CAP_BYTES`]:
+/// its length-prefixed NAL units, and [`SAMPLE_OVERHEAD_BYTES`].
+fn sample_cost(nalus: &[Vec<u8>]) -> u64 {
+    nalus.iter().map(|n| n.len() as u64 + 4).sum::<u64>() + SAMPLE_OVERHEAD_BYTES
+}
+
 /// The newer of `newest` and `now`, the newest timestamp of a stream so
 /// far: one behind it by [`REORDER_SLACK_90K`] or more is a source
 /// restarting below its old timeline, and is followed.
@@ -216,6 +264,12 @@ pub struct CompletedSegment {
     /// is a decode discontinuity whatever the clock says, and the row that
     /// lists it has to say so.
     pub first_of_generation: bool,
+    /// True for the segment a random-access point opened after the
+    /// open-segment cap closed the one before it and video was dropped
+    /// until then ([`VideoSegmenter::cap_open_segments`]): its media does
+    /// not follow on from the last segment's, and the row that lists it has
+    /// to say so.
+    pub after_gap: bool,
     /// The codec the samples were filtered and must be encrypted under —
     /// the track's at the cut, which a rotation applied by the same push
     /// has already replaced by the time the caller looks.
@@ -303,6 +357,22 @@ pub struct VideoSegmenter {
     /// a seam can no longer take back. Drained parts are published as they
     /// go, and the pictures still queued may present before them.
     released_pts: Option<u64>,
+    /// The open segment is closed at [`OPEN_SEGMENT_CAP_90K`] or
+    /// [`OPEN_SEGMENT_CAP_BYTES`] ([`Self::cap_open_segments`]).
+    cap: bool,
+    /// What the open segment's samples are charged against
+    /// [`OPEN_SEGMENT_CAP_BYTES`] ([`sample_cost`]) — every one pushed into
+    /// it, those drained as low-latency parts included, which are in the
+    /// object the segment's PUT is writing all the same.
+    open_bytes: u64,
+    /// The part of `open_bytes` from the last random-access point on: at
+    /// the next one, the GOP just ended.
+    gop_bytes: u64,
+    /// Set when a wait the cap armed ends on the random-access point that
+    /// opens the segment, carried onto it as `open_first_of_generation` is.
+    open_after_gap: bool,
+    /// Where the last segment to close ended (90 kHz decode time).
+    last_closed_end_dts: Option<u64>,
 }
 
 /// A wait for a random-access point (see [`VideoSegmenter::await_random_access`]).
@@ -319,6 +389,10 @@ struct RandomAccessWait {
     /// A seam armed it, or met it: the decode time (90 kHz) of the
     /// random-access point it dropped, from which its limit runs.
     seam_dts: Option<u64>,
+    /// The open-segment cap armed it: the segment was closed with no
+    /// random-access point to close on ([`VideoSegmenter::cap_open_segments`]),
+    /// and the one the point that ends this wait opens follows a gap.
+    after_cap: bool,
 }
 
 impl RandomAccessWait {
@@ -341,7 +415,12 @@ impl RandomAccessWait {
     /// published, sending nothing but gradual refresh after its one IDR —
     /// and waited on for one alone its video stopped for good. Never a wait
     /// a stream discontinuity armed or met: a segment is cut where that one
-    /// ends, so it ends on a random-access point alone.
+    /// ends, so it ends on a random-access point alone. Nor the open-segment
+    /// cap's, which a segment opens where it ends, and which bounds what an
+    /// output holds of a source sending no random-access point: given way
+    /// to, an intra-refresh source's segments would run to the cap one
+    /// after another, each opening on a picture no decoder can start on,
+    /// where waited on it publishes nothing after its first (edge#212).
     fn gives_way_at(
         &self,
         dts: u64,
@@ -349,10 +428,13 @@ impl RandomAccessWait {
         limit_90k: u64,
         gradual_refresh: impl FnOnce() -> bool,
     ) -> Option<WaitEnd> {
+        if self.discontinuity || self.after_cap {
+            return None;
+        }
         let (Some((d, p)), Some(since)) = (self.past, self.seam_dts) else {
             return None;
         };
-        if self.discontinuity || dts <= d || pts <= p {
+        if dts <= d || pts <= p {
             return None;
         }
         if gradual_refresh() {
@@ -372,6 +454,9 @@ pub struct Waited {
     /// and the segment was cut here; else a seam's overlap reached media
     /// already released, and the new source joins it here.
     pub discontinuity: bool,
+    /// The open-segment cap armed it ([`VideoSegmenter::cap_open_segments`]):
+    /// the segment opening here follows a gap.
+    pub after_cap: bool,
     /// What the access unit that ended it was.
     pub ended_on: WaitEnd,
 }
@@ -436,9 +521,12 @@ struct PendingVideoSample {
 pub struct PushOutcome {
     /// Set if a previously-open video segment closed because of this
     /// frame's IDR (and the previous segment had reached the duration
-    /// target, or a track rotation forced the cut). The bytes inside are
-    /// the *video-only* fMP4 segment; callers that want a muxed segment
-    /// should drain the audio buffer concurrently.
+    /// target, or a track rotation forced the cut) — or, with
+    /// `new_segment_started` false, because the open segment reached its
+    /// cap with no random-access point to close on, which drops this frame
+    /// and every one after it until one ([`Self::closed_at_cap`]). The bytes
+    /// inside are the *video-only* fMP4 segment; callers that want a muxed
+    /// segment should drain the audio buffer concurrently.
     pub completed_video: Option<CompletedSegment>,
     /// True iff this frame opened a new segment. Callers use this to
     /// signal the audio segmenter to flush its buffered frames into
@@ -455,6 +543,15 @@ pub struct PushOutcome {
     /// Set when this access unit was a random-access point stepping back: a
     /// seam, and what it did.
     pub seam: Option<Seam>,
+}
+
+impl PushOutcome {
+    /// The open segment closed at the cap ([`VideoSegmenter::cap_open_segments`]):
+    /// a segment closed and none opened, which only the cap does — a
+    /// random-access point that closes one opens the next.
+    pub fn closed_at_cap(&self) -> bool {
+        self.completed_video.is_some() && !self.new_segment_started
+    }
 }
 
 impl VideoSegmenter {
@@ -495,7 +592,52 @@ impl VideoSegmenter {
                 * 90_000.0) as u64,
             leading: LeadingPictures::default(),
             released_pts: None,
+            cap: false,
+            open_bytes: 0,
+            gop_bytes: 0,
+            open_after_gap: false,
+            last_closed_end_dts: None,
         }
+    }
+
+    /// Bound the open segment (edge#212): one that runs
+    /// [`OPEN_SEGMENT_CAP_90K`] of decode time, or holds
+    /// [`OPEN_SEGMENT_CAP_BYTES`], with no random-access point to close on
+    /// is closed at the first picture from there that presents after every
+    /// picture in it (or, finding none, [`OPEN_SEGMENT_MAX_RUN_90K`] or
+    /// [`OPEN_SEGMENT_CUT_SLACK_BYTES`] further on, at whatever picture is
+    /// there), and every access unit from that picture on is dropped until a
+    /// random-access point, which opens the next segment after the gap
+    /// ([`CompletedSegment::after_gap`]) and has its leading pictures dropped
+    /// ([`LeadingPictures`]: they reference pictures the gap dropped). Every
+    /// segment still opens on a random-access point. The wait gives way to
+    /// nothing else — neither a gradual-refresh recovery point nor a limit,
+    /// as a seam's does — so a source sending no random-access point (an
+    /// intra-refresh encoder caught at its one IDR) publishes its first
+    /// segment and nothing after it, and holds nothing meanwhile. Before
+    /// the cap, such a source's segment grew at the source's bitrate for as
+    /// long as it ran, unpublished; a low-latency one's parts were listed
+    /// without end.
+    ///
+    /// For passthrough only: a `video_encode` output's encoder sends a
+    /// random-access point every `gop_size` frames, which the operator set.
+    pub fn cap_open_segments(&mut self) {
+        self.cap = true;
+    }
+
+    /// Whether the segment open now follows a gap the cap left — see
+    /// [`CompletedSegment::after_gap`], which the low-latency path needs
+    /// before the segment closes, as with
+    /// [`Self::open_segment_first_of_generation`].
+    pub fn open_segment_after_gap(&self) -> bool {
+        self.open_after_gap
+    }
+
+    /// Where (90 kHz decode time) the last segment to close ended: the
+    /// random-access point that cut it, or, at the cap, the first picture
+    /// the cap dropped.
+    pub fn closed_segment_end_dts_90k(&self) -> Option<u64> {
+        self.last_closed_end_dts
     }
 
     /// The init generation the segments being cut now belong to.
@@ -684,6 +826,15 @@ impl VideoSegmenter {
     /// random-access point stepping back — a lone broken stamp — is still
     /// held a tick on, and so is a random-access point stepping back behind
     /// placed pictures alone.
+    ///
+    /// **A capped segment ([`Self::cap_open_segments`]) closes at the cap**
+    /// when no random-access point has closed it: `completed_video` with
+    /// `new_segment_started` false ([`PushOutcome::closed_at_cap`]), the
+    /// access unit pushed and every one after it dropped until a
+    /// random-access point opens the next segment, after the gap. It is
+    /// judged after the hold above, on the decode time held, and after the
+    /// cut at a random-access point, which a point past the cap always
+    /// makes.
     pub fn push(
         &mut self,
         nalus: &[Vec<u8>],
@@ -808,10 +959,10 @@ impl VideoSegmenter {
         // below its old timeline, short of a wrap — is followed, or the
         // picture's position would stay stale until it climbed past the old
         // maximum.
+        let newest_before = self.newest_pts;
         self.newest_pts = Some(newest_of(self.newest_pts, unwrapped));
 
         let mut completed = None;
-        let mut completed_samples: Option<(u64, u64, Vec<Sample>)> = None;
         let mut new_segment_started = false;
         if is_keyframe {
             // A pending rotation cuts here whatever the elapsed time says:
@@ -834,34 +985,21 @@ impl VideoSegmenter {
                 // under the target, and the segment ran on to the next one:
                 // 3.98 s at a 29.97 fps loop, two GOPs in one segment.
                 let frame = self.frame_step_90k();
-                let reached = elapsed + frame > self.target_duration_90k;
+                // A capped segment is cut here too, short of the target,
+                // when the next GOP, if it is as big as the last, would take
+                // it past the byte cap: a source with random-access points
+                // is then cut at one rather than closed at the cap mid-GOP
+                // and its video dropped to the next.
+                let reached = elapsed + frame > self.target_duration_90k
+                    || (self.cap && self.open_bytes + self.gop_bytes > OPEN_SEGMENT_CAP_BYTES);
                 if (reached || rotating) && !self.samples.is_empty() {
-                    let first_pending_dts_90k = self.samples[0].dts;
-                    let base_pts_90k = self.segment_base_pts.unwrap_or(base);
-                    self.release_pts(self.samples.len());
-                    let (seq, sb, samples) = self.snapshot_samples(dts);
-                    completed = Some(CompletedSegment {
-                        sequence_number: seq,
-                        duration_90k: dts.saturating_sub(sb),
-                        bytes: super::fmp4::build_video_segment(seq as u32, sb, &samples),
-                        kind: SegmentKind::Video,
-                        base_dts_90k: sb,
-                        base_pts_90k,
-                        generation: self.generation,
-                        first_of_generation: std::mem::take(&mut self.open_first_of_generation),
-                        codec: self.track.codec,
-                        first_pending_dts_90k,
-                    });
-                    completed_samples = Some((seq, sb, samples));
-                    self.samples.clear();
-                    self.segment_base_dts = Some(dts);
-                    self.segment_base_pts = Some(unwrapped);
-                    new_segment_started = true;
+                    completed = Some(self.close_open_segment(dts));
                 }
             }
             if self.segment_base_dts.is_none() {
                 self.segment_base_dts = Some(dts);
                 self.segment_base_pts = Some(unwrapped);
+                self.open_after_gap = waited.as_ref().is_some_and(|(w, _)| w.after_cap);
                 new_segment_started = true;
             }
             if let Some(track) = self.pending_track.take() {
@@ -879,6 +1017,30 @@ impl VideoSegmenter {
             VideoCodec::H264 => filter_frame_nalus_h264(nalus),
             VideoCodec::H265 => filter_frame_nalus_h265(nalus),
         };
+        let cost = sample_cost(&filtered);
+        let waited = waited.map(|(w, ended_on)| Waited {
+            access_units: w.dropped,
+            discontinuity: w.discontinuity,
+            after_cap: w.after_cap,
+            ended_on,
+        });
+        // The cap (see `cap_open_segments`): a random-access point past it
+        // has cut the segment above, which nothing else here can.
+        if !is_keyframe && self.reaches_cap(dts, unwrapped, newest_before, cost) {
+            let (segment, samples) = self.close_open_segment(dts);
+            // This access unit is the first the wait drops.
+            self.awaiting =
+                Some(RandomAccessWait { dropped: 1, after_cap: true, ..RandomAccessWait::default() });
+            return PushOutcome {
+                completed_video: Some(segment),
+                new_segment_started: false,
+                completed_video_samples: Some(samples),
+                waited,
+                seam,
+            };
+        }
+        self.open_bytes += cost;
+        self.gop_bytes = if is_keyframe { cost } else { self.gop_bytes + cost };
         self.samples.push(PendingVideoSample {
             dts,
             pts: unwrapped,
@@ -886,17 +1048,61 @@ impl VideoSegmenter {
             is_sync: is_keyframe,
         });
 
-        PushOutcome {
-            completed_video: completed,
-            new_segment_started,
-            completed_video_samples: completed_samples,
-            waited: waited.map(|(w, ended_on)| Waited {
-                access_units: w.dropped,
-                discontinuity: w.discontinuity,
-                ended_on,
-            }),
-            seam,
-        }
+        let (completed_video, completed_video_samples) = completed.unzip();
+        PushOutcome { completed_video, new_segment_started, completed_video_samples, waited, seam }
+    }
+
+    /// Whether the open segment closes at the cap ahead of an access unit
+    /// that is not a random-access point — decoding at `dts`, presenting at
+    /// `pts`, costing `cost` ([`sample_cost`]) — with `newest` the newest
+    /// presentation time pushed before it: once the segment has run
+    /// [`OPEN_SEGMENT_CAP_90K`], or would hold more than
+    /// [`OPEN_SEGMENT_CAP_BYTES`] with it, at the first picture presenting
+    /// after every one before it, so the segment closed presents with no
+    /// hole where a source with B-frames sends a reordered picture after it;
+    /// past [`OPEN_SEGMENT_MAX_RUN_90K`] or [`OPEN_SEGMENT_CUT_SLACK_BYTES`]
+    /// more, at whatever picture is there.
+    fn reaches_cap(&self, dts: u64, pts: u64, newest: Option<u64>, cost: u64) -> bool {
+        let Some(base) = self.segment_base_dts.filter(|_| self.cap && !self.samples.is_empty()) else {
+            return false;
+        };
+        let elapsed = dts.saturating_sub(base);
+        let bytes = self.open_bytes + cost;
+        let over = elapsed >= OPEN_SEGMENT_CAP_90K || bytes > OPEN_SEGMENT_CAP_BYTES;
+        let forced = elapsed >= OPEN_SEGMENT_MAX_RUN_90K
+            || bytes > OPEN_SEGMENT_CAP_BYTES + OPEN_SEGMENT_CUT_SLACK_BYTES;
+        over && (forced || newest.is_none_or(|n| pts > n))
+    }
+
+    /// Close the open segment, its last sample running to `end_dts`, and
+    /// return it with the samples that built it (for a CENC or muxed
+    /// rebuild). No segment is open after it: a random-access point opens
+    /// the next. Every cut — at a random-access point, at the cap — goes
+    /// through here, so the two build their segments alike.
+    fn close_open_segment(&mut self, end_dts: u64) -> (CompletedSegment, (u64, u64, Vec<Sample>)) {
+        let first_pending_dts_90k = self.samples.first().map_or(end_dts, |s| s.dts);
+        self.release_pts(self.samples.len());
+        let (seq, sb, samples) = self.snapshot_samples(end_dts);
+        let segment = CompletedSegment {
+            sequence_number: seq,
+            duration_90k: end_dts.saturating_sub(sb),
+            bytes: super::fmp4::build_video_segment(seq as u32, sb, &samples),
+            kind: SegmentKind::Video,
+            base_dts_90k: sb,
+            base_pts_90k: self.segment_base_pts.unwrap_or(sb),
+            generation: self.generation,
+            first_of_generation: std::mem::take(&mut self.open_first_of_generation),
+            after_gap: std::mem::take(&mut self.open_after_gap),
+            codec: self.track.codec,
+            first_pending_dts_90k,
+        };
+        self.samples.clear();
+        self.segment_base_dts = None;
+        self.segment_base_pts = None;
+        self.open_bytes = 0;
+        self.gop_bytes = 0;
+        self.last_closed_end_dts = Some(end_dts);
+        (segment, (seq, sb, samples))
     }
 
     /// How far a random-access point decoding at `dts` and presenting at
@@ -981,6 +1187,9 @@ impl VideoSegmenter {
             return Some(seam(SeamResolved::Gated));
         }
         let pictures = self.samples.len() - keep;
+        let removed: u64 = self.samples[keep..].iter().map(|s| sample_cost(&s.nalus)).sum();
+        self.open_bytes = self.open_bytes.saturating_sub(removed);
+        self.gop_bytes = self.gop_bytes.saturating_sub(removed);
         self.samples.truncate(keep);
         // The pictures kept: the last decode time is theirs, and the newest
         // presentation time theirs or a released picture's. Each decodes
@@ -1185,16 +1394,25 @@ struct PendingAudioSample {
     data: Vec<u8>,
 }
 
-/// How much audio may accumulate before frames are shed, as a multiple of the
-/// segment target.
+/// How much audio (90 kHz) may accumulate before frames are shed, besides
+/// one segment target: the longest an open passthrough video segment runs
+/// before the cap closes it ([`OPEN_SEGMENT_MAX_RUN_90K`]).
 ///
-/// The muxed fragment drains the buffer every time a video segment closes, so
-/// running this far past the target means video has stopped closing segments —
-/// no IDR, or the video track gone. Nothing is being published in that state,
-/// so the oldest audio is dead weight; shedding it is what keeps a stalled
-/// video track from growing the buffer without bound. It is reported, not
-/// silent: `push` hands the shed audio back to the caller.
-const MAX_PENDING_AUDIO_MULTIPLE: u64 = 4;
+/// The muxed fragment drains the buffer every time a video segment closes,
+/// and the cap closes one at least that often, so running this far means
+/// video has stopped closing segments — no video, or video dropped until a
+/// random-access point after the cap. Nothing is being published in that
+/// state, so the oldest audio is dead weight; shedding it is what keeps a
+/// stalled video track from growing the buffer without bound. It is
+/// reported, not silent: `push` hands the shed audio back to the caller.
+///
+/// It was four segment targets until edge#212, which shed most of a long
+/// GOP's audio before its segment closed: a 10 s GOP (x264's and OBS's
+/// default 250 frames at 25 fps) against the default 2 s target lost 8 s
+/// of every segment's audio, and a capped 60 s segment would have carried
+/// its last 8 s alone. A `video_encode` output, whose segments the cap does
+/// not close, still sheds a GOP longer than this.
+const MAX_PENDING_AUDIO_90K: u64 = OPEN_SEGMENT_MAX_RUN_90K;
 
 /// The last-resort stride, in track ticks, for a frame with nothing after
 /// it: a fragment drained with nothing queued behind it, or the shed path.
@@ -1286,11 +1504,33 @@ impl AudioSegmenter {
         Trim::Trimmed { removed_90k: removed * 90_000 / rate }
     }
 
+    /// Remove the buffered frames decoding before `boundary_ts` (the
+    /// track's ticks, on the clock [`Self::take_pending_samples`] takes its
+    /// boundary on): the audio of a stretch whose video was dropped — after
+    /// the open-segment cap, up to the random-access point that opens the
+    /// next segment at `boundary_ts` ([`VideoSegmenter::cap_open_segments`]).
+    /// Kept, it went into that segment's fragment, ahead of its first
+    /// picture by as much as the gap. How much was removed, 90 kHz.
+    pub fn discard_before(&mut self, boundary_ts: u64) -> u64 {
+        let n = self.samples.iter().take_while(|f| f.dts_ts < boundary_ts).count();
+        if n == 0 {
+            return 0;
+        }
+        let first = self.samples[0].dts_ts;
+        let end = match self.samples.get(n) {
+            Some(next) => next.dts_ts,
+            None => self.samples[n - 1].dts_ts + Self::frame_stride(self.samples.make_contiguous()),
+        };
+        self.samples.drain(..n);
+        self.segment_base_dts = self.samples.front().map(|f| f.dts_ts);
+        (end - first) * 90_000 / u64::from(self.track.sample_rate.max(1))
+    }
+
     /// Append one AAC frame. PTS is the source 90 kHz value; we
     /// convert into the audio track timescale.
     ///
     /// Returns a segment only when audio has been **shed** — see
-    /// [`MAX_PENDING_AUDIO_MULTIPLE`]. In normal operation this is `None` and
+    /// [`MAX_PENDING_AUDIO_90K`]. In normal operation this is `None` and
     /// the buffer is drained by [`Self::take_pending_samples`] when the video
     /// segment closes.
     pub fn push(&mut self, frame: &[u8], pts90k: u64) -> Option<CompletedSegment> {
@@ -1312,10 +1552,12 @@ impl AudioSegmenter {
         // of audio carried per 2 s segment, silently.
         //
         // The buffer still has to be bounded, because a video track that has
-        // stopped producing IDRs never drains it.
+        // stopped closing segments never drains it.
         if let Some(base) = self.segment_base_dts {
             let elapsed = dts_ts.saturating_sub(base);
-            if elapsed >= self.target_duration_ts * MAX_PENDING_AUDIO_MULTIPLE {
+            let bound = MAX_PENDING_AUDIO_90K * u64::from(self.track.sample_rate) / 90_000
+                + self.target_duration_ts;
+            if elapsed >= bound {
                 let stride = Self::frame_stride(self.samples.make_contiguous());
                 return self.flush_current_segment(dts_ts + stride);
             }
@@ -1471,6 +1713,7 @@ impl AudioSegmenter {
             // audio-only segment path has no init generation of its own.
             generation: 0,
             first_of_generation: false,
+            after_gap: false,
             // Audio is never encrypted and never chunked, so neither field
             // is read for this kind; the codec is a placeholder.
             codec: VideoCodec::H264,
@@ -1951,7 +2194,7 @@ mod tests {
     /// A wait that ended on a random-access point, having dropped
     /// `access_units`.
     fn on_a_point(access_units: u32, discontinuity: bool) -> Waited {
-        Waited { access_units, discontinuity, ended_on: WaitEnd::RandomAccess }
+        Waited { access_units, discontinuity, after_cap: false, ended_on: WaitEnd::RandomAccess }
     }
 
     fn h264_track() -> VideoTrack {
@@ -2432,8 +2675,12 @@ mod tests {
         assert!(s.push(&gradual_refresh(), Some(BASE + 8 * F), 0, false).waited.is_none());
         assert!(s.push(&p, Some(BASE + 10 * F), 0, false).waited.is_none(), "no recovery point");
         let out = s.push(&gradual_refresh(), Some(BASE + 11 * F), 0, false);
-        let ended =
-            Waited { access_units: 3, discontinuity: false, ended_on: WaitEnd::GradualRefresh };
+        let ended = Waited {
+            access_units: 3,
+            discontinuity: false,
+            after_cap: false,
+            ended_on: WaitEnd::GradualRefresh,
+        };
         assert_eq!(out.waited, Some(ended));
         assert!(!out.new_segment_started && !s.awaiting_random_access());
         s.push(&p, Some(BASE + 12 * F), 0, false);
@@ -2490,8 +2737,12 @@ mod tests {
                 assert!(out.waited.is_none() && s.awaiting_random_access());
                 continue;
             }
-            let ended =
-                Waited { access_units: 244, discontinuity: false, ended_on: WaitEnd::Limit };
+            let ended = Waited {
+                access_units: 244,
+                discontinuity: false,
+                after_cap: false,
+                ended_on: WaitEnd::Limit,
+            };
             assert_eq!(out.waited, Some(ended));
             assert!(!out.new_segment_started);
             assert_eq!(queued(&s).last(), Some(&(BASE + 253 * F, BASE + 253 * F)));
@@ -2694,9 +2945,396 @@ mod tests {
         );
     }
 
-    /// Audio is shed only when it has run far past the segment target, which
-    /// means the video track has stopped closing segments. At the target
-    /// itself it must be retained — the muxed fragment is built from it.
+    // ── The open-segment cap (edge#212) ─────────────────────────────────
+
+    const CAP_F: u64 = 3_600;
+    const CAP_BASE: u64 = 9_000_000;
+
+    /// A passthrough segmenter, its open segments capped, with a 2 s target.
+    fn capped() -> VideoSegmenter {
+        let mut s = VideoSegmenter::new(h264_track(), 2.0);
+        s.cap_open_segments();
+        s
+    }
+
+    /// An access unit of `len` bytes: an IDR slice, or a P slice.
+    fn unit(idr: bool, len: usize) -> Vec<Vec<u8>> {
+        let mut nal = vec![0u8; len.max(2)];
+        nal[0] = if idr { 0x65 } else { 0x41 };
+        vec![nal]
+    }
+
+    /// What the samples still queued are charged against the cap.
+    fn held_bytes(s: &VideoSegmenter) -> u64 {
+        s.samples.iter().map(|x| sample_cost(&x.nalus)).sum()
+    }
+
+    /// A closed segment's presentation times, from its samples.
+    fn presentation(base: u64, samples: &[Sample]) -> Vec<u64> {
+        let mut dts = base;
+        samples
+            .iter()
+            .map(|x| {
+                let pts = dts + x.composition_time_offset as u64;
+                dts += u64::from(x.duration);
+                pts
+            })
+            .collect()
+    }
+
+    /// The `cmaf_no_random_access` Warning (`random_access::threshold`, at
+    /// most 30 s) always comes before the cap closes the segment it is about.
+    #[test]
+    fn the_cap_lies_past_the_no_random_access_warning() {
+        let longest = super::super::random_access::threshold(10.0);
+        assert!(OPEN_SEGMENT_CAP_90K > (longest.as_secs_f64() * 90_000.0) as u64);
+    }
+
+    /// A segment no random-access point closes — an intra-refresh encoder
+    /// caught at its one IDR — is closed at the first picture 60 s on, its
+    /// first sample the IDR and no other sync, and nothing after it is kept
+    /// until a random-access point. It grew without bound, unpublished: two
+    /// minutes of such a source held 3001 samples.
+    #[test]
+    fn an_open_segment_no_random_access_point_closes_is_cut_at_the_cap() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        let mut closed = Vec::new();
+        for i in 1..3_000u64 {
+            let out = s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+            assert!(!out.new_segment_started, "frame {i}");
+            let at_cap = out.closed_at_cap();
+            if let Some(seg) = out.completed_video {
+                assert!(at_cap);
+                closed.push((i, seg, out.completed_video_samples.expect("its samples").2));
+            }
+            if !closed.is_empty() {
+                assert!(s.samples.is_empty(), "frame {i}: nothing held");
+                assert_eq!(s.open_segment_base_dts_90k(), None, "frame {i}: no segment open");
+            }
+        }
+        assert_eq!(closed.len(), 1);
+        let (at, seg, samples) = &closed[0];
+        assert_eq!(*at, 1_500, "closed at the first picture 60 s on, which it drops");
+        assert_eq!((seg.sequence_number, seg.base_dts_90k), (0, CAP_BASE));
+        assert_eq!(seg.duration_90k, OPEN_SEGMENT_CAP_90K);
+        assert!(!seg.after_gap);
+        assert_eq!(samples.len(), 1_500);
+        assert!(samples[0].is_sync && samples[1..].iter().all(|x| !x.is_sync));
+        assert_eq!(s.closed_segment_end_dts_90k(), Some(CAP_BASE + OPEN_SEGMENT_CAP_90K));
+        assert!(s.awaiting_random_access());
+    }
+
+    /// The random-access point that ends the drop opens a segment after the
+    /// gap: the segment it opens says so when it closes, the one after it
+    /// does not, and the sequence numbers run on.
+    #[test]
+    fn the_next_random_access_point_after_the_cap_opens_a_segment_after_a_gap() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        for i in 1..3_000u64 {
+            s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+        }
+        let out = s.push(&idr, Some(CAP_BASE + 3_000 * CAP_F), 0, true);
+        let ended = Waited {
+            access_units: 1_500,
+            discontinuity: false,
+            after_cap: true,
+            ended_on: WaitEnd::RandomAccess,
+        };
+        assert_eq!(out.waited, Some(ended), "the dropped pictures, the one the cap closed at included");
+        assert!(out.new_segment_started && out.completed_video.is_none() && !out.closed_at_cap());
+        assert!(s.open_segment_after_gap());
+        assert_eq!(s.open_segment_base_dts_90k(), Some(CAP_BASE + 3_000 * CAP_F));
+        let mut cuts = Vec::new();
+        for gop in 1..=2u64 {
+            let at = 3_000 + gop * 50;
+            for i in at - 49..at {
+                s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+            }
+            let out = s.push(&idr, Some(CAP_BASE + at * CAP_F), 0, true);
+            let seg = out.completed_video.expect("a 2 s segment closes at its IDR");
+            assert!(out.new_segment_started);
+            cuts.push((seg.sequence_number, seg.after_gap));
+            assert!(!s.open_segment_after_gap());
+        }
+        assert_eq!(cuts, [(1, true), (2, false)]);
+    }
+
+    /// On a source with B-frames the cap closes the segment before a picture
+    /// presenting after every picture in it, so the segment presents frame
+    /// after frame with no hole: closed at the B-picture that first passes
+    /// 60 s, the P-picture before it in decode order would have been in the
+    /// segment and the B-picture presenting just before that P-picture not.
+    #[test]
+    fn the_cap_cuts_where_the_closed_segment_presents_without_a_hole() {
+        // Decode order I0 P3 B1 B2 P6 B4 B5 …: display index `d` presents at
+        // BASE + (d + 1)·F, decode position `k` at BASE + k·F.
+        let display = |k: u64| match k {
+            0 => 0,
+            _ => match (k - 1) % 3 {
+                0 => k + 2,
+                1 => k - 1,
+                _ => k - 1,
+            },
+        };
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        let mut closed = None;
+        for k in 0..1_600u64 {
+            let pts = CAP_BASE + (display(k) + 1) * CAP_F;
+            let out = s.push(if k == 0 { &idr } else { &p }, Some(pts), pts - (CAP_BASE + k * CAP_F), k == 0);
+            if let Some(seg) = out.completed_video {
+                closed = Some((k, pts, seg, out.completed_video_samples.expect("its samples").2));
+                break;
+            }
+        }
+        let (k, cut_pts, seg, samples) = closed.expect("the cap closed the segment");
+        assert_eq!(k, 1_501, "not the B-picture at 1500, which presents before the P at 1498");
+        let mut shown = presentation(seg.base_dts_90k, &samples);
+        assert!(shown.iter().all(|&x| x < cut_pts));
+        shown.sort_unstable();
+        assert!(shown.windows(2).all(|w| w[1] - w[0] == CAP_F), "no hole in the closed segment");
+        assert_eq!(shown.len(), 1_501);
+    }
+
+    /// A cap the segment reaches with no picture presenting after every one
+    /// in it is not held open for one past the cut slack: the segment closes
+    /// at whatever picture is there, holding at most the cap and its slack.
+    /// Here each 2 MiB picture presents before the IDR, which presents 2 s
+    /// after it decodes.
+    #[test]
+    fn a_cut_that_finds_no_clean_picture_is_forced() {
+        const MIB2: usize = 2 << 20;
+        let mut s = capped();
+        s.push(&unit(true, MIB2), Some(CAP_BASE + MAX_COMPOSITION_OFFSET_90K), MAX_COMPOSITION_OFFSET_90K, true);
+        let p = unit(false, MIB2);
+        let mut closed = None;
+        for k in 1..50u64 {
+            let out = s.push(&p, Some(CAP_BASE + k * CAP_F), 0, false);
+            assert!(held_bytes(&s) <= OPEN_SEGMENT_CAP_BYTES + OPEN_SEGMENT_CUT_SLACK_BYTES);
+            if let Some(seg) = out.completed_video {
+                closed = Some((k, out.completed_video_samples.expect("its samples").2, seg));
+                break;
+            }
+        }
+        let (k, samples, seg) = closed.expect("forced closed");
+        let charged = samples.len() as u64 * (MIB2 as u64 + 4 + SAMPLE_OVERHEAD_BYTES);
+        assert!(charged > OPEN_SEGMENT_CAP_BYTES, "held open past the cap for a clean picture");
+        assert!(charged <= OPEN_SEGMENT_CAP_BYTES + OPEN_SEGMENT_CUT_SLACK_BYTES);
+        assert_eq!(k, 27);
+        assert_eq!(seg.duration_90k, 27 * CAP_F);
+    }
+
+    /// The cap holds on bytes as well as time: 1 MiB pictures close the
+    /// segment before it holds 48 MiB, short of 2 s of media.
+    #[test]
+    fn the_cap_holds_on_bytes_too() {
+        const MIB: usize = 1 << 20;
+        let mut s = capped();
+        s.push(&unit(true, MIB), Some(CAP_BASE), 0, true);
+        let p = unit(false, MIB);
+        let mut closed = None;
+        for k in 1..100u64 {
+            let out = s.push(&p, Some(CAP_BASE + k * CAP_F), 0, false);
+            if out.completed_video.is_some() {
+                closed = Some((k, out));
+                break;
+            }
+        }
+        let (k, out) = closed.expect("closed at the byte cap");
+        assert!(out.closed_at_cap());
+        let samples = out.completed_video_samples.expect("its samples").2;
+        let charged = samples.len() as u64 * (MIB as u64 + 4 + SAMPLE_OVERHEAD_BYTES);
+        assert!(charged <= OPEN_SEGMENT_CAP_BYTES);
+        assert_eq!(k, 47);
+        assert!(k * CAP_F < 2 * 90_000, "short of the target");
+    }
+
+    /// However big and however reordered the pictures, the open segment
+    /// never holds more than the cap and its slack — what low-latency parts
+    /// drained from it counted with what is still queued — and nothing is
+    /// queued while the drop after the cap runs, for minutes of it.
+    #[test]
+    fn the_open_segment_never_holds_more_than_the_cap_and_its_slack() {
+        let mut s = capped();
+        let mut lcg = 0x2545_F491u64;
+        let mut next = move || {
+            lcg = lcg.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            lcg >> 33
+        };
+        let mut caps = 0;
+        // Big pictures to 60 s, a random-access point every 4 s; then small
+        // ones, a random-access point at 60 s and none after it.
+        for k in 0..4_500u64 {
+            let big = k < 1_500;
+            let key = if big { k % 100 == 0 } else { k == 1_500 };
+            let len = if big { (64 << 10) + (next() % (3 << 20)) } else { 4 + next() % 8 };
+            // Reordered by up to three frames; a random-access point presents
+            // after every picture before it, so no seam takes any back.
+            let offset = if key { 3 } else { next() % 4 } * CAP_F;
+            let pts = CAP_BASE + k * CAP_F + offset;
+            let out = s.push(&unit(key, len as usize), Some(pts), offset, key);
+            caps += usize::from(out.closed_at_cap());
+            if k % 7 == 0 {
+                s.take_pending_chunk(0, 5 * CAP_F, 1);
+            }
+            assert!(s.open_bytes >= held_bytes(&s), "frame {k}: drained parts still count");
+            assert!(s.open_bytes <= OPEN_SEGMENT_CAP_BYTES + OPEN_SEGMENT_CUT_SLACK_BYTES, "frame {k}");
+            if s.awaiting_random_access() {
+                assert!(s.samples.is_empty() && s.open_bytes == 0, "frame {k}: held while dropped");
+            }
+        }
+        assert!(caps >= 2, "the big pictures reach the byte cap, the small ones the time cap");
+    }
+
+    /// A GOP under the cap is cut at its random-access points as ever,
+    /// however far past the target: 50 s GOPs against a 2 s target give 50 s
+    /// segments, none after a gap, with every picture in one.
+    #[test]
+    fn a_long_gop_under_the_cap_is_unchanged() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        let mut kept = 0;
+        for k in 0..3 * 1_250 + 1 {
+            let key = k % 1_250 == 0;
+            let out = s.push(if key { &idr } else { &p }, Some(CAP_BASE + k * CAP_F), 0, key);
+            if let Some(seg) = out.completed_video {
+                assert!(out.new_segment_started && !seg.after_gap);
+                assert_eq!(seg.duration_90k, 1_250 * CAP_F);
+                kept += out.completed_video_samples.expect("its samples").2.len();
+            }
+        }
+        assert_eq!(kept, 3 * 1_250);
+        assert!(!s.awaiting_random_access());
+    }
+
+    /// A rotation pending when the cap closes the segment waits for the
+    /// random-access point that ends the drop: the segment closed is the
+    /// old generation's, and the one that point opens is the first of the
+    /// new one and after a gap — one discontinuity for both.
+    #[test]
+    fn a_rotation_pending_at_the_cap_waits_for_the_random_access_point() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        let mut capped_seg = None;
+        for k in 1..1_600u64 {
+            if k == 100 {
+                s.rotate_track(VideoTrack::from_h264(vec![0x67, 0x64, 0x00, 0x1F], vec![0x68, 0xEE]));
+            }
+            let out = s.push(&p, Some(CAP_BASE + k * CAP_F), 0, false);
+            if out.closed_at_cap() {
+                capped_seg = out.completed_video;
+            }
+        }
+        let seg = capped_seg.expect("the cap closed the segment");
+        assert_eq!(seg.generation, 0);
+        assert!(s.rotation_pending() && s.generation() == 0, "the cap applies no rotation");
+        let out = s.push(&idr, Some(CAP_BASE + 1_600 * CAP_F), 0, true);
+        assert!(out.new_segment_started);
+        assert_eq!(s.generation(), 1);
+        assert!(s.open_segment_first_of_generation() && s.open_segment_after_gap());
+        for k in 1_601..1_650u64 {
+            s.push(&p, Some(CAP_BASE + k * CAP_F), 0, false);
+        }
+        let seg = s.push(&idr, Some(CAP_BASE + 1_650 * CAP_F), 0, true).completed_video.expect("a cut");
+        assert_eq!(seg.generation, 1);
+        assert!(seg.first_of_generation && seg.after_gap);
+    }
+
+    /// A `video_encode` output's segmenter is not capped: its encoder's GOP
+    /// is the operator's, and a 120 s one is one 120 s segment.
+    #[test]
+    fn a_re_encode_segmenter_is_not_capped() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = VideoSegmenter::new(h264_track(), 2.0);
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        for k in 1..3_000u64 {
+            assert!(s.push(&p, Some(CAP_BASE + k * CAP_F), 0, false).completed_video.is_none());
+        }
+        let seg = s.push(&idr, Some(CAP_BASE + 3_000 * CAP_F), 0, true).completed_video.expect("a cut");
+        assert_eq!(seg.duration_90k, 3_000 * CAP_F);
+        assert!(!seg.after_gap);
+    }
+
+    /// A source with random-access points whose two GOPs would not fit under
+    /// the byte cap is cut at the random-access point between them, short of
+    /// the target, rather than closed at the cap part-way through the second
+    /// and its video dropped to the next: 30 MiB GOPs a second apart against
+    /// a 2 s target give 1 s segments, and no picture is dropped.
+    #[test]
+    fn a_high_bitrate_source_cuts_at_its_next_random_access_point_past_the_byte_cap() {
+        const LEN: usize = 30 * (1 << 20) / 25;
+        let mut s = capped();
+        let mut kept = 0;
+        for k in 0..25 * 5 + 1 {
+            let key = k % 25 == 0;
+            let out = s.push(&unit(key, LEN), Some(CAP_BASE + k * CAP_F), 0, key);
+            assert!(!out.closed_at_cap(), "frame {k}: closed at the cap");
+            if let Some(seg) = out.completed_video {
+                assert_eq!(seg.duration_90k, 25 * CAP_F, "a GOP a segment");
+                kept += out.completed_video_samples.expect("its samples").2.len();
+            }
+        }
+        assert_eq!(kept, 25 * 5, "nothing dropped");
+    }
+
+    /// The wait the cap arms ends on a random-access point alone — never on
+    /// an H.264 gradual-refresh recovery point or at a limit, as a seam's
+    /// does: an intra-refresh source publishes nothing after its first
+    /// segment rather than segments opening on a picture no decoder can
+    /// start on, and the segment the random-access point opens follows the
+    /// gap. Not even past the media a seam left, which a seam's wait gives
+    /// way at: no seam meets the cap's wait today (nothing is open for one
+    /// to overlap while it runs), and should one, it is still the cap's.
+    #[test]
+    fn the_caps_wait_gives_way_to_nothing_but_a_random_access_point() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        for k in 1..=1_500u64 {
+            s.push(&p, Some(CAP_BASE + k * CAP_F), 0, false);
+        }
+        assert!(s.awaiting_random_access(), "the cap closed the segment");
+        // Recovery points and pictures for over twice a seam's limit (10 s
+        // at a 2 s target).
+        for k in 1_501..2_200u64 {
+            let nalus = if k % 25 == 0 { gradual_refresh() } else { p.clone() };
+            let out = s.push(&nalus, Some(CAP_BASE + k * CAP_F), 0, false);
+            assert_eq!(out.waited, None, "frame {k}: the wait gave way");
+            assert!(s.samples.is_empty() && s.awaiting_random_access());
+        }
+        let out = s.push(&idr, Some(CAP_BASE + 2_200 * CAP_F), 0, true);
+        assert_eq!(out.waited.map(|w| (w.after_cap, w.ended_on)), Some((true, WaitEnd::RandomAccess)));
+        assert!(out.new_segment_started && s.open_segment_after_gap());
+
+        // The rule itself, past a seam's media: a seam's wait gives way to a
+        // recovery point there, and at its limit; the cap's to neither.
+        let past = Some((CAP_BASE, CAP_BASE));
+        let seam_dts = Some(CAP_BASE);
+        let limit = 10 * 90_000;
+        for after_cap in [false, true] {
+            let wait = RandomAccessWait { past, seam_dts, after_cap, ..RandomAccessWait::default() };
+            let (dts, pts) = (CAP_BASE + CAP_F, CAP_BASE + CAP_F);
+            let refresh = wait.gives_way_at(dts, pts, limit, || true);
+            let at_limit = wait.gives_way_at(CAP_BASE + limit, CAP_BASE + limit, limit, || false);
+            if after_cap {
+                assert_eq!((refresh, at_limit), (None, None));
+            } else {
+                assert_eq!((refresh, at_limit), (Some(WaitEnd::GradualRefresh), Some(WaitEnd::Limit)));
+            }
+        }
+    }
+
+    /// Audio is shed only when it has run past the longest a capped video
+    /// segment runs and a segment target more, which means the video track
+    /// has stopped closing segments. At the target itself it must be
+    /// retained — the muxed fragment is built from it — and so must a whole
+    /// capped segment's. It was shed at four targets (8 s here), which cut
+    /// most of a long GOP's audio (edge#212).
     #[test]
     fn audio_segmenter_sheds_only_after_the_buffer_cap() {
         let a = AudioTrack::aac(vec![0x11, 0x90], 48000, 2, 128_000);
@@ -2704,8 +3342,7 @@ mod tests {
         let data = vec![0xFF; 200];
         let mut seg = None;
         let mut shed_at = None;
-        // 2 s of audio is 94 frames, so 4x the target is around 375.
-        for i in 0..500 {
+        for i in 0..4_000 {
             let pts = (i * 1920) as u64;
             if let Some(s) = s.push(&data, pts) {
                 seg = Some(s);
@@ -2716,11 +3353,63 @@ mod tests {
         let seg = seg.expect("audio should be shed once the cap is passed");
         assert_eq!(seg.kind, SegmentKind::Audio);
         assert!(seg.duration_90k > 0);
-        let shed_at = shed_at.expect("shed index");
-        assert!(
-            (350..400).contains(&shed_at),
-            "shed at frame {shed_at}, expected around 4x the 94-frame target"
-        );
+        // 62 s and the 2 s target, 1024 samples a frame at 48 kHz.
+        assert_eq!(shed_at, Some(3_000), "shed at 64 s of audio, not before");
+    }
+
+    /// A long GOP's segment keeps all its audio, at the smallest target
+    /// validation allows: the longest a capped segment runs (62 s) is
+    /// buffered whole, and its fragment takes every frame. At 1 s it was
+    /// shed from 4 s on.
+    #[test]
+    fn a_long_gop_keeps_all_its_audio() {
+        let a = AudioTrack::aac(vec![0x11, 0x90], 48000, 2, 128_000);
+        let mut s = AudioSegmenter::new(a, 1.0);
+        let frames = OPEN_SEGMENT_MAX_RUN_90K / 1920 + 1;
+        for i in 0..frames {
+            assert!(s.push(&[0xFF; 200], i * 1920).is_none(), "frame {i} shed");
+        }
+        let (_, base, samples) = s.take_pending_samples(frames * 1024).expect("the segment's audio");
+        assert_eq!((base, samples.len() as u64), (0, frames));
+    }
+
+    /// `discard_before` drops the frames before a boundary — the audio of
+    /// a stretch whose video the cap dropped — says how much it dropped,
+    /// and re-anchors on what is left, the next fragment and the shed bound
+    /// alike.
+    #[test]
+    fn discard_before_drops_up_to_the_boundary_and_re_anchors() {
+        let a = AudioTrack::aac(vec![0x11, 0x90], 48000, 2, 128_000);
+        let mut s = AudioSegmenter::new(a, 2.0);
+        assert_eq!(s.discard_before(u64::MAX), 0, "nothing buffered");
+        for i in 0..2_990u64 {
+            assert!(s.push(&[0xFF; 200], i * 1920).is_none());
+        }
+        assert_eq!(s.discard_before(0), 0, "nothing before it");
+        assert_eq!(s.discard_before(1_000 * 1024 + 1), 1_001 * 1920);
+        // Shed 64 s on from the new first frame, not from the old one.
+        let mut shed_at = None;
+        for i in 2_990..5_000u64 {
+            if s.push(&[0xFF; 200], i * 1920).is_some() {
+                shed_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(shed_at, Some(1_001 + 3_000));
+
+        let a = AudioTrack::aac(vec![0x11, 0x90], 48000, 2, 128_000);
+        let mut s = AudioSegmenter::new(a, 2.0);
+        for i in 0..100u64 {
+            s.push(&[0xFF; 200], i * 1920);
+        }
+        assert_eq!(s.discard_before(50 * 1024), 50 * 1920);
+        let (_, base, samples) = s.take_pending_samples(u64::MAX).expect("what is left");
+        assert_eq!((base, samples.len()), (50 * 1024, 50), "the fragment starts at the boundary");
+        for i in 100..110u64 {
+            s.push(&[0xFF; 200], i * 1920);
+        }
+        assert_eq!(s.discard_before(u64::MAX), 10 * 1920, "everything, the last frame its own length");
+        assert!(s.take_pending_samples(u64::MAX).is_none());
     }
 
     /// A full segment's worth of audio must still be there when the video

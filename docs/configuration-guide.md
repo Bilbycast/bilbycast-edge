@@ -3166,7 +3166,7 @@ When `encryption` is set, the edge:
 **Limitations:**
 
 - Output only. Standard-mode segment-based transport adds 1-4 s latency; LL-CMAF with 500 ms chunks targets <3 s glass-to-glass.
-- Source must emit a random-access point (an IDR, an H.264 intra picture carrying a recovery point of count 0, an HEVC IRAP) at least every `segment_duration_secs` unless `video_encode` is set. A passthrough output with none for max(10 s, three segments) raises Warning `cmaf_no_random_access`.
+- Source must emit a random-access point (an IDR, an H.264 intra picture carrying a recovery point of count 0, an HEVC IRAP) at least every `segment_duration_secs` unless `video_encode` is set. A passthrough output with none for max(10 s, three segments) raises Warning `cmaf_no_random_access`, and a passthrough segment no random-access point closes is closed at 60 s or 48 MiB, its source's video dropped until the next one (see [`cmaf.md`](cmaf.md#a-segment-no-random-access-point-closes)): an intra-refresh encoder needs `video_encode`.
 - `video_encode` requires the `media-codecs` feature plus a matching `video-encoder-x264` / `-x265` / `-nvenc` / `-qsv` / `-vaapi` / `-rkmpp` backend compiled in, named explicitly in `codec` — a CMAF output refuses `h264_auto` / `hevc_auto` / `auto` at validation, because the CMAF re-encoder does not resolve the aliases.
 - Whip-style signaling is not needed — CMAF is stateless HTTP push.
 
