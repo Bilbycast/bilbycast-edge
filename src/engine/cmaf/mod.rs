@@ -2214,7 +2214,9 @@ async fn handle_frame(
         // The parameter-set table starts again, so the old source's extra
         // ids do not sit in the new source's table and every later init. The
         // demuxer drops its own cached sets on a change of video PID or
-        // codec; this goes further, to every switch.
+        // codec; this goes further, to every switch. With the cut clean, the
+        // new table holds the new source's sets alone, whether they ride its
+        // first random-access point or come ahead of it (`param_sets`).
         //
         // Passthrough then publishes nothing of the new source until its
         // first random-access point whose parameter sets are complete: what
@@ -4141,7 +4143,14 @@ fn passthrough_track_ready(
 /// A change is a set the track does not hold — a new id, or an id whose bytes
 /// differ. A random-access point that leaves out an id the track carries is
 /// not one: the track keeps it, and an encoder re-sending a varying subset
-/// does not churn generations.
+/// does not churn generations. An id first sent between random-access points
+/// stays in the table across the next one (the sequence epoch in
+/// `param_sets`), so it is a change there: it goes into the init as a new
+/// generation, cut at that point, and stays in every later one until the
+/// source starts a new coded sequence or a discontinuity starts the table
+/// again (edge#212: the table used to drop it at that point, before this
+/// check saw it, and every picture naming it decoded against an init without
+/// it).
 ///
 /// The track carries every id, not one of each kind: the track used to be
 /// built from a cache holding the last SPS and PPS seen, and a source whose
