@@ -1479,8 +1479,8 @@ impl TsDemuxer {
                 if es_data.is_empty() {
                     return Vec::new();
                 }
-                // MPEG-2 picture_coding_type lives at bits 13..15 of the
-                // 4-byte header that follows `0x00000100`. Type 1 = I-frame.
+                // MPEG-2 picture_coding_type is the 3 bits after the 10-bit
+                // temporal_reference that follows `0x00000100`. Type 1 = I-frame.
                 let is_keyframe = mpeg2_au_is_keyframe(es_data);
                 vec![DemuxedFrame::Mpeg2 {
                     es: es_data.to_vec(),
@@ -1592,8 +1592,7 @@ impl TsDemuxer {
 }
 
 /// Locate the first `picture_start_code` (`0x00000100`) in an MPEG-2
-/// access unit and read `picture_coding_type` from the 6-bit field at
-/// bits 13..15 of the 4-byte payload that follows. Type 1 = I-picture
+/// access unit and read its `picture_coding_type`. Type 1 = I-picture
 /// (random-access point); 2 = P, 3 = B. Returns `false` when no picture
 /// header is found in the AU (parameter-only AUs, partial reassembly).
 pub(crate) fn mpeg2_au_is_keyframe(es: &[u8]) -> bool {
@@ -1604,15 +1603,13 @@ pub(crate) fn mpeg2_au_is_keyframe(es: &[u8]) -> bool {
             && es[i + 2] == 0x01
             && es[i + 3] == 0x00
         {
-            // picture header layout (after the 4-byte start code):
-            // bits 0..9   temporal_reference (10 bits)
-            // bits 10..12 picture_coding_type (3 bits)
-            // ...
-            // The 3-bit coding type spans the low bit of byte[i+4] and
-            // top 2 bits of byte[i+5].
-            let b4 = es[i + 4];
-            let b5 = es[i + 5];
-            let coding_type = ((b4 & 0x01) << 2) | ((b5 >> 6) & 0x03);
+            // Picture header after the 4-byte start code: temporal_reference
+            // (10 bits) — all of byte[i+4] and the top two bits of
+            // byte[i+5] — then picture_coding_type (3 bits), bits 5..3 of
+            // byte[i+5]. Reading the low bit of byte[i+4] and the top two of
+            // byte[i+5] took temporal_reference's low three bits instead, so
+            // no I-picture was flagged and a B-picture numbered 1 mod 8 was.
+            let coding_type = (es[i + 5] >> 3) & 0x07;
             return coding_type == 1;
         }
         i += 1;
@@ -1837,6 +1834,84 @@ mod tests {
             })
             .collect();
         assert_eq!(got, vec![(900_000, true), (0, false)]);
+    }
+
+    /// An MPEG-2 picture header: the start code, `temporal_reference` (10
+    /// bits), `picture_coding_type` (3) and `vbv_delay` 0xFFFF (VBR), then
+    /// the start of a slice.
+    fn mpeg2_picture(temporal_reference: u16, coding_type: u8) -> Vec<u8> {
+        let bits = (u32::from(temporal_reference) << 22) | (u32::from(coding_type) << 19) | (0xFFFF << 3);
+        let mut au = vec![0, 0, 1, 0];
+        au.extend_from_slice(&bits.to_be_bytes());
+        au.extend_from_slice(&[0, 0, 1, 0x01, 0x12, 0x34]);
+        au
+    }
+
+    /// edge#234: `picture_coding_type` follows the 10-bit
+    /// `temporal_reference`. Read three bits early it was temporal_reference
+    /// mod 8: no I-picture was a keyframe, and a B-picture numbered 1 mod 8
+    /// was.
+    #[test]
+    fn an_mpeg2_keyframe_is_an_i_picture_whatever_its_temporal_reference() {
+        for tr in 0..12 {
+            assert!(mpeg2_au_is_keyframe(&mpeg2_picture(tr, 1)), "I, temporal_reference {tr}");
+            assert!(!mpeg2_au_is_keyframe(&mpeg2_picture(tr, 2)), "P, temporal_reference {tr}");
+            assert!(!mpeg2_au_is_keyframe(&mpeg2_picture(tr, 3)), "B, temporal_reference {tr}");
+        }
+        // Behind a sequence and a GOP header, as an I-picture's AU opens.
+        let mut au = vec![0, 0, 1, 0xB3, 0x0B, 0x00, 0x90, 0x13, 0xFF, 0xFF, 0xE0, 0x18];
+        au.extend_from_slice(&[0, 0, 1, 0xB8, 0x00, 0x08, 0x00, 0x00]);
+        au.extend_from_slice(&mpeg2_picture(2, 1));
+        assert!(mpeg2_au_is_keyframe(&au));
+        assert!(!mpeg2_au_is_keyframe(&au[..12]), "no picture header: not a keyframe");
+    }
+
+    /// The vendored GOP-12 stream (no B-frames): its I-pictures are 0, 12, 24
+    /// and 36, and nothing else.
+    #[test]
+    fn the_vendored_mpeg2_stream_has_its_i_pictures_flagged() {
+        let es: &[u8] = include_bytes!("testdata/mpeg2_176x144_25p_40f.m2v");
+        let pictures: Vec<usize> =
+            (0..es.len() - 4).filter(|&i| es[i..i + 4] == [0, 0, 1, 0]).collect();
+        assert_eq!(pictures.len(), 40);
+        let keyframes: Vec<usize> = pictures
+            .iter()
+            .enumerate()
+            .filter(|&(_, &at)| mpeg2_au_is_keyframe(&es[at..]))
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(keyframes, vec![0, 12, 24, 36]);
+    }
+
+    /// An I-frame-only MPEG-2 stream (D-10 / IMX: temporal_reference always
+    /// 0) demuxes with every access unit a keyframe — the flag the SDI
+    /// output opens its decoder on and the display output's keyframe gate
+    /// admits on. It used to be none of them.
+    #[test]
+    fn an_i_only_mpeg2_stream_demuxes_as_keyframes() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
+        let pmt = pmt_section(1, 0, 0x100, &[], &[(0x02, 0x100, &[])]);
+        let mut ts = pat_packet(&[(1, 0x1000)], 0, 0).to_vec();
+        ts.extend_from_slice(&packetize_sections(0x1000, &[&pmt], 0)[0]);
+        for cc in 0..4u8 {
+            let mut pes = vec![0, 0, 1, 0xE0, 0, 0, 0x80, 0x00, 0];
+            pes.extend_from_slice(&mpeg2_picture(0, 1));
+            let stuffing = 184 - pes.len();
+            let mut pkt = vec![0x47, 0x41, 0x00, 0x30 | cc, (stuffing - 1) as u8, 0x00];
+            pkt.extend(std::iter::repeat_n(0xFF, stuffing - 2));
+            pkt.extend_from_slice(&pes);
+            ts.extend_from_slice(&pkt);
+        }
+        let mut demux = TsDemuxer::new(None);
+        let flags: Vec<bool> = demux
+            .demux(&ts)
+            .into_iter()
+            .filter_map(|f| match f {
+                DemuxedFrame::Mpeg2 { is_keyframe, .. } => Some(is_keyframe),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![true; 3], "every complete access unit is a keyframe");
     }
 
     /// H.264 parameter sets + IDR (SPS 0x67 / PPS 0x68 / IDR 0x65)
