@@ -2157,8 +2157,7 @@ mod bond_rist_leg_tests {
     /// `POST` / `PUT /api/v1/inputs` and `/api/v1/outputs` refuse such a
     /// bond with 400 naming the leg and `bond_rist_leg_unencrypted`, and
     /// `PUT /api/v1/config` refuses one it adds or whose key or legs it
-    /// changes, nothing saved. They took it, and its RIST leg carried the
-    /// bond's media in the clear. A whole config that keeps one the node
+    /// changes, nothing saved. A whole config that keeps one the node
     /// already holds as it was is taken, as the load takes it: the bond is
     /// refused at its start.
     #[tokio::test]

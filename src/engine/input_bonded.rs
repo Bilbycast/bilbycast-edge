@@ -784,8 +784,7 @@ mod bonded_input_tests {
 
     /// A keyed bond with a RIST leg — one a config already held — does not
     /// start: the task raises a Critical `bond_rist_leg_unencrypted` naming
-    /// the leg and ends, its legs' ports left unbound. It bound them, and
-    /// took the RIST leg's datagrams with nothing to authenticate them.
+    /// the leg and ends, its legs' ports left unbound.
     #[tokio::test]
     async fn a_keyed_bond_with_a_rist_leg_does_not_start() {
         let def = crate::config::validation::tests::bonded_input("in", true, true);

@@ -12554,8 +12554,7 @@ mod bond_rist_leg_tests {
     /// `update_output` and `add_output` refuse such a bond with a
     /// `validation_error` naming the leg and `bond_rist_leg_unencrypted`,
     /// and `update_config` refuses one it adds or whose key or legs it
-    /// changes, nothing saved. They took it, and its RIST leg carried the
-    /// bond's media in the clear. A whole config that keeps one the node
+    /// changes, nothing saved. A whole config that keeps one the node
     /// already holds as it was is taken, as the load takes it: the bond is
     /// refused at its start.
     #[tokio::test]

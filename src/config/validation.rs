@@ -15533,8 +15533,7 @@ pub(crate) mod tests {
 
     /// The input and output write routes refuse a bond whose key is set and
     /// that has a RIST leg, naming the leg and the code; a keyed bond of UDP
-    /// legs and an unkeyed one with a RIST leg are taken. Both routes took
-    /// the keyed RIST leg, which then carried the bond's media in the clear.
+    /// legs and an unkeyed one with a RIST leg are taken.
     #[test]
     fn the_edit_routes_refuse_a_keyed_bond_with_a_rist_leg() {
         let err = validate_input_edit(&bonded_input("in", true, true)).expect_err("refused").to_string();

@@ -1627,8 +1627,7 @@ mod bonded_output_tests {
     }
 
     /// `bond_legs_unencrypted` counts an unkeyed bond's RIST legs beside its
-    /// UDP legs, and nothing of a keyed bond's. It counted UDP legs only, so
-    /// an unkeyed bond of RIST legs warned of nothing.
+    /// UDP legs, and nothing of a keyed bond's.
     #[test]
     fn the_unencrypted_leg_count_takes_in_rist_legs() {
         assert_eq!(unencrypted_legs(&bond(false, true)), (1, 1));
