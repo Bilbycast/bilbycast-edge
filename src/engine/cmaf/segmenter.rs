@@ -9,8 +9,9 @@
 //!
 //! # Coordination model
 //!
-//! Video drives segment boundaries. Each IDR (or HEVC RAP) at or after
-//! `last_cut_dts + target_duration_90k` opens a new segment. Audio
+//! Video drives segment boundaries. Each random-access point — an IDR, an
+//! HEVC IRAP, or on passthrough an H.264 recovery point of count 0 (edge#212)
+//! — at or after `last_cut_dts + target_duration_90k` opens a new segment. Audio
 //! frames are buffered into the *current* video segment as they arrive
 //! and flushed atomically when the video boundary fires. This keeps
 //! audio and video PTS aligned to the segment without imposing a
@@ -357,6 +358,11 @@ impl VideoSegmenter {
     /// PES carried no timestamp (`None`) is placed one frame after the last,
     /// presenting as it decodes; before any timestamp has been seen it is
     /// dropped, there being nowhere to put it.
+    ///
+    /// `is_keyframe` is the access unit's random-access flag, which the
+    /// segmenter calls an IDR throughout: passthrough also sets it on an H.264
+    /// recovery point of count 0, an open-GOP I picture like an HEVC CRA,
+    /// whose leading pictures follow it into its segment (edge#212).
     pub fn push(
         &mut self,
         nalus: &[Vec<u8>],

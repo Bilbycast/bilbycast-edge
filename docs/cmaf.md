@@ -142,8 +142,8 @@ project-wide "never block the data path" invariant.
   - It cannot help if the whole runtime stalls; it is a task like any other.
     It turns a slow origin into latency instead of loss.
 - The output's loop receives `RtpPacket`s from the intake, demuxes
-  MPEG-TS, accumulates samples per track, and cuts segments on IDR. All of
-  this is synchronous and in-memory.
+  MPEG-TS, accumulates samples per track, and cuts segments on random-access
+  points. All of this is synchronous and in-memory.
 - Video / audio re-encoding (Phase 3) runs inside
   `tokio::task::block_in_place` wrapped around `VideoDecoder` /
   `VideoEncoder` (`bilbycast-ffmpeg-video-rs`) and `AacDecoder` /
@@ -171,13 +171,16 @@ measured 3 % with zero broadcast lag events
 
 ## Segment boundary model
 
-CMAF segments must begin with an IDR / RAP. The segmenter:
+CMAF segments must begin with a random-access point (RAP): on passthrough an
+H.264 IDR, an H.264 intra picture carrying a recovery point with
+`recovery_frame_cnt` 0, or an HEVC IRAP (see [Random-access
+points](#random-access-points)); a re-encode's IDRs. The segmenter:
 
 1. Tracks the media-timeline decode time of the first sample of the
    current segment (`segment_base_dts`): the source's unwrapped 90 kHz PTS
    less the picture's composition offset (see "Decode order"), and its
    presentation time beside it (`segment_base_pts`).
-2. On each arriving IDR / RAP, checks whether the segment has reached
+2. On each arriving RAP, checks whether the segment has reached
    the target — within a frame of it: `dts - base + frame >
    target_duration_90k`, `frame` the median step between the segment's
    samples. If yes, closes the current segment and opens a new one at this
@@ -186,12 +189,12 @@ CMAF segments must begin with an IDR / RAP. The segmenter:
    frame-contiguous): the re-encode's tiling IDR landed just under the
    target and the segment ran on to the next one — 3.98 s, two GOPs, at a
    29.97 fps loop. An IDR a whole frame or more short still does not cut.
-3. Samples before the first IDR are dropped (can't start decoding
+3. Samples before the first RAP are dropped (can't start decoding
    mid-GoP).
 
 The actual segment duration is therefore determined by **both** the
 target and the source GoP cadence. For passthrough video, the source
-must emit an IDR at least every `segment_duration_secs`; otherwise
+must emit a RAP at least every `segment_duration_secs`; otherwise
 segments run long — up to a GOP longer than the target — and each row's
 `EXTINF` says so. `#EXT-X-TARGETDURATION` is derived from the longest row in
 the window rather than from the config precisely so that stays legal; see
@@ -227,6 +230,104 @@ so the stamps never overrun the next real PTS. `video_encode.bframes` is pinned 
 times, so its samples go in with no composition offset (passthrough keeps the
 source's own — see [Decode order](#decode-order)). (`gop_size: 1` is how the
 DVR proxy asks for all-intra; see [the proxy section](#why-the-proxy-rendition-is-x264-on-nvidia-hosts).)
+
+### Random-access points
+
+A passthrough segment starts on the source's own random-access points, and
+what counts as one depends on the codec:
+
+- **HEVC**: any IRAP picture — IDR, CRA or BLA — as the demuxer flags it.
+- **H.264**: an IDR, as the demuxer flags it, and since edge#212 an intra
+  picture carrying a recovery-point SEI whose `recovery_frame_cnt` is 0
+  (`nalu::h264_recovery_frame_cnt`, on `nalu::h264_is_sei_recovery_point`'s
+  rule: the message ahead of the access unit's first picture, every slice of
+  that picture I or SI). An H.264 source need not send an IDR at all, and an
+  IDR-less DVB feed does not: its random-access points are exactly these.
+  Such a source used to publish `init.mp4` and no segment, ever, without a
+  word — DVR main renditions included.
+
+A recovery point of count 0 is an open-GOP I picture: it and every picture
+presenting after it decode from it, and only its leading pictures — decoded
+after it, presented before it — may reference the GOP before. That is stream
+access point type 3 (ISO/IEC 14496-12 Annex I), an HEVC CRA's kind, and it
+is taken exactly as a CRA is: the [parameter-set rule](#every-parameter-set-by-id)
+(it defines each kind it carries), the check for a changed set that opens a
+new [init generation](#init-generations), the segment it may start (at or
+past the target, or at once on a rotation), and its sample's sync flag
+(`first_sample_flags` 0x02000000 when it opens the fragment). A count above 0
+is gradual decoding refresh: the pictures after it, in output order, are not
+right until the count runs out, so no segment starts there — nor on a
+recovery point on a P or B picture, an intra-refresh encoder's. The RTMP output
+keys a recovery point of any count (edge#211), since there a keyframe flag
+only re-sends the sequence header; CMAF does not, because a segment is where a
+player starts.
+
+What follows from starting on an open-GOP picture, as it always has for an
+HEVC source with CRAs:
+
+- **Leading pictures.** The two (typically) B pictures after the I picture in
+  decode order go into its segment, presenting before it. A player that
+  starts or seeks to that segment has no previous GOP for them and drops or
+  conceals them; one playing on through the boundary decodes them. Both
+  playlists still describe every segment as independent
+  (`#EXT-X-INDEPENDENT-SEGMENTS`, and `startWithSAP="1"` on DASH), which for
+  such a segment is strictly SAP type 3 — see [Known
+  limitations](#known-limitations).
+- **Dates and renditions.** A segment's base is its first sample's decode and
+  presentation times, here the I picture's, as for an IDR, so the flow clock
+  dates and matches it across renditions on the same rule (`base_pts_90k`).
+  The DVR proxy rendition re-encodes: its decoder opens on the SPS, not on an
+  IDR, and its segments start on its own encoder's IDRs, so this change does
+  not touch it.
+- **Clip export.** The whole-segment path (init plus every segment the
+  window overlaps) starts its clip on a recovery point, whose leading
+  pictures a player of the clip cannot decode. The exact cut reads the replay
+  recording, which indexes the transport stream's `random_access_indicator`
+  — set on these pictures by a DVB multiplexer — not the NAL type, and is
+  not changed.
+
+A source that still gives the segmenter nowhere to start or close a
+segment — gradual decoding refresh alone (an intra-refresh encoder, whether
+joined after its one IDR or caught at it), intra pictures with no recovery
+point, or no parameter sets at all — publishes nothing, as before: no
+segment at all, or none after the one its last random-access point opened,
+which standard mode then holds in memory, unpublished, for as long as the
+source runs (a low-latency output keeps publishing that segment's parts, and
+its playlist lists every one of them, growing with each; see [Known
+limitations](#known-limitations)). A source whose random-access points are
+further apart than the wait below does publish segments: each random-access
+point at or past the target closes the open one, so its segments are as long
+as its GOP, longer than `segment_duration_secs`. What changed is that both
+are reported.
+
+Each passthrough output times a **wait**: the video that has arrived since
+the last random-access point the segmenter took, or since the output
+started. It counts the time over which access units arrived, by the
+intake's arrival clock (so a backlog in the intake, or an upload the output
+is waiting on, does not count), each step between two access units counted
+up to 1 s, so an input that stops sending for a while — a caller
+reconnecting, a source stalling before a switch — is not taken for video
+with no random-access point in it. A stream discontinuity (an input switch:
+the new source must bring its own) starts the wait again when it began at a
+random-access point of the old source; a wait that did not, or that has
+been reported, carries on, so a flow switching between two such sources
+faster than the threshold is still reported. Past **max(10 s, 3 ×
+`segment_duration_secs`)** the wait raises a Warning
+`cmaf_no_random_access`, once, whose `reason` says which case it is and
+whose `segment_open` whether a segment is open that cannot close (the old
+source's after an input switch, or the source's own after its last
+random-access point) or none has started; the random-access point that
+ends a reported wait raises Info `cmaf_random_access_found`. Both are in
+[`events-and-alarms.md`](events-and-alarms.md#cmaf). After a reported wait
+has ended, no other is reported until a discontinuity, or until the source
+has shown five minutes of video in waits that each ended within the
+threshold (a wait past it meanwhile, reported or not, starts the five
+minutes again). So a source whose random-access points are a little further
+apart than the threshold raises the pair once, not at every one, while one
+that recovers and later loses random access — an encoder switched to
+periodic intra refresh under the same connection and PMT, which brings no
+discontinuity — raises it again. An output with `video_encode` is not
+watched: its segments start on its own encoder's IDRs.
 
 ### One media timeline, whatever the source does
 
@@ -584,7 +685,7 @@ the edge advertises — see `bilbycast-relay/docs/distribution.md`.
 The video track is built as soon as the source has sent a complete set of
 parameter sets — every one it has sent by then, by id (see [Every parameter
 set, by id](#every-parameter-set-by-id) below); the samples before its first
-IDR are dropped — and it used to stay that way for life — which is true right up until the encoder upstream changes
+random-access point are dropped — and it used to stay that way for life — which is true right up until the encoder upstream changes
 underneath: an operator pinning a codec, `h264_auto` falling between NVENC
 and x264, a contribution encoder rebooting into a different profile. Every
 sample after that decodes against different parameter sets from the ones in
@@ -592,10 +693,12 @@ sample after that decodes against different parameter sets from the ones in
 frames decoded, then nothing, with `buffered` filling normally the whole time
 and zero errors reported by the pipeline (edge #150).
 
-So the parameter sets are re-checked **on every IDR** (only there: that is
-where new sets take effect, and a source that re-sends a differing PPS
-between IDRs must not rotate on every frame). When the source has sent a set
-the track does not hold — a new id, or an id whose bytes differ:
+So the parameter sets are re-checked **on every IDR** — on every
+[random-access point](#random-access-points), an HEVC IRAP or an H.264
+recovery point of count 0 included (only there: that is where new sets take
+effect, and a source that re-sends a differing PPS between them must not
+rotate on every frame). When the source has sent a set the track does not
+hold — a new id, or an id whose bytes differ:
 
 - The segment open at that IDR is **cut first**, whatever the elapsed time
   says, so no segment ever carries samples from both sides of the change. A
@@ -651,7 +754,8 @@ picture later in the batch than the one being handled; the table is now fed
 one access unit at a time, before that access unit is checked or segmented.
 
 The table (`engine/cmaf/param_sets.rs`) follows one rule: **a random-access
-access unit defines each kind of parameter set it carries.** After it, that
+access unit defines each kind of parameter set it carries** — one a segment
+can start on, as [Random-access points](#random-access-points) says. After it, that
 kind holds exactly the sets the access unit carried (the last of an id within
 it winning); kinds it does not carry are left as they were. Any other access
 unit merges its sets in by id. So:
@@ -1743,7 +1847,10 @@ should set up a URL-rewriting reverse proxy in front of their ingest.
   byte for byte to the builder before edge#204 — HEVC's but for that
   header), the parameter-set table and its id parsers (`param_sets`, and
   `param_set_tests`, which drives the 770_H case and source switches through
-  the segmenter), SPS resolution parsing,
+  the segmenter), the random-access points of an IDR-less H.264 source and
+  the wait for one (`random_access`, and `random_access_tests`, which drives
+  the whole output from a broadcast to a local origin), SPS resolution
+  parsing,
   m3u8 and MPD golden files, media-segment `data_offset` patching,
   `tfdt` base DTS, AES-CTR / AES-CBC round-trips, CENC subsample
   splitter, PTS 33-bit unwrap, IDR-cut segmenter, HLS part rows, the
@@ -1860,6 +1967,32 @@ backward decode steps to none.
   own PPS rather than the demuxer's look-ahead. Following both needs in-band
   parameter sets (`avc3` / `hev1` sample entries), which iOS Safari refuses
   for HEVC (see [HEVC `hvc1` vs `hev1`](#hevc-hvc1-vs-hev1)).
+- **A segment that opens on an open-GOP picture is still called
+  independent.** An HEVC CRA, and since edge#212 an H.264 recovery point of
+  count 0 (see [Random-access points](#random-access-points)), opens a segment
+  whose leading pictures reference the GOP before it. Both playlists describe
+  every segment as independent — HLS `#EXT-X-INDEPENDENT-SEGMENTS`, and on
+  the low-latency path `INDEPENDENT=YES` on the opening part; DASH
+  `startWithSAP="1"` — where such a segment is SAP type 3. A player that
+  starts or seeks there loses its first leading pictures (two B pictures, under
+  100 ms, on a typical broadcast GOP) and decodes on from the I picture;
+  one playing on through the boundary loses nothing. The tags are written
+  for every source alike, since the output does not know at the first
+  playlist whether any segment will open on one.
+- **A segment no random-access point closes has no bound.** In standard
+  mode the open segment holds every access unit until a random-access point
+  at or past the target closes it. A source that sends none after the one
+  that opened it — an intra-refresh encoder caught at its one IDR, or an
+  input switch to a source with none — grows it, unpublished, for as long as
+  it runs: about 3.6 GB an hour at 8 Mb/s. A low-latency output sends the
+  segment's samples out as parts as they come, so the samples do not pile up
+  there, but its list of the open segment's parts does: every part stays
+  listed in the playlist, which is rebuilt and PUT after each part — after an
+  hour of 500 ms parts, some 7,200 `#EXT-X-PART` rows, a playlist of about
+  400 KB PUT twice a second, and still growing. Either is reported, as Warning
+  `cmaf_no_random_access` with `segment_open: true` after max(10 s, three
+  segments) (see [Random-access points](#random-access-points)), not
+  bounded.
 - **A source with several SPS: `avcC` and `@codecs` read the lowest-id
   one.** The `avcC` profile, compatibility and level bytes and the DASH
   `@codecs` string are read from the lowest-id SPS — for `avcC`, what FFmpeg

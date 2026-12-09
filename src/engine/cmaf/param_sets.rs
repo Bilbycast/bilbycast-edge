@@ -171,7 +171,9 @@ impl ParamSetCollector {
     /// Take in one access unit. `is_rap` is the access unit's random-access
     /// flag: the demuxer's keyframe flag (an IDR for H.264, any IRAP for
     /// HEVC), which on RTMP passthrough also includes H.264 recovery points
-    /// (`nalu::h264_is_sei_recovery_point`, edge#211).
+    /// of any count (`nalu::h264_is_sei_recovery_point`, edge#211) and on
+    /// CMAF passthrough those of count 0 (`nalu::h264_recovery_frame_cnt`,
+    /// edge#212).
     ///
     /// On an access unit that carries no parameter set — almost all of them —
     /// this is one length check and one header byte per NAL.

@@ -3099,7 +3099,7 @@ CMAF with DRM:
 | `id` | string | Yes | - | Unique output ID. Max 64 chars. |
 | `name` | string | Yes | - | Human-readable display name. |
 | `ingest_url` | string | Yes | - | CMAF ingest base URL. Must start with `http://` or `https://`. Artifacts are PUT to `{ingest_url}/init.mp4`, `{ingest_url}/seg-{00001}.m4s`, `{ingest_url}/manifest.m3u8`, `{ingest_url}/manifest.mpd`. |
-| `segment_duration_secs` | float | No | `2.0` | Target segment duration in seconds. Range: 1.0-10.0. Segments cut on IDR — source must emit an IDR at least every `segment_duration_secs`; with `video_encode` set, that is the configured `gop_size`, and an unset one tiles the segment at the source's measured frame rate (at most 2 s per GOP: 50 frames for 2 s segments at 25 fps, 60 at 29.97). |
+| `segment_duration_secs` | float | No | `2.0` | Target segment duration in seconds. Range: 1.0-10.0. Segments cut on random-access points — on passthrough the source must emit one (an IDR, an H.264 intra picture carrying a recovery point of count 0, an HEVC IRAP; see [`cmaf.md`](cmaf.md#random-access-points)) at least every `segment_duration_secs`; with `video_encode` set, that is the configured `gop_size`, and an unset one tiles the segment at the source's measured frame rate (at most 2 s per GOP: 50 frames for 2 s segments at 25 fps, 60 at 29.97). |
 | `max_segments` | integer | No | `5` | Rolling playlist window. Range: 1-30. |
 | `dvr_window_secs` | float | No | - | Rolling playlist window expressed in **time**, for DVR / scrub-back. Supersedes `max_segments`: the entry count is derived as `ceil(dvr_window_secs / segment_duration_secs)`, so the window keeps its intended duration if segment length changes. Minimum `1.0`; rejected if it derives more than 21600 entries. The count is derived from the *target* duration, but segments close on the first IDR at or after it, so a source whose GoP does not divide `segment_duration_secs` holds a window somewhat longer than asked for. The playlist is a *sliding* window, so origin retention must be sized to match or clients will seek to evicted segments. |
 | `manifests` | array | No | `["hls","dash"]` | Subset of `{"hls", "dash"}`, non-empty. Both manifests reference the same fMP4 segments — enable either or both. |
@@ -3163,7 +3163,7 @@ When `encryption` is set, the edge:
 **Limitations:**
 
 - Output only. Standard-mode segment-based transport adds 1-4 s latency; LL-CMAF with 500 ms chunks targets <3 s glass-to-glass.
-- Source must emit an IDR at least every `segment_duration_secs` unless `video_encode` is set.
+- Source must emit a random-access point (an IDR, an H.264 intra picture carrying a recovery point of count 0, an HEVC IRAP) at least every `segment_duration_secs` unless `video_encode` is set. A passthrough output with none for max(10 s, three segments) raises Warning `cmaf_no_random_access`.
 - `video_encode` requires the `media-codecs` feature plus a matching `video-encoder-x264` / `-x265` / `-nvenc` / `-qsv` / `-vaapi` / `-rkmpp` backend compiled in, named explicitly in `codec` — a CMAF output refuses `h264_auto` / `hevc_auto` / `auto` at validation, because the CMAF re-encoder does not resolve the aliases.
 - Whip-style signaling is not needed — CMAF is stateless HTTP push.
 

@@ -5551,7 +5551,9 @@ fn default_max_segments() -> usize {
 /// buffers each segment to completion and uploads it with a single PUT.
 ///
 /// Video is passed through unchanged by default (source must be H.264 or
-/// HEVC with IDR at least every `segment_duration_secs`). Setting
+/// HEVC with a random-access point — an IDR, an H.264 intra picture with a
+/// recovery point of count 0, an HEVC IRAP — at least every
+/// `segment_duration_secs`). Setting
 /// `video_encode` forces a decode + re-encode with explicit GoP alignment —
 /// useful when the source cadence does not match the CMAF segment boundary.
 ///
@@ -5572,8 +5574,9 @@ fn default_max_segments() -> usize {
 ///
 /// - Output only. Standard-mode segment-based transport adds 1-4 s latency;
 ///   LL-CMAF with 500 ms chunks targets <3 s glass-to-glass.
-/// - Source must have an IDR at least every `segment_duration_secs` unless
-///   `video_encode` is set.
+/// - Source must have a random-access point at least every
+///   `segment_duration_secs` unless `video_encode` is set; one with none for
+///   max(10 s, three segments) raises Warning `cmaf_no_random_access`.
 /// - Phase 1 MVP: H.264 video + AAC audio; HEVC and encryption come in later
 ///   phases.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5604,7 +5607,8 @@ pub struct CmafOutputConfig {
     #[serde(default = "default_cmaf_chunk_duration_ms")]
     pub chunk_duration_ms: u32,
     /// Target segment (GoP) duration in seconds. Range: 1.0-10.0.
-    /// Default: 2.0. Segments always cut on IDR — this is advisory.
+    /// Default: 2.0. Segments always cut on a random-access point — this is
+    /// advisory.
     #[serde(default = "default_segment_duration")]
     pub segment_duration_secs: f64,
     /// Maximum number of segments in the rolling playlist. Range: 1-30.

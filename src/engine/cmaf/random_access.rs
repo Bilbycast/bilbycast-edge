@@ -1,0 +1,392 @@
+// Copyright (c) 2026 Softside Tech Pty Ltd. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Whether a passthrough source gives the segmenter a random-access point to
+//! start a segment on (edge#212).
+//!
+//! A segment starts, and the open one closes, only on one: an H.264 IDR, an
+//! H.264 intra picture carrying a recovery point with `recovery_frame_cnt`
+//! 0, or an HEVC IRAP. A source with none of those — gradual decoding
+//! refresh alone, intra pictures with no recovery-point message — publishes
+//! `init.mp4` and no segment, or holds open the segment its last one opened,
+//! and until edge#212 it did either without a word; a feed whose
+//! random-access points are further apart than the wait below publishes
+//! segments as long as its GOP. H.264 sources whose only random-access points
+//! were recovery points (IDR-less DVB) were the common case, and they now
+//! start segments; what is left is reported.
+//!
+//! [`RandomAccessWatch`] times a **wait**: the video arriving since the last
+//! random-access point the segmenter took, or since the output started. A
+//! stream discontinuity (an input switch: the new source must bring its own)
+//! starts a wait again when the one running began at a random-access point
+//! of the old source and has not been reported; otherwise the wait carries
+//! on, so a flow switching between two sources without random access faster
+//! than the threshold is still reported. The wait counts the time over which
+//! access units arrived, each step between two of them up to [`MAX_STEP`]: an
+//! input that stops sending for a while (a reconnect, a stall) is not video
+//! with no random-access point in it.
+//!
+//! Past [`threshold`] a wait is reported, once; the random-access point that
+//! ends a reported wait reports that. After a reported wait has ended, no
+//! other is reported until the source has shown [`REARM_AFTER`] of video in
+//! waits that each ended within the threshold, or a discontinuity — so a
+//! source whose random-access points are a little further apart than the
+//! threshold is reported once, not at every one, while one that recovers and
+//! later loses random access (an encoder switched to periodic intra refresh
+//! under the same connection) is reported again.
+
+use std::time::{Duration, Instant};
+
+/// The least a wait runs before it is reported: past any GOP a broadcast
+/// encoder sends, whatever the segment length.
+const MIN_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// The most one step between two access units counts towards a wait.
+const MAX_STEP: Duration = Duration::from_secs(1);
+
+/// How much video, in waits that each ended within the threshold, turns
+/// reporting back on after a reported wait has ended. A wait past the
+/// threshold meanwhile, reported or not, starts the count again.
+const REARM_AFTER: Duration = Duration::from_secs(300);
+
+/// How long a wait runs before it is reported: three segments, and never
+/// under [`MIN_THRESHOLD`].
+pub(super) fn threshold(segment_duration_secs: f64) -> Duration {
+    Duration::try_from_secs_f64(3.0 * segment_duration_secs)
+        .unwrap_or(MIN_THRESHOLD)
+        .max(MIN_THRESHOLD)
+}
+
+/// What a wait has come to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Change {
+    /// No random-access point within the threshold.
+    Missing {
+        /// The video time in the wait.
+        waited: Duration,
+        /// Video access units in the wait.
+        access_units: u64,
+        /// Among them, H.264 recovery points no segment starts on: gradual
+        /// decoding refresh, on a P or B picture or with a count above 0.
+        gradual_refresh: u64,
+    },
+    /// A random-access point ended a wait that had been reported.
+    Found { waited: Duration },
+}
+
+/// One output's wait for a random-access point.
+#[derive(Debug)]
+pub(super) struct RandomAccessWatch {
+    /// A wait may be reported: from the output's start, again from each
+    /// stream discontinuity, and again once [`REARM_AFTER`] of video has
+    /// come in waits within the threshold — until a reported wait ends.
+    reportable: bool,
+    /// While no wait may be reported: the video in the waits since the last
+    /// one that ran past the threshold, or since the reported wait ended.
+    within_threshold: Duration,
+    /// The wait began at a random-access point the segmenter took, rather
+    /// than at the output's start or a discontinuity.
+    after_random_access: bool,
+    /// When the previous access unit arrived.
+    last: Option<Instant>,
+    /// The video time in the wait: each step between its access units, up
+    /// to [`MAX_STEP`].
+    waited: Duration,
+    access_units: u64,
+    gradual_refresh: u64,
+    /// The wait has been reported.
+    reported: bool,
+}
+
+impl RandomAccessWatch {
+    pub(super) fn new() -> Self {
+        Self {
+            reportable: true,
+            within_threshold: Duration::ZERO,
+            after_random_access: false,
+            last: None,
+            waited: Duration::ZERO,
+            access_units: 0,
+            gradual_refresh: 0,
+            reported: false,
+        }
+    }
+
+    /// Whether the wait running now may still be reported: what an access
+    /// unit's gradual decoding refresh is asked for.
+    pub(super) fn may_report(&self) -> bool {
+        self.reportable && !self.reported
+    }
+
+    /// The video time in the wait running now.
+    #[cfg(test)]
+    pub(super) fn waited(&self) -> Duration {
+        self.waited
+    }
+
+    /// A stream discontinuity: the source from here on must bring a
+    /// random-access point of its own, and a wait for it may be reported. A
+    /// wait that began at one of the old source's starts again; one that
+    /// did not, or that has been reported, carries on.
+    pub(super) fn discontinuity(&mut self) {
+        self.reportable = true;
+        if self.after_random_access && !self.reported {
+            self.restart(false);
+        }
+    }
+
+    /// A wait of `waited` ended while none may be reported: within the
+    /// threshold it counts towards [`REARM_AFTER`], past it the count starts
+    /// again.
+    fn rearm_after(&mut self, waited: Duration, threshold: Duration) {
+        if waited >= threshold {
+            self.within_threshold = Duration::ZERO;
+            return;
+        }
+        self.within_threshold = self.within_threshold.saturating_add(waited);
+        if self.within_threshold >= REARM_AFTER {
+            self.reportable = true;
+        }
+    }
+
+    fn restart(&mut self, after_random_access: bool) {
+        self.after_random_access = after_random_access;
+        self.waited = Duration::ZERO;
+        self.access_units = 0;
+        self.gradual_refresh = 0;
+        self.reported = false;
+    }
+
+    /// One video access unit, which arrived `at`. `took_random_access`: the
+    /// segmenter took it as a random-access point. `gradual_refresh`: it is
+    /// an H.264 recovery point no segment starts on
+    /// (`nalu::h264_is_gradual_refresh`).
+    pub(super) fn access_unit(
+        &mut self,
+        at: Instant,
+        took_random_access: bool,
+        gradual_refresh: bool,
+        threshold: Duration,
+    ) -> Option<Change> {
+        if let Some(last) = self.last {
+            let step = at.saturating_duration_since(last).min(MAX_STEP);
+            self.waited = self.waited.saturating_add(step);
+        }
+        self.last = Some(at);
+        if took_random_access {
+            let found = self.reported.then_some(Change::Found { waited: self.waited });
+            if found.is_some() {
+                self.reportable = false;
+                self.within_threshold = Duration::ZERO;
+            } else if !self.reportable {
+                self.rearm_after(self.waited, threshold);
+            }
+            self.restart(true);
+            return found;
+        }
+        self.access_units += 1;
+        self.gradual_refresh += u64::from(gradual_refresh);
+        if !self.may_report() || self.waited < threshold {
+            return None;
+        }
+        self.reported = true;
+        Some(Change::Missing {
+            waited: self.waited,
+            access_units: self.access_units,
+            gradual_refresh: self.gradual_refresh,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: Duration = Duration::from_secs(10);
+
+    fn after(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    /// Access units every 40 ms from `from_ms` to before `to_ms`, a
+    /// random-access point at each multiple of `rap_every_ms` if there is
+    /// one, and what each reported.
+    fn feed(
+        w: &mut RandomAccessWatch,
+        start: Instant,
+        from_ms: u64,
+        to_ms: u64,
+        rap_every_ms: Option<u64>,
+    ) -> Vec<Change> {
+        (from_ms..to_ms)
+            .step_by(40)
+            .filter_map(|ms| {
+                let rap = rap_every_ms.is_some_and(|every| ms % every == 0);
+                w.access_unit(after(start, ms), rap, false, T)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_threshold_is_three_segments_and_never_under_ten_seconds() {
+        assert_eq!(threshold(2.0), Duration::from_secs(10));
+        assert_eq!(threshold(6.0), Duration::from_secs(18));
+        assert_eq!(threshold(f64::NAN), MIN_THRESHOLD);
+        assert_eq!(threshold(-1.0), MIN_THRESHOLD);
+    }
+
+    #[test]
+    fn a_random_access_point_inside_the_threshold_reports_nothing() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        for ms in (0..9_960).step_by(40) {
+            assert_eq!(w.access_unit(after(start, ms), false, false, T), None);
+        }
+        assert_eq!(w.access_unit(after(start, 9_960), true, false, T), None);
+        // Random-access points every second from there on: nothing.
+        assert_eq!(feed(&mut w, start, 10_000, 60_000, Some(1_000)), []);
+    }
+
+    #[test]
+    fn a_wait_past_the_threshold_is_reported_once_and_its_end_once() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        let mut reports = Vec::new();
+        for ms in (0..12_000).step_by(40) {
+            reports.extend(w.access_unit(after(start, ms), false, ms % 1_000 == 0, T));
+        }
+        assert_eq!(
+            reports,
+            [Change::Missing { waited: T, access_units: 251, gradual_refresh: 11 }],
+        );
+        assert_eq!(
+            w.access_unit(after(start, 12_000), true, false, T),
+            Some(Change::Found { waited: Duration::from_secs(12) }),
+        );
+    }
+
+    /// The first random-access point does not end the watch: a source that
+    /// sends one and then none (an intra-refresh encoder's one IDR) holds
+    /// the segment it opened open, and is reported.
+    #[test]
+    fn a_wait_after_a_random_access_point_is_reported() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        assert_eq!(w.access_unit(start, true, false, T), None);
+        let reports: Vec<_> = (40..12_000)
+            .step_by(40)
+            .filter_map(|ms| w.access_unit(after(start, ms), false, true, T))
+            .collect();
+        assert_eq!(
+            reports,
+            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 250 }],
+        );
+    }
+
+    /// Random-access points a little further apart than the threshold: one
+    /// report and its end, for the run of the source, not one at each.
+    #[test]
+    fn a_source_whose_random_access_points_are_far_apart_is_reported_once() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        assert_eq!(w.access_unit(start, true, false, T), None);
+        let reports = feed(&mut w, start, 40, 60_000, Some(12_000));
+        assert_eq!(
+            reports,
+            [
+                Change::Missing { waited: T, access_units: 250, gradual_refresh: 0 },
+                Change::Found { waited: Duration::from_secs(12) },
+            ],
+        );
+        // A discontinuity: the next source's run may be reported again.
+        w.discontinuity();
+        let reports = feed(&mut w, start, 60_000, 74_000, Some(12_000));
+        assert!(
+            matches!(reports[..], [Change::Missing { .. }, Change::Found { .. }]),
+            "{reports:?}",
+        );
+    }
+
+    /// After a reported wait has ended, a source that shows five minutes of
+    /// video with its random-access points within the threshold and then
+    /// loses random access is reported again; a wait past the threshold in
+    /// those five minutes starts them again.
+    #[test]
+    fn a_source_that_recovers_and_loses_random_access_again_is_reported_again() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        assert_eq!(w.access_unit(start, true, false, T), None);
+        // One 12 s GOP: reported, and its end.
+        let reports = feed(&mut w, start, 40, 12_040, Some(12_000));
+        assert!(
+            matches!(reports[..], [Change::Missing { .. }, Change::Found { .. }]),
+            "{reports:?}",
+        );
+        // 298 s of 2 s GOPs, then a 14 s wait: not reported, and it starts
+        // the count again.
+        assert_eq!(feed(&mut w, start, 12_040, 310_040, Some(2_000)), []);
+        assert_eq!(feed(&mut w, start, 310_040, 324_000, None), []);
+        // 10 s of 2 s GOPs and a 12 s wait: still not reported.
+        assert_eq!(feed(&mut w, start, 324_000, 334_040, Some(2_000)), []);
+        assert_eq!(feed(&mut w, start, 334_040, 346_000, None), []);
+        // Five minutes of 2 s GOPs, then none: reported, and its end.
+        assert_eq!(feed(&mut w, start, 346_000, 646_040, Some(2_000)), []);
+        assert_eq!(
+            feed(&mut w, start, 646_040, 658_000, None),
+            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 0 }],
+        );
+        assert_eq!(
+            w.access_unit(after(start, 658_000), true, false, T),
+            Some(Change::Found { waited: Duration::from_secs(12) }),
+        );
+    }
+
+    /// An input that stops sending is not a source without random access:
+    /// a gap between two access units counts a second at most.
+    #[test]
+    fn a_gap_in_the_input_is_not_counted() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        // Joined mid-GOP: 0.4 s of video, then 15 s of nothing, then the
+        // rest of the GOP.
+        assert_eq!(feed(&mut w, start, 0, 400, None), []);
+        assert_eq!(feed(&mut w, start, 15_400, 16_000, None), []);
+        assert!(w.waited() < Duration::from_secs(2), "{:?}", w.waited());
+        assert_eq!(w.access_unit(after(start, 16_000), true, false, T), None);
+        // The same after a random-access point.
+        assert_eq!(feed(&mut w, start, 40_000, 41_000, None), []);
+        assert!(w.waited() < Duration::from_secs(2), "{:?}", w.waited());
+    }
+
+    #[test]
+    fn a_discontinuity_starts_the_wait_again_after_a_random_access_point() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        assert_eq!(w.access_unit(start, true, false, T), None);
+        // Eight seconds of the old source's GOP, then a switch: the new
+        // source is given the whole threshold.
+        assert_eq!(feed(&mut w, start, 40, 8_000, None), []);
+        w.discontinuity();
+        assert_eq!(feed(&mut w, start, 8_000, 17_960, None), []);
+        assert!(matches!(
+            w.access_unit(after(start, 17_960), false, false, T),
+            Some(Change::Missing { access_units: 250, .. }),
+        ));
+    }
+
+    /// Two sources without random access, switched between faster than the
+    /// threshold, are still reported: a wait carries on across a switch.
+    #[test]
+    fn a_running_wait_carries_on_across_a_discontinuity() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        let mut reports = 0;
+        for ms in (0..12_000).step_by(40) {
+            if ms % 4_000 == 0 {
+                w.discontinuity();
+            }
+            reports += w.access_unit(after(start, ms), false, false, T).is_some() as u32;
+        }
+        assert_eq!(reports, 1);
+    }
+}
