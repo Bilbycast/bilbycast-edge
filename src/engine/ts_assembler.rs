@@ -2871,7 +2871,10 @@ async fn run_assembler(
                         .iter()
                         .filter_map(|s| slot_vitals.get(&s.out_pid))
                         .any(|v| v.packets != v.scanned_packets);
+                    // Judged only where the ES went out by the last scan too.
+                    let flowed = std::mem::replace(&mut watch.es_flowed, es_flows);
                     if !es_flows
+                        || !flowed
                         || watch.reported
                         || awaiting_pcr.contains_key(&prog.program_number)
                         || now.duration_since(watch.last) < PCR_SILENCE_ALARM
@@ -3876,6 +3879,12 @@ struct PcrWatch {
     last: Instant,
     /// Whether `pid_bus_program_no_pcr` has been raised since the last PCR.
     reported: bool,
+    /// Whether the program's ES went out by the last scan. A program is judged
+    /// only on a scan that follows one that saw its ES go out: one whose ES
+    /// comes back after none did (an input reconnecting, a host flow
+    /// restarting) has its first PCR a moment behind its first ES, and the
+    /// scan may fall between the two.
+    es_flowed: bool,
     /// When the packets of each input on the slot, its own and not a PCR
     /// feed's, last carried a PCR, read whether that input was on air or not:
     /// that input's PCR feed yields to them ([`PCR_FEED_YIELDS`]).
@@ -3890,6 +3899,7 @@ fn sync_pcr_watch(pcr_out_pid_by_program: &[u16], watch: &mut HashMap<u16, PcrWa
         let watch = watch.entry(*out_pid).or_insert_with(|| PcrWatch {
             last: now,
             reported: false,
+            es_flowed: false,
             own_pcr: HashMap::new(),
         });
         watch.own_pcr.retain(|_, at| now.duration_since(*at) < PCR_FEED_YIELDS);
@@ -8342,6 +8352,56 @@ mod tests {
                 assert!(rig.raised(no_pcr).is_empty());
             }
         }
+    }
+
+    /// A program's ES that comes back after none went out (an input
+    /// reconnecting, a host flow restarting) has the silence of its PCR judged
+    /// from then: the first PCR comes a moment behind the first ES, and the
+    /// scan that fell between the two raised the Warning, which the PCR then
+    /// cleared.
+    #[tokio::test]
+    async fn a_program_whose_es_comes_back_is_judged_from_then() {
+        let no_pcr = "pid_bus_program_no_pcr";
+        let plan = one_program(vec![slot("a", 0x100, 0x200, 0x1B), slot("a", 0x101, 0x201, 0x0F)]);
+        let mut rig = Rig::start(plan).await;
+        // A PES of each slot every 50 ms until `end`, with a PCR if `pcr`.
+        async fn play(rig: &mut Rig, i: &mut u64, end: tokio::time::Instant, pcr: bool) {
+            while tokio::time::Instant::now() < end {
+                rig.send("a", es_pes(0x100, 0x1B, 90_000 + 4_500 * *i));
+                rig.send("a", es_pes(0x101, 0x0F, 90_000 + 4_500 * *i));
+                if pcr {
+                    rig.send("a", es_pcr_at(0x100, 0x1B, 900_000 + 4_500 * *i as u32));
+                }
+                *i += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let mut i = 0;
+        // The scans' phase: when one reports ES going out with no PCR.
+        let mut next = tokio::time::Instant::now();
+        let mut scan = None;
+        for _ in 0..1_000 {
+            if tokio::time::Instant::now() >= next {
+                rig.send("a", es_pes(0x100, 0x1B, 90_000 + 4_500 * i));
+                rig.send("a", es_pes(0x101, 0x0F, 90_000 + 4_500 * i));
+                i += 1;
+                next += Duration::from_millis(50);
+            }
+            if !rig.raised(no_pcr).is_empty() {
+                scan = Some(tokio::time::Instant::now());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let scan = scan.expect("a report of ES with no PCR");
+        let at = |ms: u64| scan + Duration::from_millis(ms);
+        play(&mut rig, &mut i, at(500), true).await;
+        // None goes out for two scans.
+        tokio::time::sleep_until(at(2_300)).await;
+        // Back, the PCR 900 ms behind, across a scan.
+        play(&mut rig, &mut i, at(3_200), false).await;
+        play(&mut rig, &mut i, at(4_500), true).await;
+        assert!(rig.raised(no_pcr).is_empty());
     }
 
     /// A slot whose packets carry the PCR keeps it, whatever PID its input's
