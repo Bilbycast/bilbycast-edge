@@ -101,8 +101,7 @@ fn unencrypted_legs(config: &BondedOutputConfig) -> (usize, usize) {
 /// Spawn a bonded output task.
 ///
 /// A bond whose `encryption_key` is set and that has a RIST leg is not
-/// started: the key does not encrypt a RIST leg, so it would send the bond's
-/// media on that leg in the clear. The task raises a Critical
+/// started: the key does not cover a RIST leg. The task raises a Critical
 /// `bond_rist_leg_unencrypted` and ends; the write routes refuse such a bond
 /// ([`crate::config::validation::validate_bond_key_covers_legs`]), and this
 /// covers one a config already held.

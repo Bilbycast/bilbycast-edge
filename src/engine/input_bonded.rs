@@ -247,8 +247,7 @@ const TS_PACKET_SIZE: usize = 188;
 /// Spawn a bonded input task. Produces `RtpPacket { is_raw_ts: true, .. }`.
 ///
 /// A bond whose `encryption_key` is set and that has a RIST leg is not
-/// started: the key does not cover a RIST leg, so datagrams on it would be
-/// taken with nothing to authenticate them. The task raises a Critical
+/// started: the key does not cover a RIST leg. The task raises a Critical
 /// `bond_rist_leg_unencrypted` and ends, binding nothing; the write routes
 /// refuse such a bond
 /// ([`crate::config::validation::validate_bond_key_covers_legs`]), and this
