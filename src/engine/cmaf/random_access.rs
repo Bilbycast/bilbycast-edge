@@ -111,8 +111,21 @@ impl LeadingPictures {
     /// pictures, to drop: it presents before the random-access point, by up
     /// to [`MAX_COMPOSITION_OFFSET_90K`] (the furthest a picture presents
     /// after it decodes), compared on the 33-bit clock. An access unit with
-    /// no presentation time of its own is not judged. A random-access point
-    /// ends the rule.
+    /// no presentation time of its own is not judged.
+    ///
+    /// A random-access point ends the rule, and so does a picture presenting
+    /// further than [`MAX_COMPOSITION_OFFSET_90K`] from the point either
+    /// way. After it: that picture decodes after the point presents, and so
+    /// does every picture after it in decode order, so none of them presents
+    /// before the point. Before it: no leading picture presents that far
+    /// before its point — it presents no earlier than it decodes, after the
+    /// point, which decodes at most that much before the point presents — so
+    /// the source has jumped back, and its pictures are not the point's.
+    /// Kept until the next random-access point alone, the rule would
+    /// outlive a source that sends no other (an intra-refresh encoder, after
+    /// its one IDR), and drop every picture within its reach before the
+    /// point once a lap of the 33-bit clock (26.5 h), or a restart below the
+    /// point, brought the source's timestamps round to it.
     pub(super) fn drops(&mut self, random_access: bool, pts: Option<u64>) -> bool {
         if random_access {
             self.before = None;
@@ -123,7 +136,13 @@ impl LeadingPictures {
         };
         const MASK_33: u64 = (1 << 33) - 1;
         let ahead = rap.wrapping_sub(pts) & MASK_33;
-        ahead != 0 && ahead <= MAX_COMPOSITION_OFFSET_90K
+        if ahead != 0 && ahead <= MAX_COMPOSITION_OFFSET_90K {
+            return true;
+        }
+        if pts.wrapping_sub(rap) & MASK_33 > MAX_COMPOSITION_OFFSET_90K {
+            self.before = None;
+        }
+        false
     }
 }
 
@@ -275,7 +294,8 @@ mod tests {
     /// Leading pictures present before their random-access point, by at
     /// most the furthest a picture presents after it decodes, across the
     /// 33-bit wrap too; the next random-access point ends the rule, and a
-    /// picture with no timestamp is not judged.
+    /// picture with no timestamp is not judged. (A picture further from the
+    /// point than that ends the rule too: see the next test.)
     #[test]
     fn leading_pictures_are_those_presenting_before_the_point() {
         const WRAP: u64 = 1 << 33;
@@ -286,13 +306,39 @@ mod tests {
             let before = |by: u64| Some(rap.wrapping_sub(by) & (WRAP - 1));
             assert!(leading.drops(false, before(3_600)), "{rap}: a frame before");
             assert!(leading.drops(false, before(MAX_COMPOSITION_OFFSET_90K)));
-            assert!(!leading.drops(false, before(MAX_COMPOSITION_OFFSET_90K + 1)), "too far to lead it");
             assert!(!leading.drops(false, Some(rap)));
             assert!(!leading.drops(false, Some(rap + 3_600)), "a trailing picture");
             assert!(!leading.drops(false, None), "nothing to judge by");
             assert!(leading.drops(false, before(1_800)), "the rule holds to the next point");
             assert!(!leading.drops(true, before(1_800)), "a random-access point is never dropped");
             assert!(!leading.drops(false, before(1_800)), "and it ends the rule");
+        }
+    }
+
+    /// A picture presenting further from the point than any leading picture
+    /// can ends the rule without another random-access point, which a
+    /// source may never send (an intra-refresh encoder after its one IDR):
+    /// one after it, past which no picture presents before the point, or
+    /// one before it, a source jumping back. Held to the next point, the
+    /// rule dropped every picture within its reach before the point once a
+    /// lap of the 33-bit clock later (26.5 h), or once a restart below the
+    /// point climbed back to it.
+    #[test]
+    fn a_picture_past_any_leading_pictures_reach_ends_the_rule() {
+        const WRAP: i64 = 1 << 33;
+        const MAX: i64 = MAX_COMPOSITION_OFFSET_90K as i64;
+        for rap in [900_000, WRAP - 1_800] {
+            let at = |by: i64| Some((rap + by).rem_euclid(WRAP) as u64);
+            let mut leading = LeadingPictures::default();
+            leading.start(rap as u64);
+            assert!(!leading.drops(false, at(MAX)), "{rap}: a trailing picture within the reach");
+            assert!(leading.drops(false, at(-3_600)), "{rap}: the rule holds");
+            assert!(!leading.drops(false, at(MAX + 1)), "{rap}: past the reach");
+            assert!(!leading.drops(false, at(WRAP - 3_600)), "{rap}: a lap on, not leading it");
+            let mut leading = LeadingPictures::default();
+            leading.start(rap as u64);
+            assert!(!leading.drops(false, at(-MAX - 1)), "{rap}: too far before to lead it");
+            assert!(!leading.drops(false, at(-3_600)), "{rap}: the source jumped back");
         }
     }
 

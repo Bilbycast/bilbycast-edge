@@ -143,6 +143,16 @@ pub const MAX_COMPOSITION_OFFSET_90K: u64 = 2 * 90_000;
 /// (`encode::VideoReencoder`).
 pub(super) const REORDER_SLACK_90K: u64 = MAX_COMPOSITION_OFFSET_90K + 90_000;
 
+/// The newer of `newest` and `now`, the newest timestamp of a stream so
+/// far: one behind it by [`REORDER_SLACK_90K`] or more is a source
+/// restarting below its old timeline, and is followed.
+fn newest_of(newest: Option<u64>, now: u64) -> u64 {
+    match newest {
+        Some(n) if now + REORDER_SLACK_90K >= n => n.max(now),
+        _ => now,
+    }
+}
+
 /// The frame step learned from the source's own stamps is believed between
 /// these (200 fps to 5 fps); outside them it is a gap, a splice or a restart,
 /// and an unstamped picture placed by it would land seconds away.
@@ -234,6 +244,17 @@ pub struct VideoSegmenter {
     /// frame step.
     last_decode: Option<u64>,
     last_decode_stamped: bool,
+    /// The newest decode and presentation times the source stamped itself:
+    /// of pictures whose PES carried a timestamp, as it carried them, before
+    /// any hold. A seam is judged against these ([`Self::seam_step`]), not
+    /// against a picture placed without one, which is only where the
+    /// segmenter guessed it to be: before a frame step has been learned it
+    /// is placed the nominal frame on, ahead of a faster source's own frames
+    /// (a 50 fps source stamping every third picture), and judged against
+    /// such pictures the source's next random-access point would step back
+    /// at every GOP and the source's own pictures be dropped as overlap.
+    stamped_decode: Option<u64>,
+    stamped_pts: Option<u64>,
     /// One frame, learned from consecutive stamped decode times — never
     /// from a placed or held one, which would teach it what it placed.
     frame_step: Option<u64>,
@@ -291,8 +312,8 @@ pub struct Waited {
 /// times are on the segmenter's unwrapped clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seam {
-    /// How far it stepped back: behind the last decode time or the newest
-    /// presentation time, whichever is further.
+    /// How far it stepped back: behind the newest decode time or the newest
+    /// presentation time the source stamped, whichever is further.
     pub step_90k: u64,
     /// Its decode and presentation times.
     pub dts_90k: u64,
@@ -306,12 +327,14 @@ pub struct Seam {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeamResolved {
     /// The outgoing source's queued pictures from the first one decoding or
-    /// presenting at or after the random-access point were dropped, and the
-    /// point taken.
+    /// presenting at or after the random-access point were dropped — and the
+    /// one before them, when under a quarter of its frame was left of it
+    /// before the point — and the point taken.
     Trimmed { pictures: usize },
-    /// The overlap reaches media already released: the point was dropped,
-    /// and every access unit after it is until a random-access point past
-    /// what was queued.
+    /// The overlap reaches media already released, or the quarter-frame
+    /// rule would drop the first queued picture: the point was dropped, and
+    /// every access unit after it is until a random-access point past what
+    /// was queued.
     Gated,
 }
 
@@ -377,6 +400,8 @@ impl VideoSegmenter {
             newest_pts: None,
             last_decode: None,
             last_decode_stamped: false,
+            stamped_decode: None,
+            stamped_pts: None,
             frame_step: None,
             awaiting: None,
             leading: LeadingPictures::default(),
@@ -468,6 +493,14 @@ impl VideoSegmenter {
         self.awaiting.is_some()
     }
 
+    /// True while the wait running is a seam's, or one a seam met
+    /// ([`Self::push`]): the random-access points it drops are the source's
+    /// own, dropped only until one lies past the media the seam left — not a
+    /// source without random access.
+    pub fn awaiting_past_a_seam(&self) -> bool {
+        self.awaiting.as_ref().is_some_and(|w| w.past.is_some())
+    }
+
     /// Whether the segment open now is the first of its generation — the
     /// low-latency path advertises a segment before it closes, so it needs
     /// the answer `CompletedSegment` will carry before that exists.
@@ -496,32 +529,36 @@ impl VideoSegmenter {
     /// which drops them.
     ///
     /// **A random-access point stepping back is a seam, and the new source
-    /// wins** (edge#212). Its decode time at or behind the last, or its
-    /// presentation time at or behind the newest, by less than
-    /// [`REORDER_SLACK_90K`]: an input switch to a source whose video lead is
-    /// shorter, a splice or loop stepping back, landing within the output
-    /// timeline's own window (`timeline::CmafTimeline` keeps a video step
-    /// back of up to 1 s on its offset, and takes a longer one as a jump,
-    /// which reaches here continuous). Pictures overlap there, and only one
-    /// source's can be published: the queued pictures of the outgoing one
-    /// from the first decoding or presenting at or after the point are
-    /// dropped — a decode-order tail, so every picture kept keeps its
-    /// references — the point is taken at its own times, and its leading
-    /// pictures are dropped ([`LeadingPictures`]: they reference, or present
-    /// among, the outgoing source's). No timestamp moves, so the audio and
-    /// every other rendition stay where the output timeline put them. When
-    /// the overlap reaches media already released — the first queued
-    /// picture (the segment's first, or the first not drained as a part), or
-    /// a drained part's presentation — nothing is dropped from the queue:
-    /// the point is, and every access unit after it until a random-access
-    /// point past what is queued, the outgoing source's last picture held
-    /// meanwhile (a wait as [`Self::await_random_access`]'s, without its
-    /// cut). Until edge#212 the point and every picture after it were held a
-    /// tick past the last decode time, presenting there, until the source's
-    /// own decode times climbed past it: runs of 1-tick samples, presentation
-    /// stepping back, `non monotonically increasing dts`. A picture that is
-    /// not a random-access point stepping back — a lone broken stamp — is
-    /// still held a tick on.
+    /// wins** (edge#212). Its decode time at or behind the newest the source
+    /// stamped, or its presentation time at or behind the newest it
+    /// stamped, by less than [`REORDER_SLACK_90K`] (a picture placed without
+    /// a timestamp does not count, see [`Self::seam_step`]): an input switch
+    /// to a source whose video lead is shorter, a splice or loop stepping
+    /// back, landing within the output timeline's own window
+    /// (`timeline::CmafTimeline` keeps a video step back of up to 1 s on its
+    /// offset, and takes a longer one as a jump, which reaches here
+    /// continuous). Pictures overlap there, and only one source's can be
+    /// published: the queued pictures of the outgoing one from the first
+    /// decoding or presenting at or after the point are dropped (a
+    /// decode-order tail, so every picture kept keeps its references), and
+    /// with them the last one kept when under a quarter of its frame is left
+    /// of it before the point; the point is taken at its own times, and its
+    /// leading pictures are dropped ([`LeadingPictures`]: they reference, or
+    /// present among, the outgoing source's). No timestamp moves, so the
+    /// audio and every other rendition stay where the output timeline put
+    /// them. When the overlap reaches media already released — the first
+    /// queued picture (the segment's first, or the first not drained as a
+    /// part), or a drained part's presentation — nothing is dropped from
+    /// the queue: the point is, and every access unit after it until a
+    /// random-access point past what is queued, the outgoing source's last
+    /// picture held meanwhile (a wait as [`Self::await_random_access`]'s,
+    /// without its cut). Until edge#212 the point and every picture after it
+    /// were held a tick past the last decode time, presenting there, until
+    /// the source's own decode times climbed past it: runs of 1-tick
+    /// samples, presentation stepping back, `non monotonically increasing
+    /// dts`. A picture that is not a random-access point stepping back — a
+    /// lone broken stamp — is still held a tick on, and so is a
+    /// random-access point stepping back behind placed pictures alone.
     pub fn push(
         &mut self,
         nalus: &[Vec<u8>],
@@ -593,12 +630,19 @@ impl VideoSegmenter {
             // seam dropped: not a frame to learn.
             self.last_decode_stamped = false;
         }
+        if pts90k.is_some() {
+            self.stamped_decode = Some(newest_of(self.stamped_decode, dts));
+            self.stamped_pts = Some(newest_of(self.stamped_pts, unwrapped));
+        }
         // Decode times only move forward within a stream; one that does not
         // is a source restarting below its old timeline (followed — the
         // segment cut that follows starts a fresh base) or, on a picture
         // that is not a random-access point (one that is is a seam, above),
         // a broken stamp within a reorder's reach of the last, which is held
-        // one tick on so no sample ends before it starts.
+        // one tick on so no sample ends before it starts. So too a
+        // random-access point stepping back behind pictures placed without a
+        // timestamp alone, not behind the source's own: the placement ran
+        // ahead of the source, and nothing says two sources overlap.
         let held = matches!(
             self.last_decode,
             Some(last) if dts <= last && dts + REORDER_SLACK_90K > last
@@ -623,10 +667,7 @@ impl VideoSegmenter {
         // below its old timeline, short of a wrap — is followed, or the
         // picture's position would stay stale until it climbed past the old
         // maximum.
-        self.newest_pts = Some(match self.newest_pts {
-            Some(d) if unwrapped + REORDER_SLACK_90K >= d => d.max(unwrapped),
-            _ => unwrapped,
-        });
+        self.newest_pts = Some(newest_of(self.newest_pts, unwrapped));
 
         let mut completed = None;
         let mut completed_samples: Option<(u64, u64, Vec<Sample>)> = None;
@@ -715,14 +756,19 @@ impl VideoSegmenter {
     }
 
     /// How far a random-access point decoding at `dts` and presenting at
-    /// `pts` steps back — behind the last decode time, or the newest
-    /// presentation time, whichever is further — when it does by less than
-    /// [`REORDER_SLACK_90K`]: a seam. `None` when it does not.
+    /// `pts` steps back — behind the newest decode time, or the newest
+    /// presentation time, the source stamped itself, whichever is further —
+    /// when it does by less than [`REORDER_SLACK_90K`]: a seam. `None` when
+    /// it does not. A picture placed without a timestamp does not count: on
+    /// a source stamping one picture in a few, placed a nominal frame apart
+    /// before the source's own frame is learned, such pictures run ahead of
+    /// the source, and its next random-access point steps back behind them
+    /// with no other source in sight.
     fn seam_step(&self, dts: u64, pts: u64) -> Option<u64> {
         let back = |last: Option<u64>, now: u64| {
             last.filter(|&l| now <= l && now + REORDER_SLACK_90K > l).map(|l| l - now)
         };
-        match (back(self.last_decode, dts), back(self.newest_pts, pts)) {
+        match (back(self.stamped_decode, dts), back(self.stamped_pts, pts)) {
             (None, None) => None,
             (d, p) => Some(d.unwrap_or(0).max(p.unwrap_or(0))),
         }
@@ -739,6 +785,8 @@ impl VideoSegmenter {
             self.last_decode = None;
             self.last_decode_stamped = false;
             self.newest_pts = None;
+            self.stamped_decode = None;
+            self.stamped_pts = None;
             return None;
         }
         let seam = |resolved| Seam {
@@ -759,16 +807,44 @@ impl VideoSegmenter {
         // Within the slack only: one further back is a timeline this
         // segmenter has since followed a restart away from.
         let released = self.released_pts.filter(|&r| pts + REORDER_SLACK_90K > r);
-        if first == 0 || released.is_some_and(|r| pts <= r) {
+        if released.is_some_and(|r| pts <= r) {
             return Some(seam(SeamResolved::Gated));
         }
-        let pictures = self.samples.len() - first;
-        self.samples.truncate(first);
+        // The last picture kept runs up to the point: whatever is left of
+        // its frame where the two sources' frame grids do not line up, down
+        // to a tick. Under a quarter of a frame, it goes too — the
+        // decode-order last of what is kept, so nothing kept references it —
+        // and the picture before it runs that much over a frame. Where that
+        // is the first queued picture, the overlap reaches released media
+        // after all.
+        let quarter = self.frame_for_remainder() / 4;
+        let mut keep = first;
+        while keep > 0 && dts - self.samples[keep - 1].dts < quarter {
+            keep -= 1;
+        }
+        if keep == 0 {
+            return Some(seam(SeamResolved::Gated));
+        }
+        let pictures = self.samples.len() - keep;
+        self.samples.truncate(keep);
         // The pictures kept: the last decode time is theirs, and the newest
-        // presentation time theirs or a released picture's.
+        // presentation time theirs or a released picture's. Each decodes
+        // and presents before the point, which the source stamped: the
+        // newest it stamped are the point's own times from here.
         self.last_decode = self.samples.last().map(|s| s.dts);
         self.newest_pts = self.samples.iter().map(|s| s.pts).chain(released).max();
+        self.stamped_decode = None;
+        self.stamped_pts = None;
         Some(seam(SeamResolved::Trimmed { pictures }))
+    }
+
+    /// The outgoing source's frame, which a trimmed seam's remainder is
+    /// measured against: the step learned from its stamps, else the open
+    /// segment's median step, else the nominal frame.
+    fn frame_for_remainder(&self) -> u64 {
+        self.frame_step
+            .or_else(|| Some(self.frame_step_90k()).filter(|&f| f > 0))
+            .unwrap_or(NOMINAL_FRAME_STEP_90K)
     }
 
     /// The first `n` queued samples leave the queue: their presentation is
@@ -1975,6 +2051,133 @@ mod tests {
             assert_eq!(samples.len(), 10);
             assert_eq!(samples[9].duration, 2 * F as u32, "frame 9 held to the point");
         }
+    }
+
+    /// A seam whose two frame grids do not line up leaves the last picture
+    /// kept whatever is left of its frame before the point. Under a quarter
+    /// of a frame it goes too, and the picture before it runs that much
+    /// over a frame; a quarter or more stays. Kept, it was a sample down to
+    /// one tick. Where the picture to go is the first queued, the overlap
+    /// reaches released media after all, and the point waits.
+    #[test]
+    fn a_seam_leaves_no_sample_under_a_quarter_of_a_frame() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        let idr = vec![vec![0x65, 0xB8]];
+        let p = vec![vec![0x41, 0x00]];
+        let f = F as u32;
+        for (extra, trimmed, durations) in [
+            (100, 6, vec![f, f, f, f + 100]),
+            (1, 6, vec![f, f, f, f + 1]),
+            (899, 6, vec![f, f, f, f + 899]),
+            (900, 5, vec![f, f, f, f, 900]),
+            (1_800, 5, vec![f, f, f, f, 1_800]),
+        ] {
+            let mut s = VideoSegmenter::new(h264_track(), 0.1);
+            s.push(&idr, Some(BASE), 0, true);
+            for i in 1..10 {
+                s.push(&p, Some(BASE + i * F), 0, false);
+            }
+            let out = s.push(&idr, Some(BASE + 4 * F + extra), 0, true);
+            let seam = out.seam.expect("a seam");
+            assert_eq!(seam.resolved, SeamResolved::Trimmed { pictures: trimmed }, "{extra}");
+            let (_, _, samples) = out.completed_video_samples.expect("a cut");
+            let got: Vec<u32> = samples.iter().map(|x| x.duration).collect();
+            assert_eq!(got, durations, "{extra}");
+        }
+        // The segment open since frame 5: the picture to go is its first.
+        let mut s = VideoSegmenter::new(h264_track(), 0.1);
+        s.push(&idr, Some(BASE), 0, true);
+        for i in 1..5 {
+            s.push(&p, Some(BASE + i * F), 0, false);
+        }
+        assert!(s.push(&idr, Some(BASE + 5 * F), 0, true).completed_video.is_some());
+        for i in 6..10 {
+            s.push(&p, Some(BASE + i * F), 0, false);
+        }
+        let before = queued(&s);
+        let out = s.push(&idr, Some(BASE + 5 * F + 100), 0, true);
+        assert_eq!(out.seam.map(|x| x.resolved), Some(SeamResolved::Gated));
+        assert_eq!(queued(&s), before);
+    }
+
+    /// A source stamping one picture in a few (here its random-access points
+    /// alone, or every third picture) at 50 fps: its frame step is never
+    /// learned, so the pictures between its stamps are placed the nominal
+    /// frame apart, ahead of its own, and its next random-access point lands
+    /// behind them. That is the placement running ahead, not a seam: the
+    /// point is held past them as before, and no picture is dropped — on the
+    /// low-latency path, where the placed pictures drain as parts, no wait
+    /// either. Judged against the placed pictures, every point was a seam
+    /// that dropped up to 40 % of the source's pictures, and on the
+    /// low-latency path every other GOP whole (edge#212's first seam rule).
+    #[test]
+    fn placed_pictures_running_ahead_of_a_source_make_no_seam() {
+        const F: u64 = 1_800;
+        const GOP: u64 = 50;
+        const BASE: u64 = 9_000_000;
+        let idr = vec![vec![0x65, 0xB8]];
+        let p = vec![vec![0x41, 0x00]];
+        for stamp_every in [GOP, 3] {
+            for low_latency in [false, true] {
+                let mut s = VideoSegmenter::new(h264_track(), 60.0);
+                let mut drained = 0;
+                for g in 0..8 {
+                    for i in 0..GOP {
+                        let frame = g * GOP + i;
+                        let pts = (i % stamp_every == 0).then_some(BASE + frame * F);
+                        let out = s.push(if i == 0 { &idr } else { &p }, pts, 0, i == 0);
+                        assert!(out.seam.is_none(), "{stamp_every} {low_latency}: frame {frame}");
+                        assert!(out.waited.is_none() && !s.awaiting_random_access());
+                        if low_latency && i % 10 == 9 {
+                            let n = s.samples.len();
+                            if s.take_pending_chunk(0, 8 * F, 1).is_some() {
+                                drained += n - s.samples.len();
+                            }
+                        }
+                    }
+                }
+                let published_or_queued = drained + s.samples.len();
+                assert_eq!(published_or_queued, 8 * GOP as usize, "{stamp_every} {low_latency}");
+            }
+        }
+    }
+
+    /// The leading-picture rule a seam arms ends once a picture presents
+    /// past any leading picture's reach, not only at the next random-access
+    /// point, which a source may never send (an intra-refresh encoder after
+    /// its one IDR). Held to the next point, the rule dropped every picture
+    /// presenting within two seconds before the seam's point a lap of the
+    /// 33-bit clock later.
+    #[test]
+    fn the_leading_picture_rule_ends_past_its_reach_without_another_point() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        const LAP: u64 = 1 << 33;
+        let idr = vec![vec![0x65, 0xB8]];
+        let p = vec![vec![0x41, 0x00]];
+        let mut s = VideoSegmenter::new(h264_track(), 60.0);
+        s.push(&idr, Some(BASE), 0, true);
+        for i in 1..10 {
+            s.push(&p, Some(BASE + i * F), 0, false);
+        }
+        let rap = BASE + 5 * F;
+        let out = s.push(&idr, Some(rap), 0, true);
+        assert!(matches!(out.seam.map(|x| x.resolved), Some(SeamResolved::Trimmed { .. })));
+        // Three seconds of pictures after the point, then the clock run on
+        // round its lap in jumps, to a frame before the point.
+        let mut at = rap;
+        for _ in 0..75 {
+            at += F;
+            s.push(&p, Some(at), 0, false);
+        }
+        let target = rap + LAP - F;
+        while at < target {
+            at = (at + (1 << 30)).min(target);
+            s.push(&p, Some(at & (LAP - 1)), 0, false);
+        }
+        let last = s.samples.last().map(|x| x.pts);
+        assert_eq!(last, Some(target), "not dropped as a leading picture");
     }
 
     /// A restart's generation bump marks nothing: the join to the restored

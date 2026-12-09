@@ -1006,3 +1006,39 @@ async fn a_splice_stepping_back_at_a_random_access_point_trims_the_outgoing_pict
     assert_eq!(durations(&segs[1]), [3_600; 30]);
     no_tick_samples(&segs);
 }
+
+/// A seam's wait drops the source's random-access points until one lies
+/// past the media the seam left. They are the source's own, and the watch
+/// counts them: a splice whose first point the wait drops, on a source whose
+/// next comes a GOP later, is not reported as a source that has sent none.
+/// Counted as missing, the outgoing source's GOP up to the seam and the new
+/// one's after it made one wait, and `cmaf_no_random_access` said "the
+/// source has sent no IDR".
+#[tokio::test]
+async fn a_random_access_point_a_seams_wait_drops_is_not_missing() {
+    let mut out = Direct::new().await;
+    let idr = |source| from(source, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+    // A's IDRs at 0 and 25, and pictures to 35, the last ten arriving 0.6 s
+    // apart: 6 s since the point the segmenter took.
+    for i in 0..36 {
+        let key = i % 25 == 0;
+        if i > 25 {
+            out.gap(Duration::from_millis(560));
+        }
+        let au = if key { idr(A) } else { from(A, p()) };
+        out.at(false, au, key, BASE + i * 3_600, None).await;
+    }
+    // A splice: B's IDR presents at frame 20, behind the open segment's
+    // first picture, and the seam waits for a point past A's newest.
+    out.at(false, idr(B), true, BASE + 20 * 3_600, None).await;
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_past_a_seam());
+    // B's pictures 0.2 s apart, and its next IDR, 5 s on: 11 s since A's.
+    for i in 21..45 {
+        out.gap(Duration::from_millis(160));
+        out.at(false, from(B, p()), false, BASE + i * 3_600, None).await;
+    }
+    out.gap(Duration::from_millis(160));
+    out.at(false, idr(B), true, BASE + 45 * 3_600, None).await;
+    assert!(!out.state.video_seg.as_ref().unwrap().awaiting_random_access(), "past A's newest");
+    assert_eq!(random_access_events(&mut out.rx), []);
+}

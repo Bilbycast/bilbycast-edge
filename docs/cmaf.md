@@ -305,7 +305,10 @@ are reported.
 
 Each passthrough output times a **wait**: the video that has arrived since
 the last random-access point the segmenter took, or since the output
-started. It counts the time over which access units arrived, by the
+started. A random-access point that a [seam](#decode-order)'s wait drops,
+only because it does not yet lie past the media the seam left, counts as
+taken: the source sent it, and a seam on a long-GOP source is not a source
+that has sent none. It counts the time over which access units arrived, by the
 intake's arrival clock (so a backlog in the intake, or an upload the output
 is waiting on, does not count), each step between two access units counted
 up to 1 s, so an input that stops sending for a while — a caller
@@ -372,7 +375,14 @@ published until a decoder could start on it:
 - **Its leading pictures are dropped**: every picture after it presenting
   before it, until the next random-access point — HEVC RASL and RADL
   pictures, H.264 open-GOP B pictures ahead of a recovery-point I. The GOP
-  they reference was never sent, or was the old source's. An H.264 leading
+  they reference was never sent, or was the old source's. A picture
+  presenting more than 2 s from the point either way (the furthest a
+  picture presents after it decodes) ends the rule too: after it no
+  leading picture can follow, and before it the source has jumped back. So
+  a source that sends no other random-access point (an intra-refresh
+  encoder after its one IDR) does not keep the rule for good, to lose every
+  picture within 2 s before the point once a lap of the 33-bit clock
+  (26.5 h) brings its timestamps round to it again. An H.264 leading
   picture that is a reference picture (the middle B of a B-pyramid) goes
   too, leaving a gap in `frame_num` that a decoder fills with "non-existing"
   frames, as it does at the recovery point itself, whose `frame_num`
@@ -395,7 +405,9 @@ published until a decoder could start on it:
   the [wait for a random-access point](#random-access-points), which the
   discontinuity may start again, so a new source with none is reported as
   before, with `segment_open: true`: the old source's segment stays open,
-  and nothing more is added to it.
+  and nothing more is added to it. A random-access point that a seam's wait
+  drops, only because it does not yet lie past the old source's newest
+  picture, ends the watch's wait as one taken: the source sent it.
 - **`video_encode`** (the re-encode, the DVR proxy rendition included): the
   re-encoder decodes and encodes the old source's pictures its decoder still
   holds, closes the decoder, and drops access units until the new source's
@@ -2061,21 +2073,35 @@ time, is one of two things; further back is a restart and is followed.
   only one's can be published: the new source wins. The outgoing source's
   queued pictures from the first one decoding or presenting at or after the
   point are dropped — a decode-order tail, so each picture kept keeps its
-  references — the point is taken at its own decode and presentation times,
-  and its leading pictures are dropped, as after an [input
-  switch](#after-an-input-switch). No timestamp moves, so the audio and the
-  other renditions stay where the timeline put them. When the overlap
-  reaches media already released — the open segment's first picture, where
-  the segment before it ends, or on the low-latency path a part already
-  published, whose presentation times count too — nothing queued is
-  dropped: the point is, and every access unit after it until a
+  references — and with them the last one kept when less than a quarter of
+  its frame is left of it before the point (where the two sources' frame
+  grids do not line up, that is anything down to a tick; the picture before
+  it then runs up to 1.25 frames). The point is taken at its own decode and
+  presentation times, and its leading pictures are dropped, as after an
+  [input switch](#after-an-input-switch). No timestamp moves, so the audio
+  and the other renditions stay where the timeline put them. When the
+  overlap reaches media already released — the open segment's first
+  picture, where the segment before it ends, or on the low-latency path a
+  part already published, whose presentation times count too — nothing
+  queued is dropped: the point is, and every access unit after it until a
   random-access point past what was queued in decode and presentation time,
-  which the outgoing source's last picture runs up to. A seam cuts no
-  segment of its own (a stream discontinuity's wait still cuts where it
-  ends). Each logs at Info what it did — the first, then at most one a
-  minute with the running count.
+  which the outgoing source's last picture runs up to. So too where the
+  quarter-frame rule would drop the open segment's first picture. A seam
+  cuts no segment of its own (a stream discontinuity's wait still cuts
+  where it ends). Each logs at Info what it did — the first, then at most
+  one a minute with the running count. The step is judged against the
+  decode and presentation times the source stamped itself, not against
+  pictures placed without a timestamp: on a source stamping one picture in
+  a few, at 50 or 60 fps, those are placed 3003 ticks apart until a frame
+  is learned (two consecutive stamps), ahead of the source's own frames,
+  and its next random-access point lands behind them with no other source
+  in sight. Judged against them, every such point would be a seam dropping
+  the source's own pictures, up to 40 % of them, and on the low-latency
+  path every other GOP whole.
 - **On any other picture it is a broken stamp**, held one tick past the last
-  decode time so no sample ends before it starts.
+  decode time so no sample ends before it starts. So is a random-access
+  point stepping back behind pictures placed without a timestamp alone, as
+  before edge#212.
 
 Until edge#212 a random-access point stepping back was held like a broken
 stamp, and every picture after it too until the source's own decode times
@@ -2153,9 +2179,14 @@ backward decode steps to none.
 - **A seam costs one source's pictures in the overlap.** Where a
   random-access point steps back (see [Decode order](#decode-order)),
   passthrough drops the outgoing source's pictures from the point on, up to
-  the step (under a second), and where that would reach media already
+  the step (under a second), and one more where under a quarter of its frame
+  would be left of it, and where that would reach media already
   published, the new source's video until a random-access point past it — up
-  to a GOP, the outgoing source's last picture held meanwhile. The
+  to a GOP, the outgoing source's last picture held meanwhile. A source that
+  sends no random-access point past it (an intra-refresh encoder restarted
+  behind the picture published, whose only IDR is the one the seam drops)
+  publishes no video until it does, as after an [input
+  switch](#after-an-input-switch). The
   low-latency path sends each part as it comes, so the overlap reaches a
   part already sent whenever the step is longer than what has queued since
   the last part, and a seam there usually costs that wait. On a B-picture

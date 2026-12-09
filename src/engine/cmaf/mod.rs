@@ -2507,12 +2507,17 @@ async fn handle_video(
         )
         .await;
     }
-    // Taken: pushed as one, and not dropped by a wait for one.
+    // Taken: pushed as one, and not dropped by a wait for one — unless the
+    // wait is a seam's (`VideoSegmenter::awaiting_past_a_seam`): the source
+    // sent the point, held back only until one lies past the media the seam
+    // left, which the seam's own log reports. Counted as missing, a seam's
+    // wait on a long-GOP source was reported as a source that had sent no
+    // random-access point.
     let took_random_access = taken == Some(true)
-        && state
-            .video_seg
-            .as_ref()
-            .is_some_and(|s| !s.awaiting_random_access() && s.open_segment_base_dts_90k().is_some());
+        && state.video_seg.as_ref().is_some_and(|s| {
+            s.open_segment_base_dts_90k().is_some()
+                && (!s.awaiting_random_access() || s.awaiting_past_a_seam())
+        });
     watch_random_access(
         state,
         codec,
