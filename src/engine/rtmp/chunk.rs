@@ -18,7 +18,8 @@
 //! - fmt 0 (11 bytes): timestamp(3) + message_length(3) + message_type(1) + stream_id(4 LE)
 //! - fmt 1 (7 bytes):  timestamp_delta(3) + message_length(3) + message_type(1)
 //! - fmt 2 (3 bytes):  timestamp_delta(3)
-//! - fmt 3 (0 bytes):  continuation of the previous chunk
+//! - fmt 3 (0 bytes):  continuation of the previous chunk, or a new message
+//!   whose delta is the previous header's again
 //!
 //! A timestamp (fmt 0) or delta (fmt 1/2) of 0xFFFFFF or more is sent as
 //! `0xFFFFFF` in its 3-byte field and in full as an **Extended Timestamp**
@@ -27,6 +28,13 @@
 //! field as received, never by the running timestamp: publishers send their
 //! media on fmt 1/2 headers with small deltas long after the running total
 //! has passed 0xFFFFFF (4 h 39 m 37 s).
+//!
+//! A fmt 3 chunk that opens a new message moves the timestamp on by the
+//! last header's delta again (its timestamp, after a fmt 0), or by the
+//! Extended Timestamp it carries when that header's field was 0xFFFFFF: the
+//! RTMP spec (5.3.1.2.4 and its first example) and FFmpeg's reader. FFmpeg
+//! sends one for every message whose type, length and delta match the last
+//! on its chunk stream, such as a run of equal-sized audio frames.
 //!
 //! ## Chunk stream IDs used in this implementation
 //!
@@ -272,6 +280,9 @@ struct ChunkStreamState {
     /// received. [`EXTENDED_TIMESTAMP`] here means every fmt 3 chunk after
     /// that header carries an Extended Timestamp too.
     ts_field: u32,
+    /// What that header carried: the delta of a fmt 1/2, the timestamp of a
+    /// fmt 0. A fmt 3 chunk that opens a new message adds it again.
+    ts_delta: u32,
     stream_id: u32,
     /// Accumulated payload bytes for the message currently being reassembled.
     payload: Vec<u8>,
@@ -378,6 +389,7 @@ impl ChunkReader {
                     let ts = read_timestamp(stream, ts_field).await?;
 
                     state.ts_field = ts_field;
+                    state.ts_delta = ts;
                     state.timestamp = ts;
                     state.msg_len = msg_len;
                     state.msg_type = msg_type;
@@ -392,6 +404,7 @@ impl ChunkReader {
                     let ts_delta = read_timestamp(stream, ts_field).await?;
 
                     state.ts_field = ts_field;
+                    state.ts_delta = ts_delta;
                     state.timestamp = state.timestamp.wrapping_add(ts_delta);
                     state.msg_len = msg_len;
                     state.msg_type = msg_type;
@@ -402,18 +415,29 @@ impl ChunkReader {
                     let ts_field = read_u24_be(stream).await?;
                     let ts_delta = read_timestamp(stream, ts_field).await?;
                     state.ts_field = ts_field;
+                    state.ts_delta = ts_delta;
                     state.timestamp = state.timestamp.wrapping_add(ts_delta);
                     state.payload.clear();
                 }
                 3 => {
-                    // Continuation — no header fields. After a header whose
-                    // field was 0xFFFFFF the writer repeats its Extended
-                    // Timestamp here (FFmpeg, librtmp, and our own writer);
-                    // it is the same value, so it moves nothing, but it must
-                    // be read or its 4 bytes become payload and the chunk
+                    // No header fields. After a header whose field was
+                    // 0xFFFFFF the writer sends an Extended Timestamp here
+                    // too (FFmpeg, librtmp, and our own writer); it must be
+                    // read or its 4 bytes become payload and the chunk
                     // framing is lost.
-                    if state.ts_field == EXTENDED_TIMESTAMP {
-                        read_u32_be(stream).await?;
+                    let ext = if state.ts_field == EXTENDED_TIMESTAMP {
+                        Some(read_u32_be(stream).await?)
+                    } else {
+                        None
+                    };
+                    // A chunk that opens a new message (none is being
+                    // reassembled) repeats the last header's delta: the
+                    // timestamp moves on by it again, or by the Extended
+                    // Timestamp when there is one. A continuation chunk's
+                    // message has its timestamp already.
+                    if state.payload.is_empty() {
+                        let delta = ext.unwrap_or(state.ts_delta);
+                        state.timestamp = state.timestamp.wrapping_add(delta);
                     }
                 }
                 _ => unreachable!(),
@@ -862,6 +886,61 @@ mod tests {
                 (msg_type::VIDEO, ts + 40, payload[..10].to_vec()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_fmt3_chunk_opening_a_message_repeats_the_last_delta() {
+        // The RTMP spec's first example (5.3.1.2.4): audio on a fmt 0 at
+        // 1000 ms, a fmt 2 with a 20 ms delta, then fmt 3 chunks, each a
+        // whole new message 20 ms on. Read as continuations they kept the
+        // last timestamp, and every later delta added onto it short.
+        let mut bytes = chunk(0, 4, 1_000, 2, msg_type::AUDIO, None, &[1, 1]);
+        bytes.extend(chunk(2, 4, 20, 0, 0, None, &[2, 2]));
+        bytes.extend(chunk(3, 4, 0, 0, 0, None, &[3, 3]));
+        bytes.extend(chunk(3, 4, 0, 0, 0, None, &[4, 4]));
+        bytes.extend(chunk(2, 4, 21, 0, 0, None, &[5, 5]));
+        let got = read_all(&mut ChunkReader::new(), &bytes, 5).await;
+        let stamps: Vec<u32> = got.iter().map(|m| m.1).collect();
+        assert_eq!(stamps, vec![1_000, 1_020, 1_040, 1_060, 1_081]);
+        assert_eq!(got[3], (msg_type::AUDIO, 1_060, vec![4, 4]));
+    }
+
+    #[tokio::test]
+    async fn a_fmt3_message_after_a_fmt0_adds_the_fmt0_timestamp() {
+        // Spec 5.3.1.2.4: a fmt 3 may follow a fmt 0 directly when the
+        // second message's delta is the first one's timestamp (FFmpeg sends
+        // one when it is). A continuation chunk inside a message adds
+        // nothing.
+        let body: Vec<u8> = (0..200).map(|i| i as u8).collect();
+        let mut bytes = chunk(0, 6, 40, body.len(), msg_type::VIDEO, None, &body[..128]);
+        bytes.extend(chunk(3, 6, 0, 0, 0, None, &body[128..]));
+        bytes.extend(chunk(3, 6, 0, 0, 0, None, &body[..128]));
+        bytes.extend(chunk(3, 6, 0, 0, 0, None, &body[128..]));
+        let got = read_all(&mut ChunkReader::new(), &bytes, 2).await;
+        assert_eq!(
+            got,
+            vec![(msg_type::VIDEO, 40, body.clone()), (msg_type::VIDEO, 80, body)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fmt3_message_after_an_extended_delta_adds_the_extended_value_it_carries() {
+        // After a fmt 1 whose delta needed an Extended Timestamp, a fmt 3
+        // opening a message carries an Extended Timestamp of its own — the
+        // new message's delta, which FFmpeg sends whenever its field is
+        // 0xFFFFFF too — and adds it. Its continuation repeats it and adds
+        // nothing.
+        let body: Vec<u8> = (0..150).map(|i| i as u8).collect();
+        let big = 0x0100_0000;
+        let mut bytes = chunk(0, 4, 0, 1, msg_type::AUDIO, None, &[1]);
+        bytes.extend(chunk(1, 4, EXTENDED_TIMESTAMP, body.len(), msg_type::AUDIO, Some(big), &body[..128]));
+        bytes.extend(chunk(3, 4, 0, 0, 0, Some(big), &body[128..]));
+        bytes.extend(chunk(3, 4, 0, 0, 0, Some(big + 5), &body[..128]));
+        bytes.extend(chunk(3, 4, 0, 0, 0, Some(big + 5), &body[128..]));
+        let got = read_all(&mut ChunkReader::new(), &bytes, 3).await;
+        let stamps: Vec<u32> = got.iter().map(|m| m.1).collect();
+        assert_eq!(stamps, vec![0, big, 2 * big + 5]);
+        assert_eq!(got[2].2, body);
     }
 
     #[tokio::test]
