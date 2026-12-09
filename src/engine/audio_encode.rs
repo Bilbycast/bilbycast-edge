@@ -1701,6 +1701,20 @@ impl EncoderInputClock {
         }
     }
 
+    /// [`Self::place`] just after an input switch, where the new source's
+    /// audio replaces what the encoder has taken past it (CMAF's
+    /// `AudioReencoder::note_switch`): a source behind the input by more than
+    /// the slack is re-anchored on instead of held back — the caller's track
+    /// takes the step back by trimming what it had not yet sent. Within the
+    /// slack it is still placed at the input, and everything else is as
+    /// [`Self::place`].
+    pub(crate) fn place_after_switch(&self, pts: u64, fill_gaps: bool) -> Placement {
+        match self.place(pts, fill_gaps) {
+            Placement::Skip => Placement::Submit { reanchor: true },
+            placement => placement,
+        }
+    }
+
     /// [`Self::place`] for an output whose audio track can never step back
     /// (an RTMP connection's FLV timeline): a frame behind the input is held
     /// back however far behind it is, where [`Self::place`] re-anchors on
@@ -2983,6 +2997,23 @@ mod input_clock_tests {
             assert_eq!(c.place(at - 9_000, fill), Placement::Skip, "100 ms behind");
             assert_eq!(c.place(at - 5 * 90_000, fill), Placement::Submit { reanchor: true }, "5 s behind");
             assert_eq!(c.place(at - 1_920, fill), Placement::Submit { reanchor: false }, "a frame behind");
+        }
+    }
+
+    /// Just after an input switch a source behind the input past the slack
+    /// is re-anchored on, not held back; within the slack, forwards and past
+    /// the cap the placement is [`EncoderInputClock::place`]'s.
+    #[test]
+    fn after_a_switch_a_source_behind_is_reanchored_on() {
+        let mut c = anchored(48_000);
+        c.took(48_000 * 10);
+        let at = c.position().unwrap();
+        for fill in [false, true] {
+            assert_eq!(c.place(at - 9_000, fill), Placement::Skip);
+            assert_eq!(c.place_after_switch(at - 9_000, fill), Placement::Submit { reanchor: true }, "100 ms behind");
+            for pts in [at - 1_920, at, at + 9_000, at - 5 * 90_000] {
+                assert_eq!(c.place_after_switch(pts, fill), c.place(pts, fill), "{pts}");
+            }
         }
     }
 

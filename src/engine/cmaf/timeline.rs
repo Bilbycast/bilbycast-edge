@@ -123,7 +123,7 @@ const MASK_33: u64 = LAP_90K - 1;
 /// continuous with it: 1 s either way. Backwards covers a B-frame source's
 /// decode-order PTS; forwards a PES carrying up to 700 ms of audio, a
 /// dropped frame or two, and a stall shorter than a second.
-const OWN_WINDOW_90K: i64 = 90_000;
+pub(super) const OWN_WINDOW_90K: i64 = 90_000;
 
 /// How far (90 kHz) a timestamp may sit from the *other* track's newest and
 /// still be on the programme's clock: 3 s, past the video lead of a hardware
@@ -146,7 +146,7 @@ const STEP_HISTORY: usize = 8;
 const MAX_STEP_90K: u64 = 45_000;
 
 /// Signed distance `a - b` on the 33-bit circle.
-fn circ(a: u64, b: u64) -> i64 {
+pub(super) fn circ(a: u64, b: u64) -> i64 {
     let d = a.wrapping_sub(b) & MASK_33;
     if d >= LAP_90K / 2 { d as i64 - LAP_90K as i64 } else { d as i64 }
 }

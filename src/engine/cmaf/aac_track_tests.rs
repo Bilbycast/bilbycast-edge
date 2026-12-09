@@ -3,9 +3,10 @@
 
 //! The CMAF output's AAC track as a player reads it — the `esds`
 //! AudioSpecificConfig and the raw access units in the samples — for a
-//! PCE-signalled source (edge#210 item 3) and for a re-encode (the encoder's
+//! PCE-signalled source (edge#210 item 3), for a re-encode (the encoder's
 //! ADTS header used to stay in every sample, and an HE-AAC track to announce
-//! the output rate under AAC-LC).
+//! the output rate under AAC-LC), and across an input switch whose new
+//! audio lands behind the old (edge#212 item 2).
 
 use super::*;
 use crate::engine::ts_test_fixtures::{aac_program_ts, pce_signalled_adts, sine_aac_lc_frames};
@@ -28,28 +29,52 @@ fn config(audio_encode: Option<serde_json::Value>) -> CmafOutputConfig {
     serde_json::from_value(cfg).unwrap()
 }
 
-/// `ts` demuxed and every AAC frame handed to [`handle_audio_frame`] as the
-/// output loop hands it, with the re-encoder the output would build for
-/// `config`. The state, whether the track existed after each frame, and the
-/// events raised.
-fn run(ts: &[u8], config: &CmafOutputConfig) -> (CmafState, Vec<bool>, Vec<Event>) {
+/// An output's state with the re-encoder the output would build for
+/// `config`.
+fn new_state(config: &CmafOutputConfig) -> CmafState {
     let mut state = CmafState::new();
     if let Some(ae) = &config.audio_encode {
         let reenc = AudioReencoder::new(ae, config.transcode.as_ref(), &CancellationToken::new(), "o", "f")
             .expect("the re-encoder");
         state.audio_reencoder = Some(reenc);
     }
-    let (events, mut rx) = crate::manager::events::event_channel();
-    let mut demux = TsDemuxer::new(None);
-    let mut built = Vec::new();
+    state
+}
+
+/// `ts` demuxed and every AAC frame handed to [`handle_audio_frame`] as the
+/// output loop hands it, and every stream discontinuity to the audio as
+/// `handle_frame` hands it; whether the track existed after each frame
+/// appended to `built`.
+fn feed(
+    state: &mut CmafState,
+    demux: &mut TsDemuxer,
+    ts: &[u8],
+    config: &CmafOutputConfig,
+    events: &EventSender,
+    built: &mut Vec<bool>,
+) {
     for pkt in ts.chunks(188) {
         for f in demux.demux(pkt) {
-            if let DemuxedFrame::Aac { data, pts, config: source } = f {
-                handle_audio_frame(&mut state, &demux, config, &data, pts, source, &events, "f");
-                built.push(state.audio_seg.is_some());
+            match f {
+                DemuxedFrame::Aac { data, pts, config: source } => {
+                    handle_audio_frame(state, demux, config, &data, pts, source, events, "f");
+                    built.push(state.audio_seg.is_some());
+                }
+                DemuxedFrame::Discontinuity => arm_audio_switch(state, &config.id),
+                _ => {}
             }
         }
     }
+}
+
+/// [`feed`] from a fresh state: the state, whether the track existed after
+/// each frame, and the events raised.
+fn run(ts: &[u8], config: &CmafOutputConfig) -> (CmafState, Vec<bool>, Vec<Event>) {
+    let mut state = new_state(config);
+    let (events, mut rx) = crate::manager::events::event_channel();
+    let mut demux = TsDemuxer::new(None);
+    let mut built = Vec::new();
+    feed(&mut state, &mut demux, ts, config, &events, &mut built);
     let raised = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     (state, built, raised)
 }
@@ -246,4 +271,308 @@ fn a_passed_through_change_of_configuration_is_reported_once() {
     assert_eq!(raised[0].output_id.as_deref(), Some("o"));
     let (asc, _, _) = track_and_samples(&mut state);
     assert_eq!(asc, [0x11, 0x90], "the track the init describes");
+}
+
+// ── An input switch whose new audio lands behind the old (edge#212 item 2) ──
+
+/// One AAC-LC frame at 48 kHz, 90 kHz; the same, in the track's ticks.
+const FRAME_90K: u64 = 1_920;
+const FRAME_TS: u64 = 1_024;
+
+/// A whole ADTS frame's raw access unit, as the demuxer hands it on.
+fn raw_au(adts: &[u8]) -> &[u8] {
+    &adts[if adts[1] & 0x01 == 1 { 7 } else { 9 }..]
+}
+
+/// What is buffered for the track, as one fragment would carry it: each
+/// sample's decode time (track ticks), duration and body.
+fn buffered(state: &mut CmafState) -> Vec<(u64, u64, Vec<u8>)> {
+    let seg = state.audio_seg.as_mut().expect("an audio track");
+    let (_, base, samples) = seg.take_pending_samples(u64::MAX).expect("samples");
+    let mut at = base;
+    samples
+        .into_iter()
+        .map(|x| {
+            let row = (at, u64::from(x.duration), x.data);
+            at += row.1;
+            row
+        })
+        .collect()
+}
+
+/// A 90 kHz time in the 48 kHz track's ticks.
+fn ts_of(pts: u64) -> u64 {
+    pts * 48_000 / 90_000
+}
+
+/// Source A: the sine fixture (1 kHz on the left) at 48 kHz, `n` frames
+/// from PTS 90 000.
+fn source_a(n: u64) -> Vec<(u64, &'static [u8])> {
+    let sine = sine_aac_lc_frames();
+    (0..n).map(|k| (90_000 + k * FRAME_90K, sine[k as usize % sine.len()])).collect()
+}
+
+/// edge#212 item 2, passthrough: at an input switch whose new audio lands
+/// 400 ms behind the old (the two sources' audio leading their pictures by
+/// different amounts), the new source's audio goes in from its first frame
+/// at its own time, and the old source's unpublished audio from there on is
+/// replaced. Nothing is shifted: the junction is the last kept old frame
+/// stated short — an overlap, never a gap. Every new frame up to the old
+/// source's last one used to be dropped as a step back (19 frames here) —
+/// the new source's first 400 ms missing while the old one's tail played on.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_switch_whose_audio_lands_behind_carries_the_new_head_from_its_first_frame() {
+    use crate::engine::ts_test_fixtures::{aac_lc_adts, aac_program_ts_switch, split_adts};
+    let a = source_a(94);
+    let a_last = a[93].0;
+    let b_adts = aac_lc_adts(48_000, 2, 60);
+    let head = a_last - 36_000;
+    let b: Vec<(u64, &[u8])> =
+        split_adts(&b_adts).into_iter().enumerate().map(|(k, f)| (head + k as u64 * FRAME_90K, f)).collect();
+    let (mut state, _, raised) = run(&aac_program_ts_switch(&a, &b), &config(None));
+    assert!(raised.is_empty(), "{:?}", errors_raised(&raised));
+    let counts = state.audio_switch_counts;
+    let track = buffered(&mut state);
+
+    // Source A's frames before the new head (k = 0..=74), then every one of
+    // B's, the first at the head's own decode time.
+    let kept_a = a.iter().take_while(|(pts, _)| *pts < head).count();
+    assert_eq!(kept_a, 75);
+    assert_eq!(track.len(), kept_a + b.len(), "the new source whole, from its first frame");
+    for (i, (dts, _, body)) in track.iter().enumerate() {
+        let (pts, adts) = if i < kept_a { a[i] } else { b[i - kept_a] };
+        assert_eq!(body.as_slice(), raw_au(adts), "sample {i}");
+        assert_eq!(*dts, ts_of(pts), "sample {i} at its own time");
+    }
+    assert!(track.windows(2).all(|w| w[1].0 > w[0].0), "decode times move forward");
+    for (i, (_, dur, _)) in track.iter().enumerate() {
+        if i == kept_a - 1 {
+            assert!(*dur > 0 && *dur < FRAME_TS, "the junction: the last old frame stated short, {dur}");
+        } else {
+            assert_eq!(*dur, FRAME_TS, "sample {i}");
+        }
+    }
+    let (first, _, _) = track[0];
+    let end: u64 = first + track.iter().map(|t| t.1).sum::<u64>();
+    assert_eq!(end, ts_of(b[59].0) + FRAME_TS, "no gap");
+    assert_eq!(
+        counts,
+        AudioSwitchCounts { switches: 1, trimmed_90k: 19 * FRAME_90K, dropped_90k: 0, overlap_dropped_90k: 0 },
+        "the old source's 19 unpublished frames past the head replaced"
+    );
+    assert!(state.audio_switch.is_none(), "settled once the new audio landed");
+}
+
+/// Audio already handed out for a fragment is not withdrawn: the new
+/// source's frames behind the end of it are dropped (and counted), and the
+/// first at or past it goes in, trimming the old source's unpublished audio
+/// from there. The junction steps forward by less than a frame, so Chrome's
+/// MSE sees no discontinuity (the next decode time no more than twice the
+/// previous frame's stated duration on).
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_switch_behind_what_was_published_joins_at_the_published_end() {
+    use crate::engine::ts_test_fixtures::{aac_lc_adts, aac_program_ts_switch, split_adts};
+    let cfg = config(None);
+    let a = source_a(94);
+    let a_last = a[93].0;
+    let b_adts = aac_lc_adts(48_000, 2, 60);
+    let head = a_last - 36_000;
+    let b: Vec<(u64, &[u8])> =
+        split_adts(&b_adts).into_iter().enumerate().map(|(k, f)| (head + k as u64 * FRAME_90K, f)).collect();
+    let ts = aac_program_ts_switch(&a, &b);
+    // Split at the second PAT: A's part, then the switch and B's.
+    let second_pat = ts.chunks(188).enumerate().filter(|(_, p)| p[1] & 0x1F == 0 && p[2] == 0).nth(1).unwrap().0;
+    let mut state = new_state(&cfg);
+    let (events, _rx) = crate::manager::events::event_channel();
+    let mut demux = TsDemuxer::new(None);
+    feed(&mut state, &mut demux, &ts[..second_pat * 188], &cfg, &events, &mut Vec::new());
+    // A video segment closes 200 ms before A's last frame: frames 0..=83 go
+    // out, and frame 84 is where they end.
+    let boundary = ts_of(a_last - 18_000);
+    let (_, _, published) = state.audio_seg.as_mut().unwrap().take_pending_samples(boundary).expect("a fragment");
+    assert_eq!(published.len(), 84);
+    let published_end = ts_of(a[84].0);
+    feed(&mut state, &mut demux, &ts[second_pat * 188..], &cfg, &events, &mut Vec::new());
+
+    let counts = state.audio_switch_counts;
+    let track = buffered(&mut state);
+    // B's frames 0..=9 sit behind the published end and are dropped; frame
+    // 10 lands, old frame 84 kept before it (stated short), 85..=93 replaced.
+    let joined = b.iter().position(|(pts, _)| ts_of(*pts) >= published_end).unwrap();
+    assert_eq!(joined, 10);
+    assert_eq!(track[0].0, published_end, "the next fragment carries on where the last ended");
+    assert_eq!(track[0].2.as_slice(), raw_au(a[84].1));
+    assert!(track[0].1 > 0 && track[0].1 < FRAME_TS, "the junction: {}", track[0].1);
+    assert!(track[1].0 - track[0].0 <= 2 * track[0].1, "no MSE discontinuity at the junction");
+    assert_eq!(track.len(), 1 + b.len() - joined);
+    for (i, (dts, dur, body)) in track.iter().enumerate().skip(1) {
+        let (pts, adts) = b[joined + i - 1];
+        assert_eq!((*dts, body.as_slice()), (ts_of(pts), raw_au(adts)), "sample {i}");
+        assert_eq!(*dur, FRAME_TS, "sample {i}");
+    }
+    assert_eq!(
+        counts,
+        AudioSwitchCounts {
+            switches: 1,
+            trimmed_90k: 9 * FRAME_90K,
+            dropped_90k: 10 * FRAME_90K,
+            overlap_dropped_90k: 0
+        }
+    );
+}
+
+/// Only a switch arms the trim. A frame 300 ms behind what is buffered with
+/// no discontinuity before it — a stray stamp — is dropped as it always was
+/// and nothing buffered is touched; so is one after a switch whose audio has
+/// run on a second and more past where it was when the switch came.
+#[test]
+fn a_step_back_without_a_switch_is_still_dropped() {
+    use crate::engine::ts_test_fixtures::{aac_program_ts_switch, aac_program_ts_timed};
+    let mut a = source_a(60);
+    let stray = a[40].0 - 27_000;
+    a.insert(41, (stray, a[3].1));
+    let (mut state, _, _) = run(&aac_program_ts_timed(&a), &config(None));
+    assert_eq!(
+        state.audio_switch_counts,
+        AudioSwitchCounts { overlap_dropped_90k: FRAME_90K, ..Default::default() }
+    );
+    let track = buffered(&mut state);
+    let want: Vec<u64> = a.iter().map(|(pts, _)| *pts).filter(|&pts| pts != stray).map(ts_of).collect();
+    assert_eq!(track.iter().map(|t| t.0).collect::<Vec<_>>(), want, "the stray dropped, nothing else");
+
+    // A switch, then 1.2 s of audio carrying straight on: the switch is
+    // settled, and a stray 300 ms back is dropped the same.
+    let a = source_a(30);
+    let next = a[29].0 + FRAME_90K;
+    let mut b: Vec<(u64, &[u8])> = (0..63).map(|k| (next + k * FRAME_90K, a[k as usize % 30].1)).collect();
+    let stray = b[62].0 - 27_000;
+    b.push((stray, a[3].1));
+    b.push((b[62].0 + FRAME_90K, a[4].1));
+    let (mut state, _, _) = run(&aac_program_ts_switch(&a, &b), &config(None));
+    assert!(state.audio_switch.is_none(), "settled after a second of forward audio");
+    assert_eq!(
+        state.audio_switch_counts,
+        AudioSwitchCounts { overlap_dropped_90k: FRAME_90K, ..Default::default() }
+    );
+    let track = buffered(&mut state);
+    assert_eq!(track.len(), 30 + 64);
+    assert!(track.iter().all(|t| t.0 != ts_of(stray)));
+}
+
+/// Decode `track` (raw access units under `asc`) and lay each sample's left
+/// channel down at its decode time, a later sample over an earlier: the
+/// picture a player renders of it. The first sample's decode time and the
+/// PCM.
+#[cfg(feature = "fdk-aac")]
+fn render_left(asc: &[u8], track: &[(u64, u64, Vec<u8>)]) -> (u64, Vec<f32>) {
+    let mut dec = aac_audio::AacDecoder::open_raw(asc).expect("decoder");
+    let base = track[0].0;
+    let mut pcm = Vec::new();
+    for (dts, _, body) in track {
+        let left = dec.decode_frame(body).expect("decodes").planar.swap_remove(0);
+        let at = (dts - base) as usize;
+        if pcm.len() < at + left.len() {
+            pcm.resize(at + left.len(), 0.0);
+        }
+        pcm[at..at + left.len()].copy_from_slice(&left);
+    }
+    (base, pcm)
+}
+
+/// edge#212 item 2, through `audio_encode`: the new audio landing 300 ms
+/// behind is re-anchored on, not held back. The encoder runs the old
+/// timeline out, the new audio follows at its own time — its first content
+/// frame at the head's own decode time, the overlap partner a frame before
+/// it — and the run-out past the partner is trimmed, so what plays from the
+/// head on is the new source. The encoder held it back until it caught up
+/// with its input (300 ms of the new source lost, the old one's 1 kHz
+/// playing on) and then placed it at its input position, up to the 22 ms
+/// slack off its own time.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_reencoded_switch_lands_the_new_audio_at_its_own_pts() {
+    use crate::engine::ts_test_fixtures::{aac_lc_adts, aac_program_ts_switch, split_adts, tone_power};
+    let a = source_a(60);
+    let b_adts = aac_lc_adts(48_000, 2, 40);
+    let head = a[59].0 + FRAME_90K - 27_000;
+    let b: Vec<(u64, &[u8])> =
+        split_adts(&b_adts).into_iter().enumerate().map(|(k, f)| (head + k as u64 * FRAME_90K, f)).collect();
+    let (mut state, _, raised) =
+        run(&aac_program_ts_switch(&a, &b), &config(Some(serde_json::json!({ "codec": "aac_lc" }))));
+    assert!(raised.is_empty(), "{:?}", errors_raised(&raised));
+    assert_eq!(state.audio_reencoder.as_ref().unwrap().skipped_90k, 0, "nothing held back");
+    let counts = state.audio_switch_counts;
+    assert_eq!((counts.switches, counts.dropped_90k, counts.overlap_dropped_90k), (1, 0, 0));
+    assert!(counts.trimmed_90k > 27_000, "the old source's tail and the run-out replaced: {counts:?}");
+    let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
+    let track = buffered(&mut state);
+    let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
+    assert_decodes(&asc, &bodies, 2, 1_024);
+
+    assert!(track.windows(2).all(|w| w[1].0 > w[0].0), "decode times move forward");
+    assert!(track.iter().all(|t| t.1 > 0 && t.1 <= FRAME_TS), "no gap anywhere");
+    let content = track.iter().position(|t| t.0 == ts_of(head)).expect("a frame at the head's own time");
+    assert_eq!(track[content - 1].0, ts_of(head - FRAME_90K), "its partner a frame before it");
+    assert!(track[content - 2].1 < FRAME_TS, "the old audio stated short into the partner");
+    assert!(track[content..].windows(2).all(|w| w[1].0 == w[0].0 + FRAME_TS), "the new audio contiguous");
+
+    // What plays from the head on is the new source's 300 Hz, not A's 1 kHz.
+    let (base, left) = render_left(&asc, &track);
+    // Two frames in: the source's own encoder primed its first two.
+    let from = (ts_of(head) - base + 2 * FRAME_TS) as usize;
+    let window = &left[from..from + 4_800];
+    let (at_300, at_1k) = (tone_power(window, 300.0, 48_000), tone_power(window, 1_000.0, 48_000));
+    assert!(at_300 > 100.0 * at_1k, "300 Hz {at_300:.0}, 1 kHz {at_1k:.0}: the old source still playing");
+}
+
+/// The same switch where the new source is at another rate: the encoder is
+/// rebuilt for it, and the rebuild's junction ([`encode::Splice`]) gives way
+/// to the switch — the retired encoder's run-out goes out whole, the new
+/// encoder's partner at its own stamp, and the segmenter trims the run-out
+/// from the partner on. The junction's rule dropped every new frame at or
+/// before the run-out's end, the partner among them.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_rate_change_at_a_switch_keeps_the_new_partner() {
+    use crate::engine::ts_test_fixtures::{aac_program_ts_switch, rate_switch_frames, tone_power};
+    let (frames, first) = rate_switch_frames(40);
+    let a: Vec<(u64, &[u8])> = frames[..first].iter().map(|(pts, f)| (*pts, f.as_slice())).collect();
+    let b: Vec<(u64, &[u8])> = frames[first..].iter().map(|(pts, f)| (pts - 27_000, f.as_slice())).collect();
+    let head = b[0].0;
+    let (mut state, _, raised) =
+        run(&aac_program_ts_switch(&a, &b), &config(Some(serde_json::json!({ "codec": "aac_lc" }))));
+    assert!(raised.is_empty(), "{:?}", errors_raised(&raised));
+    assert_eq!(state.audio_reencoder.as_ref().unwrap().skipped_90k, 0, "nothing held back");
+    assert_eq!(state.audio_switch_counts.switches, 1);
+    let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
+    let track = buffered(&mut state);
+    let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
+    assert_decodes(&asc, &bodies, 2, 1_024);
+    assert!(track.windows(2).all(|w| w[1].0 > w[0].0), "decode times move forward");
+    assert!(track.iter().all(|t| t.1 > 0 && t.1 <= FRAME_TS + 1), "no gap anywhere");
+
+    // The new encoder's first content frame lands within its resampler's
+    // delay of the head, its partner a frame before it, and the new audio
+    // runs on from there; the old audio before the partner is stated short
+    // into it, and none of the run-out is left past it.
+    let content = track
+        .iter()
+        .position(|t| t.0 <= ts_of(head) && ts_of(head) - t.0 < 128)
+        .expect("the new audio's first content frame at the head");
+    assert!(track[content].0.abs_diff(track[content - 1].0 + FRAME_TS) <= 1, "its partner a frame before it");
+    assert!(track[content - 2].1 < FRAME_TS, "the old audio stated short into the partner");
+    assert!(
+        track[content..].windows(2).all(|w| w[1].0.abs_diff(w[0].0 + FRAME_TS) <= 1),
+        "the new audio contiguous"
+    );
+
+    // The new source's 300 Hz plays from the head, decoded at the right rate.
+    let (base, left) = render_left(&asc, &track);
+    // Two frames in: the source's own encoder primed its first two.
+    let from = (ts_of(head) - base + 2 * FRAME_TS) as usize;
+    let window = &left[from..from + 4_800];
+    let (at_300, at_1k) = (tone_power(window, 300.0, 48_000), tone_power(window, 1_000.0, 48_000));
+    assert!(at_300 > 100.0 * at_1k, "300 Hz {at_300:.0}, 1 kHz {at_1k:.0}: the old source still playing");
 }

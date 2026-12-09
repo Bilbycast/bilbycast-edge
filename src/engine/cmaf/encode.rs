@@ -16,8 +16,10 @@
 //!
 //! Where each frame goes on the encoder's input — re-anchored at a seam, a
 //! gap covered with zeros under `silent_fallback`, a frame behind the input
-//! held back, silence laid to the picture less its lead — is the rule the
-//! RTMP output shares (`audio_encode::EncoderInputClock`).
+//! held back (re-anchored on instead just after an input switch, where the
+//! new source's audio wins: [`AudioReencoder::note_switch`]), silence laid
+//! to the picture less its lead — is the rule the RTMP output shares
+//! (`audio_encode::EncoderInputClock`).
 //!
 //! # Video re-encoder
 //!
@@ -99,6 +101,12 @@ pub struct AudioReencoder {
     /// the new encoder's first frame carrying the new audio settles it
     /// ([`Self::splice_fresh`]).
     splice: Option<Splice>,
+    /// An input switch the source has yet to settle after
+    /// ([`Self::note_switch`]): the encoder's input position when it came.
+    switch: Option<u64>,
+    /// Real audio held back for sitting behind the encoder's input
+    /// (`Placement::Skip`), 90 kHz — internal, for the tests.
+    pub(super) skipped_90k: u64,
 }
 
 /// The junction of a rebuild for another source rate: the retired
@@ -134,6 +142,11 @@ struct Splice {
     frame_90k: u64,
     /// The new encoder's latest frame carrying none of the new audio.
     partner: Option<(Vec<u8>, u64)>,
+    /// The new encoder was anchored behind the run-out at an input switch
+    /// ([`AudioReencoder::note_switch`]): the new audio wins, so the run-out
+    /// goes out whole and the partner at its own stamp, and the segmenter
+    /// trims what the run-out put past the partner.
+    behind: bool,
 }
 
 /// The least step between two stamps at a rebuild's junction: a sample at
@@ -242,6 +255,8 @@ impl AudioReencoder {
             emitted: None,
             retired: Vec::new(),
             splice: None,
+            switch: None,
+            skipped_90k: 0,
         })
     }
 
@@ -378,14 +393,52 @@ impl AudioReencoder {
         Ok(out)
     }
 
+    /// An input switch has come (a stream discontinuity): until the source
+    /// has settled after it, a source behind the encoder's input is
+    /// re-anchored on rather than held back
+    /// (`EncoderInputClock::place_after_switch`). The new source's audio is
+    /// mapped in its own relation to its picture, which can land it up to a
+    /// second behind the old source's; held back, its first part went
+    /// missing and the rest was submitted at the input position, up to the
+    /// slack off its own time. Re-anchored behind, the encoder runs the old
+    /// timeline out past the old tail and the new audio follows at its own
+    /// stamps, its first frame's overlap partner one frame before it; the
+    /// segmenter then trims the run-out from the partner on
+    /// (`buffer_audio_frames`). Settled by any placement other than a plain
+    /// submit, or once a plain one is a second past where the input was.
+    pub(crate) fn note_switch(&mut self) {
+        self.switch = self.input_position();
+    }
+
     /// What to do with a real submit at `pts`, given where the encoder's
     /// input is (`EncoderInputClock::place`), done: the encoder re-anchored
     /// on it, or a forward gap covered with zeros — whose frames go to `out`.
     /// A source behind the input comes back `Skip`: going backwards would
     /// stamp it before the silence already handed to the segmenter — a
-    /// zero-duration sample, and a fragment presented late.
+    /// zero-duration sample, and a fragment presented late. Just after an
+    /// input switch it is re-anchored on instead ([`Self::note_switch`]).
     fn place_source(&mut self, pts: u64, out: &mut Vec<(Vec<u8>, u64)>) -> Placement {
-        let placement = self.input.place(pts, self.silence.is_some());
+        let fill_gaps = self.silence.is_some();
+        let placement = match self.switch {
+            Some(at) => {
+                let placement = self.input.place_after_switch(pts, fill_gaps);
+                if placement != (Placement::Submit { reanchor: false })
+                    || super::timeline::circ(pts, at) >= super::timeline::OWN_WINDOW_90K
+                {
+                    self.switch = None;
+                }
+                // Behind the run-out of an encoder just rebuilt for the new
+                // source's rate: the new audio wins at that junction too.
+                if placement == (Placement::Submit { reanchor: true })
+                    && self.input.passed(pts)
+                    && let Some(s) = self.splice.as_mut().filter(|s| s.content_from.is_none())
+                {
+                    s.behind = true;
+                }
+                placement
+            }
+            None => self.input.place(pts, fill_gaps),
+        };
         match placement {
             Placement::Submit { reanchor: true } => {
                 if let Some(at) = self.input.position().filter(|at| pts > at.saturating_add(SOURCE_PTS_SLACK_TICKS)) {
@@ -547,6 +600,7 @@ impl AudioReencoder {
                     content_from: None,
                     frame_90k: frame_samples * 90_000 / u64::from(target_sample_rate.max(1)),
                     partner: None,
+                    behind: false,
                 });
             }
             old.cancel();
@@ -636,10 +690,11 @@ impl AudioReencoder {
     /// Submit real PCM at `pts`, placed on the encoder's input timeline.
     fn submit_real(&mut self, planar: &[Vec<f32>], pts: u64) -> Result<Vec<(Vec<u8>, u64)>> {
         let mut out = std::mem::take(&mut self.retired);
+        let n = planar.first().map_or(0, |c| c.len() as u64);
         if self.place_source(pts, &mut out) == Placement::Skip {
+            self.skipped_90k += n * 90_000 / u64::from(self.input.rate().max(1));
             return Ok(out);
         }
-        let n = planar.first().map_or(0, |c| c.len() as u64);
         let planar: std::borrow::Cow<'_, [Vec<f32>]> = match self.layout.as_mut() {
             Some(l) => std::borrow::Cow::Owned(
                 l.process(planar).map_err(|e| anyhow::anyhow!("channel stage: {e}"))?,
@@ -691,6 +746,16 @@ impl AudioReencoder {
                 continue;
             }
             let s = self.splice.take().expect("matched above");
+            if s.behind {
+                // At an input switch the new audio landed behind the run-out:
+                // all of it goes out as stamped, the run-out's last frame
+                // and the partner included, and the segmenter trims the
+                // old timeline from the partner on (`buffer_audio_frames`).
+                out.extend(s.last);
+                out.extend(s.partner);
+                out.push((au, pts));
+                continue;
+            }
             let last_pts = s.last.as_ref().map(|&(_, pts)| pts);
             let kept = match s.last {
                 Some(last) if pts >= last.1 + 2 * SPLICE_STEP_90K => {
@@ -1685,6 +1750,73 @@ mod reencoder_tests {
                 times[best]
             );
         }
+    }
+
+    /// edge#212 item 2: just after an input switch a source behind the
+    /// encoder's input is re-anchored on rather than held back. The old
+    /// timeline is run out first — stamps past the old tail — then the new
+    /// audio's overlap partner one frame before its time and the new audio
+    /// at its own time, for the segmenter to trim the run-out at the
+    /// partner. With no switch the same frames are held back until they
+    /// catch up (and counted), as they always were; a switch frame within
+    /// the slack is placed at the input, no re-anchor, the switch still
+    /// unsettled.
+    #[test]
+    #[cfg(feature = "fdk-aac")]
+    fn a_switch_reanchors_a_source_behind_the_input_instead_of_skipping_it() {
+        const P0: u64 = 900_000;
+        const FRAME: u64 = 1_920;
+        let pcm = vec![vec![0.1f32; 1024]; 2];
+        let second = |r: &mut AudioReencoder| -> Vec<(Vec<u8>, u64)> {
+            (0..47u64).flat_map(|k| r.encode_planar(&pcm, P0 + k * FRAME, 48_000, 2).unwrap()).collect()
+        };
+        let cancel = CancellationToken::new();
+        let mut r = AudioReencoder::new(&ae("aac_lc", false), None, &cancel, "o7", "f7").expect("fdk-aac");
+        let before = second(&mut r);
+        let last = before.last().expect("frames out").1;
+        let input_end = P0 + 47 * FRAME;
+        assert_eq!(r.input_position(), Some(input_end));
+        r.note_switch();
+        assert_eq!(r.switch, Some(input_end));
+
+        // The new source 300 ms behind the input.
+        let head = input_end - 27_000;
+        let run_out = r.encode_planar(&pcm, head, 48_000, 2).unwrap();
+        assert!(!run_out.is_empty(), "the old timeline run out");
+        for (k, (_, pts)) in run_out.iter().enumerate() {
+            assert_eq!(*pts, last + (k as u64 + 1) * FRAME, "run-out frame {k} on the old timeline");
+        }
+        assert_eq!(r.switch, None, "settled by the re-anchor");
+        let partner = r.encode_planar(&pcm, head + FRAME, 48_000, 2).unwrap();
+        assert_eq!(partner.iter().map(|f| f.1).collect::<Vec<_>>(), [head - FRAME], "the partner");
+        let content = r.encode_planar(&pcm, head + 2 * FRAME, 48_000, 2).unwrap();
+        assert_eq!(content.iter().map(|f| f.1).collect::<Vec<_>>(), [head], "the new audio at its own time");
+        assert_eq!(r.skipped_90k, 0);
+
+        // No switch: held back until within the slack of the input.
+        let mut r = AudioReencoder::new(&ae("aac_lc", false), None, &cancel, "o8", "f8").expect("fdk-aac");
+        second(&mut r);
+        let mut held = 0;
+        for k in 0..20u64 {
+            let out = r.encode_planar(&pcm, head + k * FRAME, 48_000, 2).unwrap();
+            if head + k * FRAME + SOURCE_PTS_SLACK_TICKS < input_end {
+                assert!(out.is_empty(), "frame {k} held back");
+                held += 1;
+            }
+        }
+        assert_eq!(held, 14);
+        assert_eq!(r.skipped_90k, 14 * FRAME, "counted");
+
+        // A switch frame 10 ms behind the input: within the slack, placed at
+        // the input, contiguous, and the switch not settled by it.
+        let mut r = AudioReencoder::new(&ae("aac_lc", false), None, &cancel, "o9", "f9").expect("fdk-aac");
+        let before = second(&mut r);
+        let last = before.last().unwrap().1;
+        r.note_switch();
+        let near = r.encode_planar(&pcm, input_end - 900, 48_000, 2).unwrap();
+        assert_eq!(near.iter().map(|f| f.1).collect::<Vec<_>>(), [last + FRAME], "contiguous");
+        assert_eq!(r.input_position(), Some(input_end + FRAME));
+        assert_eq!(r.switch, Some(input_end), "still unsettled");
     }
 
     /// The eager silent-fallback encoder is built at the declared rate before

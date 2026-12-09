@@ -78,7 +78,7 @@ use manifest::{
 };
 use param_sets::ParamSetCollector;
 use segmenter::{
-    AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, SegmentKind,
+    AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, SegmentKind, Trim,
     VideoSegmenter,
 };
 use upload::{ChunkedPutHandle, chunked_put, http_put};
@@ -928,8 +928,16 @@ struct CmafState {
     timeline: timeline::CmafTimeline,
     /// The newest audio timestamp buffered for the segmenter. A frame at or
     /// before it — audio returning from an excursion over what was already
-    /// published — is dropped rather than given a zero duration.
+    /// published — is dropped rather than given a zero duration, unless an
+    /// input switch has just come: then the new source's audio replaces what
+    /// is buffered from it on (`buffer_audio_frames`).
     last_audio_buffered_90k: Option<u64>,
+    /// An input switch the audio has yet to settle after
+    /// ([`arm_audio_switch`]), what switches have done to the audio, and when
+    /// that was last logged.
+    audio_switch: Option<AudioSwitchArm>,
+    audio_switch_counts: AudioSwitchCounts,
+    audio_switch_logged: Option<std::time::Instant>,
     /// Source jumps absorbed by `timeline`, and when the last was logged.
     timeline_jumps: u64,
     timeline_jump_logged: Option<std::time::Instant>,
@@ -945,6 +953,41 @@ struct CmafState {
     /// segment on (`cmaf_no_random_access`, edge#212).
     random_access: random_access::RandomAccessWatch,
 }
+
+/// An input switch the audio path has been told of ([`arm_audio_switch`]),
+/// and what it has done to the audio so far.
+#[derive(Debug, Clone, Copy)]
+struct AudioSwitchArm {
+    /// The newest audio buffered when the switch came (90 kHz).
+    at_90k: u64,
+    /// How far behind what was buffered the new source's first frame to land
+    /// behind it did (90 kHz); `None` while none has.
+    behind_90k: Option<u64>,
+    /// The old source's unpublished audio it replaced, and the new source's
+    /// audio dropped for landing behind what was already published (90 kHz).
+    trimmed_90k: u64,
+    dropped_90k: u64,
+}
+
+/// What input switches have done to an output's audio since it started
+/// (`buffer_audio_frames`), 90 kHz — internal, for the switch log line and
+/// the tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AudioSwitchCounts {
+    /// Switches whose new audio landed behind what was buffered.
+    switches: u64,
+    /// The old source's unpublished audio the new source's replaced.
+    trimmed_90k: u64,
+    /// The new source's audio dropped for landing behind what was already
+    /// published, which cannot be taken back.
+    dropped_90k: u64,
+    /// Audio dropped for landing at or behind what was buffered with no
+    /// switch to account for it — a stray stamp, a loop's overlap.
+    overlap_dropped_90k: u64,
+}
+
+/// At most one switch log line this often; the counts carry the rest.
+const AUDIO_SWITCH_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct CencRuntime {
     encryptor: cenc::CencEncryptor,
@@ -1404,6 +1447,9 @@ impl CmafState {
             ff_audio_decoder: None,
             timeline: timeline::CmafTimeline::default(),
             last_audio_buffered_90k: None,
+            audio_switch: None,
+            audio_switch_counts: AudioSwitchCounts::default(),
+            audio_switch_logged: None,
             timeline_jumps: 0,
             timeline_jump_logged: None,
             mpeg2_warned: false,
@@ -2146,6 +2192,8 @@ async fn handle_frame(
         DemuxedFrame::Discontinuity => {
             state.source_params = ParamSetCollector::default();
             state.random_access.discontinuity();
+            // The new source's audio wins over the old's unpublished tail.
+            arm_audio_switch(state, &config.id);
         }
         DemuxedFrame::Scte35(_) => {}
     }
@@ -2925,6 +2973,13 @@ async fn push_video_sample(
 /// durations — no IDR, or no video at all. Nothing is being published in that
 /// state, so the audio is genuinely dead, but it is a real symptom and must
 /// not be dropped on the floor the way the return value used to be.
+///
+/// A frame at or behind what is buffered is dropped — except just after an
+/// input switch ([`arm_audio_switch`]), where it is the new source's and
+/// wins: the old source's unpublished audio from it on is trimmed
+/// ([`AudioSegmenter::trim_from`]) and it goes in at its own time, or, when
+/// it falls in audio already published, it is dropped until the new
+/// source's audio reaches the end of that.
 fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     state: &mut CmafState,
     config: &CmafOutputConfig,
@@ -2963,20 +3018,67 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
         return;
     };
     let mut shed_90k = 0u64;
+    let mut ended = None;
     for (data, pts) in frames {
         // Audio at or before what is already buffered — a source coming
         // back over audio it sent from an excursion (`timeline`) — would
         // be a zero-duration sample: dropped, and the track stays monotonic.
-        if state
-            .last_audio_buffered_90k
-            .is_some_and(|last| (pts.wrapping_sub(last) & ((1 << 33) - 1)) >= 1 << 32 || pts == last)
-        {
-            continue;
+        let behind = state.last_audio_buffered_90k.filter(|&last| timeline::circ(pts, last) <= 0);
+        let mut landed = false;
+        if let Some(last) = behind {
+            // Except just after an input switch, where the new source wins
+            // (`arm_audio_switch`): its audio replaces the old source's from
+            // where it lands, as far as the old one's is still unpublished.
+            // Only so far behind where the audio was when the switch came as
+            // the timeline keeps on one offset (`timeline::OWN_WINDOW_90K`);
+            // past that the timeline has opened a seam ahead of it. Measured
+            // from there, not from what is buffered now, which a re-encoder's
+            // run-out has moved on past the old tail.
+            let Some(arm) = state
+                .audio_switch
+                .as_mut()
+                .filter(|a| timeline::circ(a.at_90k, pts) <= timeline::OWN_WINDOW_90K)
+            else {
+                state.audio_switch_counts.overlap_dropped_90k += seg.frame_90k();
+                continue;
+            };
+            if arm.behind_90k.is_none() {
+                arm.behind_90k = Some(timeline::circ(last, pts).unsigned_abs());
+                state.audio_switch_counts.switches += 1;
+            }
+            match seg.trim_from(pts) {
+                // Published audio is not withdrawn: the new source joins at
+                // the first of its frames past it, the arm held until then.
+                Trim::BehindPublished => {
+                    arm.dropped_90k += seg.frame_90k();
+                    state.audio_switch_counts.dropped_90k += seg.frame_90k();
+                    continue;
+                }
+                Trim::Trimmed { removed_90k } => {
+                    arm.trimmed_90k += removed_90k;
+                    state.audio_switch_counts.trimmed_90k += removed_90k;
+                    landed = true;
+                }
+            }
         }
         state.last_audio_buffered_90k = Some(pts);
         if let Some(dropped) = seg.push(&data, pts) {
             shed_90k += dropped.duration_90k;
         }
+        // The switch is settled once its new audio has landed, or after a
+        // second of audio forward of where the audio was when it came:
+        // nothing behind that is this switch's, and a later stray stamp is
+        // dropped as above.
+        if landed
+            || state
+                .audio_switch
+                .is_some_and(|a| timeline::circ(pts, a.at_90k) >= timeline::OWN_WINDOW_90K)
+        {
+            ended = state.audio_switch.take();
+        }
+    }
+    if let Some(arm) = ended {
+        end_audio_switch(state, arm, &config.id);
     }
     if shed_90k > 0 {
         tracing::warn!(
@@ -2986,6 +3088,62 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             shed_90k / 90,
         );
     }
+}
+
+/// Arm "the new source wins" for the audio at a stream discontinuity — the
+/// PMT version bump `TsContinuityFixer` makes on every input switch.
+///
+/// The new source's audio is mapped onto the output's timeline in its own
+/// relation to its picture, so where the two sources' audio leads its
+/// picture by different amounts (an ffmpeg file's ~0.5 s against a broadcast
+/// mux's ~0.1 s) it lands behind what the output has buffered, by up to the
+/// second the timeline keeps on one offset. Dropped there as a step back —
+/// and, through `audio_encode`, held back by the encoder's input clock — the
+/// new source's first ~0.1-0.9 s went missing while the old one's tail
+/// played on. Armed, the first new frame that lands behind trims the old
+/// source's unpublished audio from it on ([`AudioSegmenter::trim_from`]) and
+/// goes in at its own place; the re-encoder re-anchors on it rather than
+/// holding it back (`AudioReencoder::note_switch`). Nothing else arms it, so
+/// a stray stamp or a loop's overlap is still dropped. A second switch
+/// before the first settles re-arms from what is buffered then.
+fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
+    if let Some(arm) = state.audio_switch.take() {
+        end_audio_switch(state, arm, output_id);
+    }
+    state.audio_switch = state.last_audio_buffered_90k.map(|at_90k| AudioSwitchArm {
+        at_90k,
+        behind_90k: None,
+        trimmed_90k: 0,
+        dropped_90k: 0,
+    });
+    if let Some(reenc) = state.audio_reencoder.as_mut() {
+        reenc.note_switch();
+    }
+}
+
+/// A switch the audio has settled after: say what it did — once a switch
+/// whose new audio landed behind, at most every [`AUDIO_SWITCH_LOG_EVERY`].
+fn end_audio_switch(state: &mut CmafState, arm: AudioSwitchArm, output_id: &str) {
+    let Some(behind) = arm.behind_90k else {
+        return;
+    };
+    let due = state
+        .audio_switch_logged
+        .is_none_or(|t| t.elapsed() >= AUDIO_SWITCH_LOG_EVERY);
+    if !due {
+        return;
+    }
+    state.audio_switch_logged = Some(std::time::Instant::now());
+    tracing::info!(
+        output_id,
+        switches = state.audio_switch_counts.switches,
+        "CMAF output: at an input switch the new source's audio landed {} ms behind what was \
+         buffered; {} ms of the old source's unpublished audio replaced, {} ms of the new \
+         source's behind what was already published dropped",
+        behind / 90,
+        arm.trimmed_90k / 90,
+        arm.dropped_90k / 90,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

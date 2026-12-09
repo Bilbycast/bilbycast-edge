@@ -61,6 +61,34 @@ impl PtsUnwrap {
             }
         }
     }
+
+    /// Where `pts33`, a step back from the last value of less than half a
+    /// lap, sits on the unwrapped clock — a lap down when the step crosses
+    /// the wrap. `None` before any value, for a step back of half a lap or
+    /// more, or for one past the clock's start (the first lap's zero).
+    pub fn peek_back(&self, pts33: u64) -> Option<u64> {
+        const MASK: u64 = (1u64 << 33) - 1;
+        const HALF: u64 = 1u64 << 32;
+        let last = self.last?;
+        let back = last.wrapping_sub(pts33 & MASK) & MASK;
+        if back >= HALF {
+            return None;
+        }
+        (self.base_unwrapped + last).checked_sub(back)
+    }
+
+    /// Step the clock back to `pts33` ([`Self::peek_back`]), so the next
+    /// value unwraps from there. [`Self::unwrap`] counts a wrap only going
+    /// forwards: a step back across the wrap, unwrapped by it, came out a
+    /// whole lap ahead. Returns where `pts33` landed, or `None` (the clock
+    /// left as it was) where `peek_back` has no place for it.
+    pub fn rewind(&mut self, pts33: u64) -> Option<u64> {
+        let at = self.peek_back(pts33)?;
+        let pts = pts33 & ((1u64 << 33) - 1);
+        self.last = Some(pts);
+        self.base_unwrapped = at - pts;
+        Some(at)
+    }
 }
 
 impl Default for PtsUnwrap {
@@ -656,6 +684,21 @@ pub struct AudioSegmenter {
     samples: VecDeque<PendingAudioSample>,
     segment_base_dts: Option<u64>,
     next_seq: u64,
+    /// Where the audio handed out for a muxed fragment ends, in the track's
+    /// timescale ([`Self::take_pending_samples`]): what [`Self::trim_from`]
+    /// may not reach back into. `None` until a fragment has been taken.
+    published_end: Option<u64>,
+}
+
+/// What [`AudioSegmenter::trim_from`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trim {
+    /// The buffered audio from the cut on is gone — how much, 90 kHz — and
+    /// a frame at the cut goes in next.
+    Trimmed { removed_90k: u64 },
+    /// The cut falls in audio already handed out for a fragment (or before
+    /// the clock's start): nothing removed, and a frame there must not go in.
+    BehindPublished,
 }
 
 struct PendingAudioSample {
@@ -700,7 +743,46 @@ impl AudioSegmenter {
             samples: VecDeque::new(),
             segment_base_dts: None,
             next_seq: 0,
+            published_end: None,
         }
+    }
+
+    /// One AAC frame (1024 samples at the track's rate, the core rate of an
+    /// HE-AAC track), 90 kHz.
+    pub fn frame_90k(&self) -> u64 {
+        AAC_FRAME_SAMPLES * 90_000 / u64::from(self.track.sample_rate.max(1))
+    }
+
+    /// Remove the buffered audio from `pts90k` (a source 90 kHz value at or
+    /// behind the last one pushed, by less than half a lap) on, so a frame
+    /// there goes in next: the new source's audio at an input switch,
+    /// replacing what the old source sent past it. Every frame whose decode
+    /// time is at or after the cut goes; the one before it then runs to the
+    /// frame pushed next (its stated duration up to a frame short of its
+    /// samples, an overlap, never a gap). Audio already handed out for a
+    /// fragment cannot be taken back: a cut inside it removes nothing.
+    pub fn trim_from(&mut self, pts90k: u64) -> Trim {
+        let Some(at) = self.pts_unwrap.peek_back(pts90k) else {
+            return Trim::BehindPublished;
+        };
+        let rate = u64::from(self.track.sample_rate.max(1));
+        let cut = at * rate / 90_000;
+        if self.published_end.is_some_and(|end| cut < end) {
+            return Trim::BehindPublished;
+        }
+        let keep = self.samples.iter().take_while(|f| f.dts_ts < cut).count();
+        let removed = if keep < self.samples.len() {
+            let stride = Self::frame_stride(self.samples.make_contiguous());
+            let first = self.samples[keep].dts_ts;
+            let end = self.samples.back().map_or(first, |f| f.dts_ts) + stride;
+            self.samples.truncate(keep);
+            end - first
+        } else {
+            0
+        };
+        self.segment_base_dts = self.samples.front().map(|f| f.dts_ts);
+        self.pts_unwrap.rewind(pts90k);
+        Trim::Trimmed { removed_90k: removed * 90_000 / rate }
     }
 
     /// Append one AAC frame. PTS is the source 90 kHz value; we
@@ -797,6 +879,7 @@ impl AudioSegmenter {
         let successor = self.samples.front().map(|f| f.dts_ts);
         // `taken > 0`, so `frames` is not empty.
         let last_end = successor.unwrap_or(frames[taken - 1].dts_ts + Self::frame_stride(&frames));
+        self.published_end = Some(last_end);
 
         let samples_out: Vec<Sample> = frames
             .iter()
@@ -822,19 +905,28 @@ impl AudioSegmenter {
 
     /// The stride one frame runs when nothing follows it to say.
     ///
-    /// The smallest spacing seen between the frames given, not the last: a
-    /// source gap in the final pair — a dropped PES, a splice — would
-    /// otherwise be copied onto the last frame as its duration, extending it
-    /// past where the audio actually ends. The smallest is a real frame's
-    /// length or one tick short of it from the 90 kHz → sample-rate
-    /// rounding, never a gap.
+    /// The middle spacing seen between the frames given (the lower of two),
+    /// not the last: a source gap in the final pair — a dropped PES, a
+    /// splice — would otherwise be copied onto the last frame as its
+    /// duration, extending it past where the audio actually ends. Nor the
+    /// smallest, which it was: a junction where one source's audio meets
+    /// another's — an input switch's cut ([`Self::trim_from`]) or a rate
+    /// rebuild's (`encode::Splice`) — states its frame up to a frame short,
+    /// and copied onto the last frame that left a hole as long before the
+    /// next fragment, which Chrome reads as a discontinuity once it is more
+    /// than the frame's stated duration. The middle is a real frame's length
+    /// or one tick short of it from the 90 kHz → sample-rate rounding.
     fn frame_stride(frames: &[PendingAudioSample]) -> u64 {
-        frames
+        let mut spacings: Vec<u64> = frames
             .windows(2)
             .map(|w| w[1].dts_ts.saturating_sub(w[0].dts_ts))
             .filter(|d| *d > 0)
-            .min()
-            .unwrap_or(AAC_FRAME_SAMPLES)
+            .collect();
+        if spacings.is_empty() {
+            return AAC_FRAME_SAMPLES;
+        }
+        spacings.sort_unstable();
+        spacings[(spacings.len() - 1) / 2]
     }
 
     fn flush_current_segment(&mut self, next_seg_start_dts: u64) -> Option<CompletedSegment> {
@@ -1586,6 +1678,102 @@ mod tests {
         assert_eq!(out.len(), 6);
         assert_eq!(out[4].duration, 11 * 1024, "the gap itself is real and stays");
         assert_eq!(out[5].duration, 1024, "the frame after it is one frame long");
+    }
+
+    /// The new source's audio at an input switch replaces what the old one
+    /// buffered past it: every pending frame from the cut on goes, the base
+    /// the shed cap counts from is what is left, and the next frame goes in
+    /// at the cut, after the last kept frame.
+    #[test]
+    fn trim_from_removes_from_the_cut_and_keeps_the_base() {
+        let a = AudioTrack::aac(vec![0x11, 0x90], 48_000, 2, 128_000);
+        let mut s = AudioSegmenter::new(a, 2.0);
+        for i in 0..10u64 {
+            s.push(&[i as u8; 4], 90_000 + i * 1920);
+        }
+        // The cut half a frame into frame 6: frames 7..9 go, frame 6 stays
+        // and runs to the frame pushed next.
+        let cut = 90_000 + 6 * 1920 + 960;
+        assert_eq!(s.trim_from(cut), Trim::Trimmed { removed_90k: 3 * 1920 });
+        assert_eq!(s.samples.len(), 7);
+        assert_eq!(s.segment_base_dts, Some(48_000));
+        s.push(&[0xAA; 4], cut);
+        s.push(&[0xAB; 4], cut + 1920);
+        let (_, base, out) = s.take_pending_samples(u64::MAX / 2).expect("a fragment");
+        assert_eq!(base, 48_000);
+        let data: Vec<u8> = out.iter().map(|x| x.data[0]).collect();
+        assert_eq!(data, [0, 1, 2, 3, 4, 5, 6, 0xAA, 0xAB]);
+        assert_eq!(out[6].duration, 512, "the last kept frame runs to the new head: an overlap");
+        assert!(out.iter().all(|x| x.duration > 0));
+        let end: u64 = base + out.iter().map(|x| u64::from(x.duration)).sum::<u64>();
+        assert_eq!(end, (cut + 2 * 1920) * 48_000 / 90_000, "no gap, no overlap stated");
+
+        // A cut at a frame's own decode time removes that frame too; one
+        // with nothing pending past it removes nothing.
+        let mut s = AudioSegmenter::new(AudioTrack::aac(vec![0x11, 0x90], 48_000, 2, 128_000), 2.0);
+        for i in 0..4u64 {
+            s.push(&[0xFF; 4], i * 1920);
+        }
+        assert_eq!(s.trim_from(2 * 1920), Trim::Trimmed { removed_90k: 2 * 1920 });
+        assert_eq!(s.samples.len(), 2);
+        assert_eq!(s.trim_from(2 * 1920), Trim::Trimmed { removed_90k: 0 });
+        assert_eq!(s.trim_from(0), Trim::Trimmed { removed_90k: 2 * 1920 });
+        assert!(s.samples.is_empty() && s.segment_base_dts.is_none(), "nothing left to count from");
+    }
+
+    /// Audio already handed out for a fragment cannot be taken back: a cut
+    /// inside it removes nothing, and one at its end trims what is pending.
+    #[test]
+    fn trim_from_refuses_behind_the_published_end() {
+        let a = AudioTrack::aac(vec![0x11, 0x90], 48_000, 2, 128_000);
+        let mut s = AudioSegmenter::new(a, 2.0);
+        for i in 0..10u64 {
+            s.push(&[0xFF; 4], i * 1920);
+        }
+        // Frames 0..4 go out; frame 5 (5120) is what the fragment ran to.
+        let (_, _, out) = s.take_pending_samples(5_000).expect("a fragment");
+        assert_eq!(out.len(), 5);
+        assert_eq!(s.trim_from(4 * 1920), Trim::BehindPublished);
+        assert_eq!(s.trim_from(5 * 1920 - 1), Trim::BehindPublished);
+        assert_eq!(s.samples.len(), 5, "nothing removed");
+        assert_eq!(s.trim_from(5 * 1920), Trim::Trimmed { removed_90k: 5 * 1920 });
+        assert!(s.samples.is_empty());
+        s.push(&[0xAA; 4], 5 * 1920);
+        let (_, base, out) = s.take_pending_samples(u64::MAX / 2).expect("a fragment");
+        assert_eq!((base, out.len()), (5_120, 1), "joined at the published end");
+    }
+
+    /// A cut back across the 33-bit wrap lands a lap down, and the frames
+    /// pushed after it unwrap from there — `PtsUnwrap` alone counts a wrap
+    /// only going forwards, and put them a whole lap ahead.
+    #[test]
+    fn trim_from_rewinds_across_the_33_bit_wrap() {
+        const LAP: u64 = 1 << 33;
+        let a = AudioTrack::aac(vec![0x11, 0x90], 48_000, 2, 128_000);
+        let mut s = AudioSegmenter::new(a, 2.0);
+        // From 10 frames before the wrap to PTS 1_000 just past it.
+        let first = LAP + 1_000 - 10 * 1920;
+        for i in 0..=10u64 {
+            s.push(&[0xFF; 4], (first + i * 1920) & (LAP - 1));
+        }
+        assert_eq!(s.samples.back().map(|f| f.dts_ts), Some((LAP + 1_000) * 48_000 / 90_000));
+        // The new head 9 000 ticks back, before the wrap.
+        let head = LAP - 8_000;
+        assert_eq!(s.trim_from(head), Trim::Trimmed { removed_90k: 5 * 1920 });
+        s.push(&[0xAA; 4], head);
+        s.push(&[0xAB; 4], (head + 1920) & (LAP - 1));
+        s.push(&[0xAC; 4], (head + 2 * 1920) & (LAP - 1));
+        s.push(&[0xAD; 4], (head + 5 * 1920) & (LAP - 1));
+        let d: Vec<u64> = s.samples.iter().map(|f| f.dts_ts).collect();
+        let want: Vec<u64> = [0u64, 1, 2, 5].iter().map(|k| (head + k * 1920) * 48_000 / 90_000).collect();
+        assert_eq!(d[d.len() - 4..], want[..], "on the lap the cut landed on");
+        assert!(d.windows(2).all(|w| w[1] > w[0]), "{d:?}");
+
+        // On the first lap there is no lap below to land on: refused.
+        let mut s = AudioSegmenter::new(AudioTrack::aac(vec![0x11, 0x90], 48_000, 2, 128_000), 2.0);
+        s.push(&[0xFF; 4], 1_000);
+        assert_eq!(s.trim_from(LAP - 8_000), Trim::BehindPublished);
+        assert_eq!(s.samples.len(), 1);
     }
 
     #[test]
