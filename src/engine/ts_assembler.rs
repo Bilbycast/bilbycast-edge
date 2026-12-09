@@ -3870,6 +3870,8 @@ const PCR_SILENCE_ALARM: Duration = Duration::from_secs(1);
 /// their own, reach the assembler in no set order, so forwarding both would
 /// put PCRs out of order on the `PCR_PID`. Twice the 100 ms ISO/IEC 13818-1
 /// allows between PCRs: a feed takes over that long after the slot's own stop.
+/// A swap that subscribes the slot and its feed at once may still send the
+/// feed's first PCR ahead of the slot's: the slot's take over from theirs.
 const PCR_FEED_YIELDS: Duration = Duration::from_millis(200);
 
 /// What the assembler knows of the PCRs that go out on a program's `PCR_PID`,
