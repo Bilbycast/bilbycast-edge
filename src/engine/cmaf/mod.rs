@@ -2414,6 +2414,10 @@ async fn handle_frame(
             // segment, so that fragment leaves the tail for the new audio to
             // trim too (`take_fragment_audio`).
             arm_audio_switch(state, &config.id);
+            // The video's frame and decode times are the old source's: the
+            // new one's first stamps are not judged by them
+            // (`CmafTimeline::note_discontinuity`).
+            state.timeline.note_discontinuity();
             if let Some(reenc) = state.video_reencoder.as_mut() {
                 let drained = crate::timed_block_in_place!(
                     "cmaf.video_reencoder",

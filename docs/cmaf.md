@@ -639,6 +639,62 @@ step past its own window, closed a frame on a video-only output, and one
 stepping back under a second behind that stamp — three seconds behind its
 pictures — kept on its offset (edge#212).
 
+**The audio is asked about the relation it still has.** A stamp's relation
+to the audio's newest is kept for the next span only where the video stayed
+on its offset or the audio is on it too, and not against audio gone quiet or
+stopped; and the audio having left the video's offset since the video's last
+stamp — it met a jump the span hides — refuses the span's frame by itself.
+Kept across two offsets where the video had just moved off the audio's, it
+put a failover's next span out of relation once the audio followed the
+video, and the backup's frame was refused (A/V 2 s apart); kept against
+audio that had stopped, a jump of 2–3 s hidden in a span during an audio
+dropout was taken as frames (A/V 1.2–1.9 s apart).
+
+**An input switch starts the video's frame afresh.** At the stream
+discontinuity every input switch brings (the PMT version bump,
+`DemuxedFrame::Discontinuity`) the video's frame, the decode time of its
+last stamp and its relation to the audio are dropped
+(`CmafTimeline::note_discontinuity`): they are the old source's, and the
+span from its last stamp to the new source's first is no frame of either.
+The pictures handed out since the old source's last stamp stay where the
+segmenter put them, a frame apart past it. After the switch, a stamp after
+pictures without one goes onto the audio's offset where the audio has had a
+timestamp since and the stamp lands within 3 s of the audio's newest and no
+more than 1 s behind the video's: the new source's own A/V relation. Judged
+by the old source's frame, a switch to a feed at another frame rate stamping
+one picture in 35 had its first stamp taken for a small step back and A/V
+1.1 s apart for good; a switch between two feeds on one clock whose mux
+carries the audio 1.1 s behind its pictures on the old and with them on the
+new had the audio's step taken for a jump the span hid, and A/V 2 s apart.
+
+**A new offset after pictures without a timestamp continues their decode
+times** — a frame apart past the last stamp's decode time, and the stamped
+picture's own composition offset past that — not a frame past the newest
+presentation time, which on a B-frame source is a mini-GOP ahead of them: a
+video-only IBBP source stamping one picture in three left a hole of three
+frames, and one stretched GOP, at every jump of its clock.
+
+Left as they are, each on a source stamping one picture in a few, where the
+timeline before edge#212's work kept A/V together:
+
+- **A switch the output is not told of** — no stream discontinuity, the
+  PMT version unchanged — onto a feed stamping one picture in a few: its
+  first spans are judged by the old feed's frame and A/V relation, and a
+  feed at another frame rate, on another clock, or whose mux carries its
+  audio a second later or earlier than the old one's can end with A/V 1–2 s
+  apart (between two feeds stamping only their random-access points on one
+  clock, the audio 1.1 s behind its pictures on the old and with them on the
+  new, 2 s). Told of it, as every switch the continuity fixer makes is,
+  those stay together.
+- **A switch from such a feed** (audio 1.1 s behind) **to one stamping every
+  0.7 s at another frame rate on a clock 2 s behind**: the new feed's first
+  stamp lands more than a second behind the pictures placed since the old
+  feed's last, too far to join the audio's offset, and A/V end 1.5 s apart.
+- **A clock stepping back 1.2–3 s during an audio dropout of about as
+  long** (and, more rarely, forward): the audio, continuous across its gap,
+  shows no step, while the video's next stamp lands seconds behind its
+  pictures and opens an offset of its own — A/V apart by the step.
+
 **One timeline per flow, not per output.** The offsets are shared by every
 CMAF output of the flow (`CmafTimeline::for_flow`), as the wall-clock epoch
 is ([flow clock](#a-re-anchor-is-declared-not-absorbed)). A DVR session's
