@@ -771,11 +771,14 @@ new id, as above).
   byte** — a new id, or other bytes under a held one — starts a new coded
   sequence, a random-access point or not, and from there the table records
   which ids of each kind arrive. While a sequence waits for its
-  random-access point, another such SPS or VPS starts it again only if it
-  replaces one that sequence sent, or comes after a picture; otherwise it
-  joins it. A source that sends each parameter set in an access unit of its
-  own ahead of its IDR, two SPS ids among them, is one sequence, not a run of
-  them each dropping the last.
+  random-access point, another such access unit starts it again only if it
+  is itself a random-access point, or carries a set of any kind that
+  replaces, with other bytes, one that sequence sent; otherwise it joins it.
+  A source that sends its sets ahead of its IDR, each in an access unit of
+  its own or riding pictures, two SPS ids among them, is one sequence, not a
+  run of them each dropping the last; and a random-access point bringing a
+  new SPS or VPS leaves each kind it carries at exactly its own sets, as
+  every random-access point carrying a kind did before edge#212.
 - **At the first random-access point** (one a segment can start on, as
   [Random-access points](#random-access-points) says) at or after that start,
   each kind the new sequence has sent is cut down to exactly the ids it sent,
@@ -821,16 +824,21 @@ its predecessor's extra ids go. So:
   incomplete and the track stays as it is. It is not a clean cut: on a
   switch that keeps the video PID and codec, the old source's last picture
   is still being reassembled when the switch is seen, and reaches the table
-  after the reset. If it carries parameter sets they are in the new table.
-  They start a sequence of their own only if they include an SPS or VPS, and
-  then the new source's first SPS or VPS the table does not hold byte for
-  byte starts another, since a picture has gone by; if they are PPSs alone,
-  the new source's first SPS starts the sequence, being new to the fresh
-  table whatever its bytes. Either way the new source's first random-access
-  point drops the old picture's extra ids, whether the new sets ride that
-  point or come ahead of it — unless the old picture itself carried the new
-  source's SPS (and VPS) byte for byte, in which case they stay and parse
-  against it.
+  after the reset — a picture, or a PES of its parameter sets alone. If it
+  carries parameter sets they are in the new table. They open a sequence
+  only if they include an SPS or VPS, and the new source's first SPS or VPS
+  the table does not hold byte for byte starts it again where it rides the
+  new source's random-access point, or comes with a set replacing, with
+  other bytes, one the old unit sent — as it does when both sources number
+  from 0 (SPS0, PPS0); if they are PPSs alone, the new source's first SPS
+  starts the sequence, being new to the fresh table whatever its bytes.
+  Either way the new source's first random-access point drops the old unit's
+  extra ids. They stay in two cases: the old unit carried the new source's
+  SPS (and VPS) byte for byte — the same sequence, and they parse against
+  it; or the new source sends its sets ahead of its random-access point
+  under ids none of the old unit's sets have, which nothing in the table
+  tells from one source sending two SPS ids (they stayed then before
+  edge#212 too: a random-access point carrying no sets cut nothing).
 
 A parameter set is stored under the id it names. One that names none — cut
 short (a PES truncated by loss can end on a one-byte NAL), an id out of the

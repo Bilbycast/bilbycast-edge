@@ -2131,22 +2131,27 @@ async fn handle_frame(
         // table is incomplete, so the track stays as it is.
         //
         // It is not a clean cut. On a switch that keeps the video PID and
-        // codec, the old source's last picture is still in the demuxer's PES
-        // assembler and comes out *after* this frame, completed by the new
-        // source's first PES — so any parameter sets it carries land in the
-        // fresh table. Under the sequence epoch (`param_sets`) they start a
-        // coded sequence of their own only if they include an SPS or VPS. A
-        // picture has then gone by in that sequence, so the new source's
-        // first SPS or VPS the table does not hold byte for byte starts
-        // another, whatever its id. If the old picture carried PPSs alone,
-        // the new source's first SPS is new to the fresh table whatever its
-        // bytes, and starts the sequence. Either way the new source's first
-        // random-access point cuts each kind down to what the new source
-        // sent, whether its sets ride that point or come in an access unit
-        // ahead of it. So the old picture's extra ids stay beside the new
-        // source's only when the old picture itself carried the new source's
-        // SPS (and VPS), byte for byte; they parse against it. The demuxer
-        // ordering this rests on is pinned by
+        // codec, the old source's last access unit — a picture, or a PES of
+        // its parameter sets alone — is still in the demuxer's PES assembler
+        // and comes out *after* this frame, completed by the new source's
+        // first PES — so any parameter sets it carries land in the fresh
+        // table. Under the sequence epoch (`param_sets`) they open a coded
+        // sequence only if they include an SPS or VPS. The new source's first
+        // SPS or VPS the table does not hold byte for byte starts that
+        // sequence again where it rides the new source's random-access point,
+        // or comes with a set replacing, with other bytes, one the old unit
+        // sent — as it does when both sources number from 0 (SPS0, PPS0) —
+        // and the new source's first random-access point then cuts each kind
+        // down to what the new source sent. If the old unit carried PPSs
+        // alone, the new source's first SPS is new to the fresh table
+        // whatever its bytes, and starts the sequence. The old unit's extra
+        // ids stay beside the new source's when it carried the new source's
+        // SPS (and VPS) byte for byte, and they parse against it; and when
+        // the new source sends its sets ahead of its random-access point
+        // under ids none of the old unit's sets have, which nothing here
+        // tells from one source sending two SPS ids (they stayed then before
+        // edge#212 too: a random-access point carrying no sets cut nothing).
+        // The demuxer ordering this rests on is pinned by
         // `ts_demux::tests::old_source_last_picture_follows_the_discontinuity`.
         //
         // The new source must bring a random-access point of its own, and a

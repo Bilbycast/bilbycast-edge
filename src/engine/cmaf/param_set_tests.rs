@@ -15,7 +15,7 @@
 
 use super::codecs::BitReader;
 use super::param_sets::tests::{Bits, h264_pps, h264_sps, h770, hevc_pps, hevc_sps, hevc_vps};
-use super::param_sets::ParamSets;
+use super::param_sets::{ParamSet, ParamSets};
 use super::*;
 
 fn config() -> CmafOutputConfig {
@@ -490,6 +490,40 @@ async fn the_old_sources_last_picture_after_a_discontinuity() {
         assert_eq!(pps, vec![&b[1]], "no PPS1 of the old source (sets at the IDR: {sets_at_the_idr})");
         out.assert_every_sample_decodable();
     }
+}
+
+/// The same switch where what reaches the fresh table from the old source is
+/// a PES of its parameter sets alone — the old source sends them ahead of
+/// each IDR — and the new source numbers its SPS otherwise: SPS1, with a PPS0
+/// naming it, on its IDR. The new SPS on a random-access point starts the
+/// sequence the old sets opened again, so that point leaves each kind at the
+/// new source's sets: the old SPS0 — the lowest id, which would drive the
+/// `avcC` profile, level and dimensions — and PPS1 go. While a new SPS joined
+/// an open sequence until a picture had gone by in it, they stayed.
+#[tokio::test]
+async fn the_old_sources_last_parameter_sets_after_a_discontinuity() {
+    let a = [h264_sps(0, 0xA1), h264_pps(0, 0xA1), h264_pps(1, 0xA1)];
+    let b = [h264_sps(1, 0xB2), h264_pps(0, 0xB2)];
+    let mut out = Out::new(VideoCodec::H264);
+    for _ in 0..2 {
+        out.feed(a.to_vec(), false);
+        out.feed(vec![h264_slice(true, 0)], true);
+        for i in 1..25 {
+            out.feed(vec![h264_slice(false, i % 2)], false);
+        }
+    }
+    discontinuity(&mut out).await;
+    out.feed(a.to_vec(), false);
+    out.feed(vec![b[0].clone(), b[1].clone(), h264_slice(true, 0)], true);
+    for _ in 1..25 {
+        out.feed(vec![h264_slice(false, 0)], false);
+    }
+    out.feed(vec![h264_slice(true, 0)], true);
+    assert_eq!(out.generation(), 1, "exactly one rotation");
+    let sets = &out.track().param_sets;
+    assert_eq!(sets.sps, vec![ParamSet { id: 1, nal: b[0].clone() }], "no SPS0 of the old source");
+    assert_eq!(sets.pps, vec![ParamSet { id: 0, nal: b[1].clone() }], "no PPS1 of the old source");
+    out.assert_every_sample_decodable();
 }
 
 /// Ten GOPs of BTS204's shape (PID 0x111) for `codec`: each random-access
