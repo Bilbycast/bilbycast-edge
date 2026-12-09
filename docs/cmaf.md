@@ -347,7 +347,10 @@ or the source may be coming back from a short excursion — and only when none
 makes it continuous does a new offset place it one step (the track's
 smallest recent step) after the track's newest timestamp. Audio arriving at
 or before what is already buffered — a source coming back over audio sent
-during an excursion — is dropped rather than given a zero duration.
+during an excursion — is dropped rather than given a zero duration, except
+just after an input switch, where the new source's audio wins (see [At an
+input switch the new source's audio
+wins](#at-an-input-switch-the-new-sources-audio-wins)).
 
 **One timeline per flow, not per output.** The offsets are shared by every
 CMAF output of the flow (`CmafTimeline::for_flow`), as the wall-clock epoch
@@ -545,6 +548,69 @@ it. Without `video_encode` the output says so once (Warning
 source (MP2 / AC-3 / E-AC-3 / AAC-LATM) reaches CMAF only through
 `audio_encode`; without it the audio is dropped, and — edge 0.113.0+ — the
 same Warning says so once, naming `audio_encode`.
+
+### At an input switch the new source's audio wins
+
+The new source's timestamps are mapped in their own relation, audio to
+picture. Two sources whose audio leads its picture by different amounts — an
+ffmpeg-muxed file's ~0.5 s against a broadcast mux's ~0.1 s — put the new
+source's first audio behind what the output has buffered of the old one, by
+up to the second the timeline keeps on one offset. That audio used to be
+dropped as a step back (passthrough), or held back by the encoder's input
+clock (`audio_encode`, a frame more than the 22 ms slack behind the
+encoder's input): the new source's first 0.1–0.9 s went missing while the
+old source's last went out in its place, and a re-encode then submitted the
+rest at the encoder's input position, up to 22 ms off its own time and its
+picture.
+
+Now the stream discontinuity that comes with every input switch (the PMT
+version bump `TsContinuityFixer` makes, `DemuxedFrame::Discontinuity`) arms
+the rule, and the new source's audio wins over the old one's tail:
+
+- **Passthrough.** The first new frame to land behind what is buffered trims
+  the old source's audio from its time on (`AudioSegmenter::trim_from`) and
+  goes in at its own time; the old frame before it is stated short to it, an
+  overlap of up to a frame, never a gap. The new frames after it follow as
+  usual, so the new source plays from its first frame, in its own relation to
+  its picture.
+- **Audio already published is not withdrawn.** The trim reaches back only
+  as far as the end of the audio already handed out for a fragment. A new
+  frame behind that is dropped, and the first at or past it joins there —
+  a step forward of less than a frame, which no player reads as a
+  discontinuity. So a switch just after a segment closed loses the part of
+  the new source's head that overlaps the published audio, no more.
+- **`audio_encode`.** The re-encoder is told of the switch
+  (`AudioReencoder::note_switch`) and re-anchors on new audio behind its
+  input instead of holding it back
+  (`audio_encode::EncoderInputClock::place_after_switch`; the RTMP and
+  WebRTC outputs and the TS replacer place as before). The encoder runs out
+  what it holds of the old timeline first — stamped past the old tail —
+  then emits the new audio's overlap partner one frame before it and the new
+  audio at its own stamps; the trim above then removes the run-out from the
+  partner on, so the new source's first frame decodes whole at its own time.
+  A source within the 22 ms slack is still placed at the input, contiguous.
+  A switch that also changes the source rate rebuilds the encoder (`encode::Splice`),
+  and that junction gives way the same way: the retired encoder's run-out
+  goes out whole and the new encoder's partner at its own stamp, where the
+  rebuild's own rule dropped every new frame at or before the run-out's end,
+  the partner among them.
+- **Only a switch arms it.** Audio behind what is buffered with no
+  discontinuity before it — a stray stamp, a loop's overlap — is dropped as
+  before. The rule settles once the new audio has landed, or after a second
+  of audio forward of where the audio was at the switch; a second switch
+  before then arms afresh.
+
+What a switch did is logged once, at Info, as it settles — how far behind
+the new audio landed, how much of the old source's unpublished audio it
+replaced and how much of its own was dropped behind the published end — at
+most once every 10 s. There is no event, statistic or setting for it.
+
+A fragment's last frame with nothing after it to say runs the middle
+spacing of the frames in it (`AudioSegmenter::frame_stride`), no longer the
+smallest: a junction — the trimmed frame above, or a rate rebuild's — states
+its frame short, and copied onto the last frame that left a hole as long
+before the next fragment, which Chrome's MSE reads as a discontinuity once it
+is more than the frame's stated duration.
 
 ## Playlist window (`dvr_window_secs`)
 
@@ -2032,6 +2098,17 @@ backward decode steps to none.
   — so every segment's object stopped up to one chunk short of its row,
   25 % of each at the default 2 s / 500 ms, a hole MSE gap-jumped or
   stalled on every segment.)
+
+- **A switch with no PMT version change keeps the old source's audio.**
+  The rule [above](#at-an-input-switch-the-new-sources-audio-wins) is armed
+  by the demuxer's stream discontinuity, which comes from the PMT version
+  bump `TsContinuityFixer` makes on a switch. A switch the output sees no
+  bump for — to an input whose PSI the fixer has not cached, or a PID-bus
+  Take that keeps the assembled PMT's version — leaves the new source's audio
+  behind what is buffered dropped as a step back, as it was before. The
+  demuxer's handling of the PES under way at the switch (its first partial
+  PES) is a separate matter, which can still cost or misstamp up to one PES
+  of the new source's head.
 
 - The 32-byte slice-header conservative estimate for CENC subsample
   splitting is safe but leaves ~32 more bytes clear than a bit-accurate
