@@ -10,7 +10,9 @@
 //! into the flow's broadcast channel. Synthesises PAT + PMT(s) on a
 //! 100 ms cadence; each program's PCR rides on one of its own slots'
 //! ES bytes-for-bytes (the PMT's `PCR_PID` points at that slot's
-//! `out_pid`).
+//! `out_pid`), or, where the input's PMT has it on a PID of its own,
+//! goes out on that `out_pid` as adaptation-field-only packets
+//! (`pcr_feeds_wanted`).
 //!
 //! Scope:
 //! - Single-program (`AssemblyKind::Spts`) and multi-program
@@ -282,6 +284,54 @@ fn emit_swap_no_pcr(
     );
 }
 
+/// Say that a program has gone out [`PCR_SILENCE_ALARM`] with no PCR on its
+/// `PCR_PID` while its ES did: `leg` is where it is read from, and the input's
+/// PMT says on which PID it has it.
+fn emit_program_no_pcr(
+    events: &crate::manager::events::EventSender,
+    flow_id: &str,
+    program_number: u16,
+    leg: &PcrLeg,
+    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+) {
+    let PcrLeg { out_pid, source: (input_id, source_pid) } = leg;
+    let (pcr_pid, why) = match pcr_carriage(catalogs, &leg.source) {
+        PcrCarriage::Own => (
+            Some(*source_pid),
+            format!("input '{input_id}' has sent none on PID 0x{source_pid:04X}, which it is read from"),
+        ),
+        PcrCarriage::Pid(pcr_pid) => (
+            Some(pcr_pid),
+            format!(
+                "input '{input_id}' has sent none on PID 0x{pcr_pid:04X}, its PCR PID by its PMT, \
+                 which it is read from"
+            ),
+        ),
+        PcrCarriage::Nowhere => (
+            None,
+            format!("input '{input_id}' has none: its PMT names no PCR PID for PID 0x{source_pid:04X}"),
+        ),
+    };
+    events.emit_flow_with_details(
+        crate::manager::events::EventSeverity::Warning,
+        crate::manager::events::category::FLOW,
+        format!(
+            "Flow '{flow_id}': program {program_number} goes out with no PCR — out_pid \
+             0x{out_pid:04X}, its PCR_PID, has carried none for 1 s while the program's ES went \
+             out: {why}",
+        ),
+        flow_id,
+        serde_json::json!({
+            "error_code": "pid_bus_program_no_pcr",
+            "program_number": program_number,
+            "out_pid": out_pid,
+            "input_id": input_id,
+            "source_pid": source_pid,
+            "pcr_pid": pcr_pid,
+        }),
+    );
+}
+
 /// What the assembled output plays from: each Pid / Essence slot's source,
 /// each Switch slot's active leg and each Hitless slot's legs, of which the
 /// one its merger is forwarding is on air — never the merger's synthetic
@@ -431,7 +481,8 @@ pub struct ProgramPlan {
     /// `(input_id, source_pid)` of this program's PCR reference. Must
     /// match exactly one of `slots` — the assembler uses that slot's
     /// `out_pid` as the PMT's `PCR_PID` and forwards PCR packets
-    /// byte-for-byte.
+    /// byte-for-byte, and those of the PID its input's PMT has the PCR on,
+    /// where that is another (`pcr_feeds_wanted`).
     pub pcr_source: (String, u16),
     pub slots: Vec<AssemblySlot>,
 }
@@ -1023,6 +1074,13 @@ struct FlatSlot {
     /// sentinel can short-circuit the AAC ADTS-only path without a
     /// PSI lookup on every fan-in packet.
     stream_type: u8,
+    /// `true` for the fan-in of a PCR feed ([`pcr_feeds_wanted`]): `source`
+    /// is the PID an input has the program's PCR on, `out_pid` the PCR slot's.
+    /// Its fan-in hands over the packets that carry a PCR alone, and those go
+    /// out as adaptation-field-only packets, only while that input is on air
+    /// on the slot and its packets on the slot carry no PCR of their own
+    /// ([`PCR_FEED_YIELDS`]).
+    pcr_feed: bool,
 }
 
 /// The bus subscriptions of `plan`, in its order.
@@ -1037,6 +1095,7 @@ fn flatten(plan: &AssemblyPlan) -> Vec<FlatSlot> {
                 out_pid: slot.out_pid,
                 is_switch_leg: slot.switch_legs.is_some(),
                 stream_type: slot.stream_type,
+                pcr_feed: false,
             }));
         }
     }
@@ -1057,10 +1116,11 @@ enum PcrHold {
     /// A plan swap. The slots of `goes_on`, by `out_pid`, stay on the clock
     /// they were on, as far from the last PCR as they were: they go out as
     /// they did.
-    /// An input that sends its PCR on a PID the program does not carry, which
-    /// no swap refuses, would leave the others off air for good: the hold ends
-    /// [`PCR_HOLD_ALARM`] after the first packet it withheld, and there is none
-    /// where the input's PMT says so ([`no_pcr_expected`]).
+    /// An input whose PCR does not come there, which no swap refuses (it sends
+    /// none, or its PMT has not been read to say on which PID it does,
+    /// [`pcr_feeds_wanted`]), would leave the others off air for good: the hold
+    /// ends [`PCR_HOLD_ALARM`] after the first packet it withheld, and there is
+    /// none where the input's PMT names no PCR PID ([`PcrCarriage::Nowhere`]).
     Swap { goes_on: HashSet<u16>, withheld: Option<Instant> },
 }
 
@@ -1165,6 +1225,12 @@ async fn run_assembler(
     // flow doesn't have a pacer (legacy + test paths).
     let mut pts_rewriter: Option<crate::engine::ts_pts_rewriter::TsPtsRewriter> =
         av_sync_pacer.map(crate::engine::ts_pts_rewriter::TsPtsRewriter::new);
+    // Its source-clock fallbacks (`clock_rewrite_no_pcr`,
+    // `clock_rewrite_pmt_not_learned`) are the flow's: what it rewrites is
+    // the assembled output, no one input's.
+    if let (Some(rewriter), Some(sender)) = (pts_rewriter.as_mut(), event_sender.as_ref()) {
+        rewriter.set_flow_event_sink(sender.clone(), flow_id.clone());
+    }
     use crate::engine::pes_splice::{
         AacAudioParams, AudioSpliceState, FromPacketAction, SpliceOutcome,
         VideoCodecParams, VideoSpliceState, DEFAULT_AUDIO_SPLICE_BUDGET_MS,
@@ -1225,6 +1291,11 @@ async fn run_assembler(
     // Per-program PCR resolution — the out_pid of whichever slot on
     // that program matches `pcr_source`. Recomputed on every plan swap.
     let mut pcr_out_pid_by_program: Vec<u16> = Vec::new();
+    // The fan-in of each PCR feed, by the `out_pid` it carries a PCR on and
+    // the PID it reads ([`sync_pcr_feeds`]), and the PCRs that go out on each
+    // program's `PCR_PID`.
+    let mut pcr_feeds: HashMap<(u16, (String, u16)), usize> = HashMap::new();
+    let mut pcr_watch: HashMap<u16, PcrWatch> = HashMap::new();
 
     // PSI state.
     //
@@ -1304,6 +1375,19 @@ async fn run_assembler(
         &mut pcr_out_pid_by_program,
         &mut active_leg_input,
     );
+    sync_pcr_feeds(
+        &plan,
+        &catalogs,
+        &pcr_out_pid_by_program,
+        &mut pcr_feeds,
+        &bus,
+        &fanin_tx,
+        &cancel,
+        &mut flat,
+        &mut slot_cancels,
+        &mut slot_tasks,
+    );
+    sync_pcr_watch(&pcr_out_pid_by_program, &mut pcr_watch, assembler_start);
     publish_on_air(on_air.as_deref(), &plan, &active_leg_input);
     sync_slot_vitals(&plan, &mut slot_vitals, assembler_start);
     let _ = refresh_slot_es_info(&plan, &catalogs, &mut es_info_by_slot, |_| false);
@@ -1406,6 +1490,21 @@ async fn run_assembler(
             }
 
             pcr_out_pid_by_program = pcr_out_pids(&plan);
+            // The PCR feeds the swap kept, where their programs are now, and
+            // those it wants.
+            sync_pcr_feeds(
+                &plan,
+                &catalogs,
+                &pcr_out_pid_by_program,
+                &mut pcr_feeds,
+                &bus,
+                &fanin_tx,
+                &cancel,
+                &mut flat,
+                &mut slot_cancels,
+                &mut slot_tasks,
+            );
+            sync_pcr_watch(&pcr_out_pid_by_program, &mut pcr_watch, Instant::now());
             let pcr_now = pcr_legs(&plan, &pcr_out_pid_by_program, &active_leg_input);
             let was: HashMap<u16, &AssemblySlot> =
                 old.programs.iter().flat_map(|p| &p.slots).map(|s| (s.out_pid, s)).collect();
@@ -1441,7 +1540,7 @@ async fn run_assembler(
                     };
                     let hold = match held.remove(&was_prog.program_number) {
                         hold @ Some(PcrHold::Take { .. }) if same => hold,
-                        hold if no_pcr_expected(&catalogs, &leg.source) => {
+                        hold if pcr_carriage(&catalogs, &leg.source) == PcrCarriage::Nowhere => {
                             if hold.is_some() || was_leg.source != leg.source {
                                 let why = "has none by the input's PMT";
                                 emit_swap_no_pcr(&event_sender, &flow_id, prog.program_number, leg, why);
@@ -1555,7 +1654,13 @@ async fn run_assembler(
                         keep_corrections(&plan, &mut new_plan, &mut declared_stream_types);
                         let before = programs_before(&plan, &new_plan);
                         let fanins = reuse_fanins(&flat, &new_plan, &before);
-                        let kept: HashSet<usize> = fanins.iter().filter_map(|(_, fanin)| *fanin).collect();
+                        // The PCR feeds go on until the swap, which keeps those
+                        // the new plan wants ([`sync_pcr_feeds`]).
+                        let kept: HashSet<usize> = fanins
+                            .iter()
+                            .filter_map(|(_, fanin)| *fanin)
+                            .chain(pcr_feeds.values().copied())
+                            .collect();
                         for (_, fanin) in slot_cancels.iter().enumerate().filter(|(i, _)| !kept.contains(i)) {
                             fanin.cancel();
                         }
@@ -1842,6 +1947,12 @@ async fn run_assembler(
                     .map(|p| p.program_number)
                     .unwrap_or(0);
                 let Some(es) = es else {
+                    if slot.pcr_feed {
+                        // The next PSI tick subscribes it again.
+                        pcr_feeds.retain(|_, fanin| *fanin != slot_idx);
+                        flat[slot_idx] = None;
+                        continue;
+                    }
                     // Upstream publisher dropped — the input task that
                     // owns this `(input_id, source_pid)` channel exited.
                     // Most commonly the owning flow was stopped while
@@ -1877,6 +1988,46 @@ async fn run_assembler(
                 if es.payload.len() != TS_PACKET_SIZE {
                     continue;
                 }
+                // A PCR feed's: its PCRs, alone, while its input is on air on
+                // the slot that carries the program's PCR, which it goes out
+                // on from here as one of that slot's packets.
+                let es = if slot.pcr_feed {
+                    let Some(pcr) = pcr_only_packet(&es.payload) else {
+                        continue;
+                    };
+                    let on_air = plan
+                        .programs
+                        .get(slot.program_idx)
+                        .and_then(|prog| prog.slots.iter().find(|s| s.out_pid == slot.out_pid))
+                        .is_some_and(|s| slot_on_air(s, &active_leg_input) == slot.source.0);
+                    // Nor while the input's packets on the slot carry PCRs of
+                    // their own, which go out as they are.
+                    let yields = pcr_watch
+                        .get(&slot.out_pid)
+                        .and_then(|watch| watch.own_pcr.get(&slot.source.0))
+                        .is_some_and(|at| at.elapsed() < PCR_FEED_YIELDS);
+                    if !on_air || yields {
+                        continue;
+                    }
+                    EsPacket { payload: Bytes::copy_from_slice(&pcr), ..es }
+                } else {
+                    // Whether the input carries its PCR on the slot itself:
+                    // read here, ahead of the leg gating, so a Take to a leg
+                    // that does finds its feed yielding already.
+                    if es.has_pcr
+                        && pcr_out_pid_by_program.get(slot.program_idx) == Some(&slot.out_pid)
+                        && let Some(watch) = pcr_watch.get_mut(&slot.out_pid)
+                    {
+                        let now = Instant::now();
+                        match watch.own_pcr.get_mut(&slot.source.0) {
+                            Some(at) => *at = now,
+                            None => {
+                                watch.own_pcr.insert(slot.source.0.clone(), now);
+                            }
+                        }
+                    }
+                    es
+                };
                 // Switch-slot leg gating: drop packets from non-active
                 // legs at the main-loop edge — cheap compare, no rewrite,
                 // no CC advance (CC stays monotonic on out_pid because
@@ -2387,8 +2538,11 @@ async fn run_assembler(
                 }
                 // Slot liveness: count the forwarded packet. The first
                 // ES packet after a latched stall fires the recovery
-                // event and re-arms stall detection for the slot.
-                if let Some(v) = slot_vitals.get_mut(&slot.out_pid) {
+                // event and re-arms stall detection for the slot. A PCR
+                // feed's is no ES of the slot.
+                if !slot.pcr_feed
+                    && let Some(v) = slot_vitals.get_mut(&slot.out_pid)
+                {
                     v.packets = v.packets.wrapping_add(1);
                     if v.stalled {
                         v.stalled = false;
@@ -2435,6 +2589,31 @@ async fn run_assembler(
                 {
                     set_discontinuity_indicator(&mut rewritten);
                     pending_di_for_out_pid.insert(slot.out_pid, false);
+                }
+                if pcr_out_pid_by_program.get(slot.program_idx) == Some(&slot.out_pid)
+                    && extract_pcr(&rewritten).is_some()
+                    && let Some(watch) = pcr_watch.get_mut(&slot.out_pid)
+                {
+                    watch.last = Instant::now();
+                    if std::mem::take(&mut watch.reported)
+                        && let Some(es_) = &event_sender
+                    {
+                        es_.emit_flow_with_details(
+                            crate::manager::events::EventSeverity::Info,
+                            crate::manager::events::category::FLOW,
+                            format!(
+                                "Flow '{flow_id}': program {slot_program_number} carries a PCR \
+                                 again on out_pid 0x{:04X}, its PCR_PID",
+                                slot.out_pid,
+                            ),
+                            &flow_id,
+                            serde_json::json!({
+                                "error_code": "pid_bus_program_pcr_restored",
+                                "program_number": slot_program_number,
+                                "out_pid": slot.out_pid,
+                            }),
+                        );
+                    }
                 }
                 buf.extend_from_slice(&rewritten);
                 if buf.len() >= BUNDLE_BYTES {
@@ -2507,6 +2686,19 @@ async fn run_assembler(
                         pmt_versions.bump(prog);
                     }
                 }
+                // Follow where the inputs have their PCR now.
+                sync_pcr_feeds(
+                    &plan,
+                    &catalogs,
+                    &pcr_out_pid_by_program,
+                    &mut pcr_feeds,
+                    &bus,
+                    &fanin_tx,
+                    &cancel,
+                    &mut flat,
+                    &mut slot_cancels,
+                    &mut slot_tasks,
+                );
                 push_psi(
                     &mut buf,
                     &plan,
@@ -2662,6 +2854,41 @@ async fn run_assembler(
                         );
                     }
                 }
+                // A program whose ES goes out with no PCR on its PCR_PID, which
+                // a strict receiver does not lock to. Judged ahead of the stall
+                // scan, which takes in what its slots have forwarded since the
+                // last; not while a hold waits for its PCR, which has events
+                // of its own.
+                for (pidx, prog) in plan.programs.iter().enumerate() {
+                    let Some(out_pid) = pcr_out_pid_by_program.get(pidx) else {
+                        continue;
+                    };
+                    let Some(watch) = pcr_watch.get_mut(out_pid) else {
+                        continue;
+                    };
+                    let es_flows = prog
+                        .slots
+                        .iter()
+                        .filter_map(|s| slot_vitals.get(&s.out_pid))
+                        .any(|v| v.packets != v.scanned_packets);
+                    // Judged only where the ES went out by the last scan too.
+                    let flowed = std::mem::replace(&mut watch.es_flowed, es_flows);
+                    if !es_flows
+                        || !flowed
+                        || watch.reported
+                        || awaiting_pcr.contains_key(&prog.program_number)
+                        || now.duration_since(watch.last) < PCR_SILENCE_ALARM
+                    {
+                        continue;
+                    }
+                    watch.reported = true;
+                    if let Some(es_) = &event_sender
+                        && let Some(leg) =
+                            pcr_leg_of(prog.program_number, &plan, &pcr_out_pid_by_program, &active_leg_input)
+                    {
+                        emit_program_no_pcr(es_, &flow_id, prog.program_number, &leg, &catalogs);
+                    }
+                }
                 let (health, newly_stalled) = scan_slot_stalls(
                     &plan,
                     &active_leg_input,
@@ -2775,7 +3002,8 @@ fn spawn_fanin(
 ) {
     let slot_cancel = cancel.child_token();
     let rx = bus.subscribe(&slot.source.0, slot.source.1);
-    slot_tasks.push(tokio::spawn(slot_fanin(flat.len(), rx, fanin_tx.clone(), slot_cancel.clone())));
+    let fanin = slot_fanin(flat.len(), rx, fanin_tx.clone(), slot_cancel.clone(), slot.pcr_feed);
+    slot_tasks.push(tokio::spawn(fanin));
     slot_cancels.push(slot_cancel);
     flat.push(Some(slot));
 }
@@ -2813,7 +3041,8 @@ fn programs_before(old: &AssemblyPlan, new: &AssemblyPlan) -> Vec<Option<usize>>
 
 /// The subscriptions of `new`, each with the fan-in of `flat` that goes on in
 /// it: one that reads its source. Its own comes first, and one of its program
-/// before any other: each is at its own place in the source.
+/// before any other: each is at its own place in the source. A PCR feed's is
+/// none of theirs: [`sync_pcr_feeds`] keeps it.
 fn reuse_fanins(
     flat: &[Option<FlatSlot>],
     new: &AssemblyPlan,
@@ -2821,8 +3050,11 @@ fn reuse_fanins(
 ) -> Vec<(FlatSlot, Option<usize>)> {
     let mut fanins: Vec<(FlatSlot, Option<usize>)> =
         flatten(new).into_iter().map(|slot| (slot, None)).collect();
-    let mut free: Vec<(usize, &FlatSlot)> =
-        flat.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_ref()?))).collect();
+    let mut free: Vec<(usize, &FlatSlot)> = flat
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| Some((i, f.as_ref().filter(|f| !f.pcr_feed)?)))
+        .collect();
     let own = |f: &FlatSlot, slot: &FlatSlot| f.out_pid == slot.out_pid;
     let of_its_program =
         |f: &FlatSlot, slot: &FlatSlot| before[slot.program_idx] == Some(f.program_idx);
@@ -2912,17 +3144,23 @@ fn legs_after_swap(
     (legs, spliced)
 }
 
+/// Hand the assembler what `rx` carries, as slot `slot_idx`'s. A PCR feed's
+/// (`pcr_only`) hands it the packets that carry a PCR and no others: the PID
+/// it reads may be a video the program does not carry, which would otherwise
+/// cross the queue the slots share, only to be dropped.
 async fn slot_fanin(
     slot_idx: usize,
     mut rx: broadcast::Receiver<EsPacket>,
     tx: mpsc::Sender<FromFanin>,
     cancel: CancellationToken,
+    pcr_only: bool,
 ) {
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             res = rx.recv() => match res {
+                Ok(es) if pcr_only && !es.has_pcr => {}
                 Ok(es) => {
                     // `send` returns Err only when receiver is closed; that
                     // only happens during shutdown, so exit cleanly.
@@ -3492,18 +3730,182 @@ fn observed_source_stream_type(
     })
 }
 
-/// Whether no PCR is to come on `source`: a program of its input has the PID,
-/// and none has its PCR there (one whose PMT names no PCR PID has it nowhere).
-/// `false` where the input has no catalogue yet or the PID is in none of its
-/// PMTs.
-fn no_pcr_expected(
+/// Where an input has the PCR of the program a PID of it is in, by its PMTs as
+/// last read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcrCarriage {
+    /// On that PID, or not known to be anywhere else: a PMT of the input names
+    /// it as its PCR PID, the input has no catalogue yet, or the PID is in none
+    /// of its PMTs.
+    Own,
+    /// On another PID of the input: the PCR PID of the lowest-numbered program
+    /// that has the PID and names one.
+    Pid(u16),
+    /// Nowhere: no program that has the PID names a PCR PID (0x1FFF).
+    Nowhere,
+}
+
+/// [`PcrCarriage`] of `source`.
+fn pcr_carriage(
     catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
     source: &(String, u16),
-) -> bool {
-    catalogs.get(&source.0).and_then(|store| store.load()).is_some_and(|cat| {
-        cat.programs.iter().any(|p| p.streams.iter().any(|s| s.pid == source.1))
-            && cat.programs.iter().all(|p| p.pcr_pid != Some(source.1))
-    })
+) -> PcrCarriage {
+    let Some(cat) = catalogs.get(&source.0).and_then(|store| store.load()) else {
+        return PcrCarriage::Own;
+    };
+    let pcr_pid = |p: &crate::engine::ts_psi_catalog::CatalogProgram| {
+        p.pcr_pid.filter(|pid| *pid != NULL_PID)
+    };
+    if cat.programs.iter().any(|p| pcr_pid(p) == Some(source.1)) {
+        return PcrCarriage::Own;
+    }
+    let mut having: Vec<_> =
+        cat.programs.iter().filter(|p| p.streams.iter().any(|s| s.pid == source.1)).collect();
+    if having.is_empty() {
+        return PcrCarriage::Own;
+    }
+    having.sort_by_key(|p| p.program_number);
+    having.iter().find_map(|p| pcr_pid(p)).map_or(PcrCarriage::Nowhere, PcrCarriage::Pid)
+}
+
+/// The PCR feeds `plan` wants: for each input the slot that carries a
+/// program's PCR can play (each leg of a Switch slot), the PID that input has
+/// the PCR on, where that is another than the one the slot reads
+/// ([`PcrCarriage::Pid`]). Without one the program's `PCR_PID` carries no PCR:
+/// some muxes put it on a PID of its own, which no slot reads. As
+/// `(program index, PCR out_pid, (input, PCR PID))`.
+///
+/// A Hitless slot carries no program's PCR: its `source` is its merger's.
+fn pcr_feeds_wanted(
+    plan: &AssemblyPlan,
+    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+    pcr_out_pid_by_program: &[u16],
+) -> Vec<(usize, u16, (String, u16))> {
+    let mut wanted = Vec::new();
+    for (pidx, (prog, out_pid)) in plan.programs.iter().zip(pcr_out_pid_by_program).enumerate() {
+        let Some(slot) = prog.slots.iter().find(|s| s.out_pid == *out_pid) else {
+            continue;
+        };
+        let legs = slot.switch_legs.as_deref().unwrap_or(std::slice::from_ref(&slot.source));
+        for leg in legs {
+            if let PcrCarriage::Pid(pcr_pid) = pcr_carriage(catalogs, leg) {
+                wanted.push((pidx, *out_pid, (leg.0.clone(), pcr_pid)));
+            }
+        }
+    }
+    wanted
+}
+
+/// Subscribe the PCR feeds `plan` wants ([`pcr_feeds_wanted`]) and cancel the
+/// others. `feeds` has the fan-in of each by its PCR `out_pid` and bus key; one
+/// that goes on is kept, at its place in its source, and told where its
+/// program is now. Called with the plan at start, after each plan swap, and on
+/// every PSI tick, which is how a catalogue that comes or changes is followed.
+#[allow(clippy::too_many_arguments)]
+fn sync_pcr_feeds(
+    plan: &AssemblyPlan,
+    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+    pcr_out_pid_by_program: &[u16],
+    feeds: &mut HashMap<(u16, (String, u16)), usize>,
+    bus: &Arc<NodeEsBus>,
+    fanin_tx: &mpsc::Sender<FromFanin>,
+    cancel: &CancellationToken,
+    flat: &mut Vec<Option<FlatSlot>>,
+    slot_cancels: &mut Vec<CancellationToken>,
+    slot_tasks: &mut Vec<JoinHandle<()>>,
+) {
+    let wanted = pcr_feeds_wanted(plan, catalogs, pcr_out_pid_by_program);
+    feeds.retain(|(out_pid, source), fanin| {
+        let goes_on = wanted.iter().any(|(_, o, s)| o == out_pid && s == source);
+        if !goes_on {
+            slot_cancels[*fanin].cancel();
+            flat[*fanin] = None;
+        }
+        goes_on
+    });
+    for (program_idx, out_pid, source) in wanted {
+        let slot = FlatSlot {
+            program_idx,
+            source: source.clone(),
+            out_pid,
+            is_switch_leg: false,
+            stream_type: 0,
+            pcr_feed: true,
+        };
+        match feeds.get(&(out_pid, source.clone())) {
+            Some(&fanin) => flat[fanin] = Some(slot),
+            None => {
+                feeds.insert((out_pid, source), flat.len());
+                spawn_fanin(slot, bus, fanin_tx, cancel, flat, slot_cancels, slot_tasks);
+            }
+        }
+    }
+}
+
+/// An adaptation-field-only packet on `src`'s PID with `src`'s PCR and its
+/// `discontinuity_indicator`, and nothing else of it; `None` when `src` carries
+/// no PCR.
+fn pcr_only_packet(src: &[u8]) -> Option<[u8; TS_PACKET_SIZE]> {
+    extract_pcr(src)?;
+    let mut pkt = [0xFF; TS_PACKET_SIZE];
+    pkt[0] = TS_SYNC_BYTE;
+    pkt[1] = src[1] & 0x1F;
+    pkt[2] = src[2];
+    pkt[3] = 0x20; // adaptation field only; the CC is the PID's, stamped later
+    pkt[4] = (TS_PACKET_SIZE - 5) as u8;
+    pkt[5] = (src[5] & 0x80) | 0x10; // discontinuity_indicator, PCR_flag
+    pkt[6..12].copy_from_slice(&src[6..12]);
+    Some(pkt)
+}
+
+/// How long a program's ES may go out with no PCR on its `PCR_PID` before
+/// `pid_bus_program_no_pcr` says so. Ten times the 100 ms ISO/IEC 13818-1
+/// allows between PCRs.
+const PCR_SILENCE_ALARM: Duration = Duration::from_secs(1);
+
+/// How long after a PCR in the packets an input sends on the slot that
+/// carries a program's PCR that input's PCR feed is not forwarded: a source
+/// may have the PCR on the slot's PID as well as on the PID its PMT names, and
+/// the slot's own then go out as they always did. The two, read by fan-ins of
+/// their own, reach the assembler in no set order, so forwarding both would
+/// put PCRs out of order on the `PCR_PID`. Twice the 100 ms ISO/IEC 13818-1
+/// allows between PCRs: a feed takes over that long after the slot's own stop.
+/// A swap that subscribes the slot and its feed at once may still send the
+/// feed's first PCR ahead of the slot's: the slot's take over from theirs.
+const PCR_FEED_YIELDS: Duration = Duration::from_millis(200);
+
+/// What the assembler knows of the PCRs that go out on a program's `PCR_PID`,
+/// kept by that `out_pid`.
+struct PcrWatch {
+    /// When the last one went out, or the watch began.
+    last: Instant,
+    /// Whether `pid_bus_program_no_pcr` has been raised since the last PCR.
+    reported: bool,
+    /// Whether the program's ES went out by the last scan. A program is judged
+    /// only on a scan that follows one that saw its ES go out: one whose ES
+    /// comes back after none did (an input reconnecting, a host flow
+    /// restarting) has its first PCR a moment behind its first ES, and the
+    /// scan may fall between the two.
+    es_flowed: bool,
+    /// When the packets of each input on the slot, its own and not a PCR
+    /// feed's, last carried a PCR, read whether that input was on air or not:
+    /// that input's PCR feed yields to them ([`PCR_FEED_YIELDS`]).
+    own_pcr: HashMap<String, Instant>,
+}
+
+/// Watch the `PCR_PID` of each program of the running plan: one that goes on
+/// keeps its watch, a new one starts its own at `now`.
+fn sync_pcr_watch(pcr_out_pid_by_program: &[u16], watch: &mut HashMap<u16, PcrWatch>, now: Instant) {
+    watch.retain(|out_pid, _| pcr_out_pid_by_program.contains(out_pid));
+    for out_pid in pcr_out_pid_by_program {
+        let watch = watch.entry(*out_pid).or_insert_with(|| PcrWatch {
+            last: now,
+            reported: false,
+            es_flowed: false,
+            own_pcr: HashMap::new(),
+        });
+        watch.own_pcr.retain(|_, at| now.duration_since(*at) < PCR_FEED_YIELDS);
+    }
 }
 
 /// Reconcile every video slot's declared `stream_type` against the live
@@ -7580,39 +7982,54 @@ mod tests {
         PsiCatalogStore::seed_for_test(store, PsiCatalog { programs, last_updated_us: 1 });
     }
 
-    /// No PCR is to come on a PID a program has, if none has its PCR there. A
-    /// PMT that names no PCR PID (0x1FFF, in the catalogue `None`) has it
-    /// nowhere; one that has not come yet says nothing.
+    /// Where an input has the PCR of the program a PID is in: on the PID where
+    /// a PMT names it as its PCR PID, or where the PMTs do not say otherwise;
+    /// on the PCR PID of the lowest-numbered program that has the PID and names
+    /// one; nowhere where none does (0x1FFF, in the catalogue `None`). A PMT
+    /// that has not come yet says nothing.
     #[test]
-    fn no_pcr_is_expected_where_the_pmts_have_it_elsewhere() {
-        for (programs, none) in [
-            (&[(Some(0x1FE), &[0x100, 0x101][..])][..], true),
-            (&[(Some(0x101), &[0x100, 0x101])], true),
-            (&[(None, &[0x100, 0x101])], true),
-            (&[(Some(0x1FFF), &[0x100])], true),
-            (&[(Some(0x1FE), &[0x100]), (Some(0x1FD), &[0x100])], true),
-            (&[(Some(0x1FE), &[0x100]), (None, &[])], true),
+    fn the_pmts_say_where_the_pcr_is() {
+        use PcrCarriage::*;
+        for (programs, carriage) in [
+            (&[(Some(0x1FE), &[0x100, 0x101][..])][..], Pid(0x1FE)),
+            (&[(Some(0x101), &[0x100, 0x101])], Pid(0x101)),
+            (&[(None, &[0x100, 0x101])], Nowhere),
+            (&[(Some(0x1FFF), &[0x100])], Nowhere),
+            (&[(None, &[0x100]), (None, &[0x100])], Nowhere),
+            (&[(Some(0x1FE), &[0x100]), (Some(0x1FD), &[0x100])], Pid(0x1FE)),
+            (&[(None, &[0x100]), (Some(0x1FD), &[0x100])], Pid(0x1FD)),
+            (&[(Some(0x1FE), &[0x100]), (None, &[])], Pid(0x1FE)),
+            (&[(Some(0x1FE), &[0x200]), (Some(0x1FD), &[0x100])], Pid(0x1FD)),
             // There, for one of the programs that have the PID or of the others.
-            (&[(Some(0x100), &[0x100, 0x101])], false),
-            (&[(Some(0x1FE), &[0x100]), (Some(0x100), &[0x100])], false),
-            (&[(Some(0x1FE), &[0x100]), (Some(0x100), &[0x200])], false),
+            (&[(Some(0x100), &[0x100, 0x101])], Own),
+            (&[(Some(0x1FE), &[0x100]), (Some(0x100), &[0x100])], Own),
+            (&[(Some(0x1FE), &[0x100]), (Some(0x100), &[0x200])], Own),
             // Not known.
-            (&[(Some(0x1FE), &[0x101])], false),
-            (&[(None, &[])], false),
-            (&[], false),
+            (&[(Some(0x1FE), &[0x101])], Own),
+            (&[(None, &[])], Own),
+            (&[], Own),
         ] {
             let catalogs = HashMap::from([("b".to_string(), pcr_catalogue(programs))]);
-            assert_eq!(no_pcr_expected(&catalogs, &("b".to_string(), 0x100)), none, "{programs:X?}");
-            assert!(!no_pcr_expected(&catalogs, &("a".to_string(), 0x100)), "no catalogue");
+            assert_eq!(pcr_carriage(&catalogs, &("b".to_string(), 0x100)), carriage, "{programs:X?}");
+            assert_eq!(pcr_carriage(&catalogs, &("a".to_string(), 0x100)), Own, "no catalogue");
         }
         let unread = HashMap::from([("b".to_string(), Arc::default())]);
-        assert!(!no_pcr_expected(&unread, &("b".to_string(), 0x100)));
+        assert_eq!(pcr_carriage(&unread, &("b".to_string(), 0x100)), PcrCarriage::Own);
+        // The lowest number, wherever its program is in the PAT.
+        let store = crate::engine::ts_psi_catalog::PsiCatalogStore::new();
+        seed_programs(&store, &[(Some(0x1FE), &[0x100]), (Some(0x1FD), &[0x100])]);
+        let mut cat = (*store.load().unwrap()).clone();
+        cat.programs[0].program_number = 9;
+        crate::engine::ts_psi_catalog::PsiCatalogStore::seed_for_test(&store, cat);
+        let catalogs = HashMap::from([("b".to_string(), Arc::new(store))]);
+        assert_eq!(pcr_carriage(&catalogs, &("b".to_string(), 0x100)), Pid(0x1FD));
     }
 
-    /// A swap to an input whose PMT has its PCR on another PID does not wait
-    /// for one: no packet of the program is lost, and the event comes at once,
-    /// once, and for a swap within the input too. It ends another swap's hold
-    /// for the same leg, whose PMT has come since, but not a Take's.
+    /// A swap to an input whose PMT names no PCR PID does not wait for one: no
+    /// packet of the program is lost, and the event comes at once, once, and
+    /// for a swap within the input too. It ends another swap's hold for the
+    /// same leg, whose PMT has come since, but not a Take's. One whose PMT has
+    /// the PCR on another PID has it carried ([`a_pcr_on_a_pid_of_its_own_goes_out`]).
     #[tokio::test]
     async fn a_swap_waits_for_no_pcr_that_is_not_to_come() {
         let code = "pid_bus_swap_no_pcr";
@@ -7621,7 +8038,7 @@ mod tests {
         let catalogs = || {
             HashMap::from([
                 ("a".to_string(), pcr_catalogue(&[(Some(0x100), es)])),
-                ("b".to_string(), pcr_catalogue(&[(Some(0x1FE), es)])),
+                ("b".to_string(), pcr_catalogue(&[(None, es)])),
                 ("late".to_string(), late.clone()),
             ])
         };
@@ -7671,16 +8088,17 @@ mod tests {
         rig.send("a", es_pcr(0x100, 0x1B));
         assert_eq!(rig.sent_pids(1).await, [0x200]);
         assert!(rig.raised(code).is_empty());
+        // Nor where the input has it on another PID, which goes out with it.
         let mut on_audio = pinned_beside("a");
         on_audio.programs[0].pcr_source.1 = 0x101;
         rig.replace(on_audio).await;
-        assert_eq!(rig.raised(code), said("a", 0x201, 0x101));
+        assert!(rig.raised(code).is_empty());
         assert_eq!(feed(&mut rig, "a", 93_600, 2).await, [0x200, 0x201]);
 
         // One whose PMT comes during the hold: the next swap ends it.
         rig.replace(pinned_beside("late")).await;
         assert_eq!(feed(&mut rig, "late", 90_000, 0).await, [0u16; 0], "not known yet");
-        seed_programs(&late, &[(Some(0x1FE), es)]);
+        seed_programs(&late, &[(None, es)]);
         assert!(rig.raised(code).is_empty());
         let mut more = pinned_beside("late");
         more.programs[0].slots.push(slot("late", 0x102, 0x202, 0x0F));
@@ -7702,6 +8120,411 @@ mod tests {
         rig.replace(pinned_beside("late")).await;
         assert_eq!(rig.raised(code), said("late", 0x200, 0x100));
         assert_eq!(feed(&mut rig, "late", 90_000, 2).await, [0x200, 0x201]);
+    }
+
+    // ── A PCR on a PID of its own ───────────────────────────────────────
+
+    /// The packets on `out_pid` that carry a PCR while `input` sends one on
+    /// `pcr_pid` every 20 ms, `sends` of them from `base` (90 kHz) on, whether
+    /// anything reads them or not.
+    async fn pcrs_out(
+        rig: &mut Rig,
+        input: &str,
+        pcr_pid: u16,
+        out_pid: u16,
+        base: u32,
+        sends: u32,
+    ) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for i in 0..sends {
+            let _ = rig.bus.sender_for(input, pcr_pid, 0).send(es_pcr_at(pcr_pid, 0, base + i * 1_800));
+            let wire = rig.wire(Duration::from_millis(20)).await;
+            out.extend(
+                wire.into_iter()
+                    .filter(|(pid, p)| *pid == out_pid && extract_pcr(p).is_some())
+                    .map(|(_, p)| p),
+            );
+        }
+        out
+    }
+
+    /// Whether `p` carries `discontinuity_indicator`.
+    fn marked(p: &[u8]) -> bool {
+        p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x80 != 0
+    }
+
+    /// A program whose input has its PCR on a PID of its own, which no slot
+    /// reads, has it go out on its PCR_PID: an adaptation-field-only packet
+    /// with the PCR and the source's discontinuity_indicator, and nothing else
+    /// of it, stamped with the CC of the slot's last payload. Only where the
+    /// input's PMT says so, as last read: until it is read, and once it has
+    /// the PCR on the slot's PID, the program goes out as it did. Its PMT is
+    /// the same either way.
+    #[tokio::test]
+    async fn a_pcr_on_a_pid_of_its_own_goes_out() {
+        use crate::engine::ts_psi_catalog::PsiCatalogStore;
+        let es: &[u16] = &[0x100, 0x101];
+        let store = Arc::new(PsiCatalogStore::new());
+        let catalogs = HashMap::from([("a".to_string(), store.clone())]);
+        let plan = one_program(vec![slot("a", 0x100, 0x200, 0x1B), slot("a", 0x101, 0x201, 0x0F)]);
+        let mut rig = Rig::start_with(plan, None, catalogs).await;
+        let pcr_pid = async |rig: &mut Rig| {
+            let wire = rig.wire(Duration::from_millis(250)).await;
+            let (_, p) = wire.iter().rev().find(|(pid, _)| *pid == 0x1000).expect("a PMT");
+            u16::from_be_bytes([p[13], p[14]]) & 0x1FFF
+        };
+        assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
+        assert!(pcrs_out(&mut rig, "a", 0x1FE, 0x200, 900_000, 15).await.is_empty(), "not known");
+        assert_eq!(pcr_pid(&mut rig).await, 0x200);
+
+        seed_programs(&store, &[(Some(0x1FE), es)]);
+        let out = pcrs_out(&mut rig, "a", 0x1FE, 0x200, 900_000, 15).await;
+        assert!(out.len() >= 8, "carried from the next PSI tick on: {}", out.len());
+        let last_payload_cc = 0; // the one PES of 0x100
+        for (i, p) in out.iter().enumerate() {
+            assert_eq!(p[3], 0x20 | last_payload_cc, "adaptation field only, the slot's CC");
+            assert_eq!((p[4], p[5]), (183, 0x10), "the PCR and nothing else");
+            assert!(p[12..].iter().all(|b| *b == 0xFF));
+            let base = extract_pcr(p).unwrap() / 300;
+            assert!((900_000..900_000 + 15 * 1_800).contains(&base), "{i}: the source's own");
+        }
+        assert_eq!(pcr_pid(&mut rig).await, 0x200, "the PMT as it was");
+        // Its discontinuity goes with it; the CC follows the slot's payload.
+        rig.send("a", es_pes(0x100, 0x1B, 93_600));
+        let mut stepped = es_pcr_at(0x1FE, 0, 2_000_000);
+        let mut bytes = stepped.payload.to_vec();
+        bytes[5] |= 0x80;
+        stepped.payload = Bytes::from(bytes);
+        rig.send("a", stepped);
+        let sent = rig.sent(2).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!((sent[0].0, sent[0].1[3] & 0x0F), (0x200, 1));
+        assert_eq!((sent[1].0, sent[1].1[3], marked(&sent[1].1)), (0x200, 0x21, true));
+        assert_eq!(extract_pcr(&sent[1].1), Some(2_000_000 * 300));
+
+        // The PMT has it on the slot's PID now: what rides there goes out, as
+        // before, and nothing of 0x1FE.
+        seed_programs(&store, &[(Some(0x100), es)]);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(pcrs_out(&mut rig, "a", 0x1FE, 0x200, 900_000, 10).await.is_empty());
+        let own = pcrs_out(&mut rig, "a", 0x100, 0x200, 3_000_000, 3).await;
+        assert_eq!(own.len(), 3);
+        assert!(own.iter().all(|p| p[4] == 183 && p[5] == 0x10));
+        assert!(rig.raised("pid_bus_swap_no_pcr").is_empty());
+    }
+
+    /// A Take to a leg whose input has its PCR on a PID of its own waits for
+    /// that PCR, which ends the wait with a discontinuity, and from then on
+    /// the program's PCR is that input's. The leg off air has its PCR go
+    /// nowhere.
+    #[tokio::test]
+    async fn a_take_carries_the_pcr_of_the_leg_it_takes() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x1FE), es)])),
+            ("b".to_string(), pcr_catalogue(&[(Some(0x1FD), es)])),
+        ]);
+        let mut rig = Rig::start_with(switched_program(), None, catalogs).await;
+        assert!(!pcrs_out(&mut rig, "a", 0x1FE, 0x200, 900_000, 5).await.is_empty());
+        assert!(pcrs_out(&mut rig, "b", 0x1FD, 0x200, 900_000, 5).await.is_empty(), "off air");
+        assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
+
+        rig.take("b", None).await;
+        until("the cut", || rig.plays(&["b"])).await;
+        assert_eq!(feed(&mut rig, "b", 90_000, 0).await, [0u16; 0], "held for b's PCR");
+        assert!(pcrs_out(&mut rig, "a", 0x1FE, 0x200, 903_600, 5).await.is_empty(), "a's is off air");
+        let pcrs = pcrs_out(&mut rig, "b", 0x1FD, 0x200, 1_800_000, 5).await;
+        assert_eq!(pcrs.len(), 5);
+        assert!(marked(&pcrs[0]) && !pcrs[1..].iter().any(|p| marked(p)), "a new clock");
+        assert_eq!(feed(&mut rig, "b", 93_600, 2).await, [0x200, 0x201]);
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        assert!(rig.raised("pid_bus_take_no_pcr").is_empty());
+    }
+
+    /// A swap to an input whose PMT has its PCR on a PID of its own waits for
+    /// that PCR, as it does on the slot's, and carries it from then on. The
+    /// input it leaves has its PCR feed cancelled with the slots it had; a swap
+    /// that leaves the PCR keeps the one it has.
+    #[tokio::test]
+    async fn a_swap_carries_the_pcr_of_the_input_it_takes() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x1FE), es)])),
+            ("b".to_string(), pcr_catalogue(&[(Some(0x1FD), es)])),
+        ]);
+        let mut rig = Rig::start_with(pinned_beside("a"), None, catalogs).await;
+        let feeds = |rig: &Rig, input: &str, pid: u16| rig.bus.sender_for(input, pid, 0).receiver_count();
+        assert_eq!((feeds(&rig, "a", 0x1FE), feeds(&rig, "b", 0x1FD)), (1, 0));
+        rig.replace(pinned_beside("b")).await;
+        assert_eq!(feeds(&rig, "b", 0x1FD), 1, "subscribed by the swap");
+        until("a's to go", || feeds(&rig, "a", 0x1FE) == 0).await;
+        assert!(rig.raised("pid_bus_swap_no_pcr").is_empty(), "a PCR is to come");
+        assert_eq!(feed(&mut rig, "b", 90_000, 0).await, [0u16; 0], "held for it");
+        let pcrs = pcrs_out(&mut rig, "b", 0x1FD, 0x200, 1_800_000, 3).await;
+        assert_eq!(pcrs.len(), 3);
+        assert!(marked(&pcrs[0]));
+        assert_eq!(feed(&mut rig, "b", 93_600, 2).await, [0x200, 0x201]);
+        let mut more = pinned_beside("b");
+        more.programs[0].slots.push(slot("b", 0x102, 0x202, 0x0F));
+        rig.replace(more).await;
+        assert_eq!(feeds(&rig, "b", 0x1FD), 1);
+        let pcrs = pcrs_out(&mut rig, "b", 0x1FD, 0x200, 1_809_000, 3).await;
+        assert_eq!(pcrs.len(), 3, "carried on");
+        assert!(!pcrs.iter().any(|p| marked(p)), "on the clock it was");
+        assert_eq!(feed(&mut rig, "b", 97_200, 2).await, [0x200, 0x201]);
+    }
+
+    /// An assembler that stops lets go of the PCR feeds it had, those a swap
+    /// it had not yet put on air had added included.
+    #[tokio::test]
+    async fn a_stop_lets_go_of_the_pcr_feeds() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x1FE), es)])),
+            ("b".to_string(), pcr_catalogue(&[(Some(0x1FD), es)])),
+        ]);
+        let rig = Rig::start_with(pinned_beside("a"), None, catalogs).await;
+        let feeds = |bus: &NodeEsBus, input: &str, pid: u16| bus.sender_for(input, pid, 0).receiver_count();
+        let Rig { bus, handle, _stop, .. } = rig;
+        assert_eq!(feeds(&bus, "a", 0x1FE), 1);
+        let (applied, _done) = tokio::sync::oneshot::channel();
+        let swap = PlanCommand::ReplacePlan {
+            plan: pinned_beside("b"),
+            splice_mode_override: None,
+            catalogs: Default::default(),
+            applied: Some(applied),
+        };
+        handle.plan_tx.send(swap).await.unwrap();
+        drop(_stop);
+        handle.join.await.unwrap();
+        until("the feeds to go", || feeds(&bus, "a", 0x1FE) + feeds(&bus, "b", 0x1FD) == 0).await;
+    }
+
+    /// A program whose ES goes out with no PCR on its PCR_PID is reported 1 s
+    /// on, once, with where its input has it, and again when PCRs come back
+    /// there; another 1 s without starts another report. Not while nothing of
+    /// it goes out.
+    #[tokio::test]
+    async fn a_program_without_a_pcr_on_its_pcr_pid_is_reported() {
+        let (no_pcr, restored) = ("pid_bus_program_no_pcr", "pid_bus_program_pcr_restored");
+        let plan = || one_program(vec![slot("a", 0x100, 0x200, 0x1B), slot("a", 0x101, 0x201, 0x0F)]);
+        let es: &[u16] = &[0x100, 0x101];
+        // `rounds` of 50 ms with a PES of each slot, and a PCR on `pcr` if any.
+        async fn play(rig: &mut Rig, rounds: u64, pcr: Option<u16>) {
+            for i in 0..rounds {
+                rig.send("a", es_pes(0x100, 0x1B, 90_000 + 4_500 * i));
+                rig.send("a", es_pes(0x101, 0x0F, 90_000 + 4_500 * i));
+                if let Some(pid) = pcr {
+                    rig.send("a", es_pcr_at(pid, 0, 900_000 + 4_500 * i as u32));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let said = |pcr_pid: serde_json::Value| {
+            vec![serde_json::json!({
+                "error_code": no_pcr,
+                "program_number": 1,
+                "out_pid": 0x200,
+                "input_id": "a",
+                "source_pid": 0x100,
+                "pcr_pid": pcr_pid,
+            })]
+        };
+        let mut rig = Rig::start(plan()).await;
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        assert!(rig.raised(no_pcr).is_empty(), "nothing goes out");
+        play(&mut rig, 50, None).await;
+        assert_eq!(rig.raised(no_pcr), said(0x100.into()), "once");
+        play(&mut rig, 30, Some(0x100)).await;
+        let back = rig.raised(restored);
+        assert_eq!(back, [serde_json::json!({"error_code": restored, "program_number": 1, "out_pid": 0x200})]);
+        assert!(rig.raised(no_pcr).is_empty());
+        play(&mut rig, 50, None).await;
+        assert_eq!(rig.raised(no_pcr), said(0x100.into()), "again");
+
+        // Where the input's PMT has it, or that it has none.
+        for (pcr, pid) in [(None, serde_json::Value::Null), (Some(0x1FE), 0x1FE.into())] {
+            let catalogs = HashMap::from([("a".to_string(), pcr_catalogue(&[(pcr, es)]))]);
+            let mut rig = Rig::start_with(plan(), None, catalogs).await;
+            play(&mut rig, 50, None).await;
+            assert_eq!(rig.raised(no_pcr), said(pid.clone()), "{pcr:?}");
+            if pcr.is_some() {
+                play(&mut rig, 30, pcr).await;
+                assert_eq!(rig.raised(restored).len(), 1, "carried");
+                assert!(rig.raised(no_pcr).is_empty());
+            }
+        }
+    }
+
+    /// A program's ES that comes back after none went out (an input
+    /// reconnecting, a host flow restarting) has the silence of its PCR judged
+    /// from then: the first PCR comes a moment behind the first ES, and the
+    /// scan that fell between the two raised the Warning, which the PCR then
+    /// cleared.
+    #[tokio::test]
+    async fn a_program_whose_es_comes_back_is_judged_from_then() {
+        let no_pcr = "pid_bus_program_no_pcr";
+        let plan = one_program(vec![slot("a", 0x100, 0x200, 0x1B), slot("a", 0x101, 0x201, 0x0F)]);
+        let mut rig = Rig::start(plan).await;
+        // A PES of each slot every 50 ms until `end`, with a PCR if `pcr`.
+        async fn play(rig: &mut Rig, i: &mut u64, end: tokio::time::Instant, pcr: bool) {
+            while tokio::time::Instant::now() < end {
+                rig.send("a", es_pes(0x100, 0x1B, 90_000 + 4_500 * *i));
+                rig.send("a", es_pes(0x101, 0x0F, 90_000 + 4_500 * *i));
+                if pcr {
+                    rig.send("a", es_pcr_at(0x100, 0x1B, 900_000 + 4_500 * *i as u32));
+                }
+                *i += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let mut i = 0;
+        // The scans' phase: when one reports ES going out with no PCR.
+        let mut next = tokio::time::Instant::now();
+        let mut scan = None;
+        for _ in 0..1_000 {
+            if tokio::time::Instant::now() >= next {
+                rig.send("a", es_pes(0x100, 0x1B, 90_000 + 4_500 * i));
+                rig.send("a", es_pes(0x101, 0x0F, 90_000 + 4_500 * i));
+                i += 1;
+                next += Duration::from_millis(50);
+            }
+            if !rig.raised(no_pcr).is_empty() {
+                scan = Some(tokio::time::Instant::now());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let scan = scan.expect("a report of ES with no PCR");
+        let at = |ms: u64| scan + Duration::from_millis(ms);
+        play(&mut rig, &mut i, at(500), true).await;
+        // None goes out for two scans.
+        tokio::time::sleep_until(at(2_300)).await;
+        // Back, the PCR 900 ms behind, across a scan.
+        play(&mut rig, &mut i, at(3_200), false).await;
+        play(&mut rig, &mut i, at(4_500), true).await;
+        assert!(rig.raised(no_pcr).is_empty());
+    }
+
+    /// A slot whose packets carry the PCR keeps it, whatever PID its input's
+    /// PMT names: its PCRs go out on the slot's out_pid as they did, and those
+    /// of the PID the PMT names only once the slot's own have stopped
+    /// ([`PCR_FEED_YIELDS`]) — never both, which reach the assembler in no set
+    /// order. A Take to a leg whose packets carry their own goes out with them.
+    #[tokio::test]
+    async fn a_pcr_feed_yields_to_the_slots_own_pcr() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x1FE), es)])),
+            ("b".to_string(), pcr_catalogue(&[(Some(0x1FD), es)])),
+        ]);
+        let mut rig = Rig::start_with(switched_program(), None, catalogs).await;
+        let feeds = |rig: &Rig| {
+            rig.bus.sender_for("a", 0x1FE, 0).receiver_count()
+                + rig.bus.sender_for("b", 0x1FD, 0).receiver_count()
+        };
+        until("the feeds", || feeds(&rig) == 2).await;
+        // 20 ms of each input's PCRs, on the slot's PID (`own`) and on the
+        // PID its PMT names (`fed`), 2 s on, to tell the two apart;
+        // the PCRs that go out, 90 kHz, and whether each is marked.
+        async fn round(rig: &mut Rig, i: u32, own: bool, fed: bool) -> Vec<(u32, bool)> {
+            for (input, pcr_pid, base) in [("a", 0x1FE, 1_000_000), ("b", 0x1FD, 2_000_000)] {
+                if own {
+                    let _ = rig.bus.sender_for(input, 0x100, 0).send(es_pcr_at(0x100, 0x1B, base + i * 1_800));
+                }
+                if fed {
+                    let fed = es_pcr_at(pcr_pid, 0, base + 180_000 + i * 1_800);
+                    let _ = rig.bus.sender_for(input, pcr_pid, 0).send(fed);
+                }
+            }
+            let wire = rig.wire(Duration::from_millis(20)).await;
+            wire.into_iter()
+                .filter(|(pid, _)| *pid == 0x200)
+                .filter_map(|(_, p)| Some(((extract_pcr(&p)? / 300) as u32, marked(&p))))
+                .collect()
+        }
+        let from = |base: u32| move |(pcr, _): &(u32, bool)| (base..base + 90_000).contains(pcr);
+        let rising = |pcrs: &[(u32, bool)]| pcrs.windows(2).all(|w| w[0].0 < w[1].0);
+        round(&mut rig, 0, true, false).await;
+
+        let mut out = Vec::new();
+        for i in 1..=10 {
+            out.extend(round(&mut rig, i, true, true).await);
+        }
+        assert!(out.len() >= 5 && out.iter().all(from(1_000_000)), "a's own alone: {out:?}");
+        assert!(rising(&out));
+
+        rig.take("b", None).await;
+        until("the cut", || rig.plays(&["b"])).await;
+        let mut out = Vec::new();
+        for i in 11..=20 {
+            out.extend(round(&mut rig, i, true, true).await);
+        }
+        assert!(out.len() >= 5 && out.iter().all(from(2_000_000)), "b's own alone: {out:?}");
+        assert!(out[0].1 && !out[1..].iter().any(|p| p.1), "a new clock");
+        assert!(rising(&out));
+
+        // The slot's own stop: the PID the PMT names takes over.
+        let mut out = Vec::new();
+        for i in 21..=40 {
+            out.extend(round(&mut rig, i, false, true).await);
+        }
+        assert!(out.len() >= 5 && out.iter().all(from(2_180_000)), "b's PCR PID: {out:?}");
+        assert!(rising(&out));
+    }
+
+    /// A PCR feed's fan-in hands the assembler the packets that carry a PCR
+    /// and no others: where the input has its PCR on a video the program does
+    /// not carry, the video does not cross the queue the slots share. On a
+    /// stalled assembler the fan-in takes all of it, where a queue's depth
+    /// stopped it, and the PCR goes out once the assembler runs again.
+    #[tokio::test]
+    async fn a_pcr_feed_queues_its_pcrs_alone() {
+        let catalogs =
+            HashMap::from([("a".to_string(), pcr_catalogue(&[(Some(0x100), &[0x100, 0x101])]))]);
+        let plan = one_program(vec![slot("a", 0x101, 0x201, 0x0F)]);
+        let mut rig = Rig::start_with(plan, None, catalogs).await;
+        until("the feed", || rig.bus.sender_for("a", 0x100, 0).receiver_count() == 1).await;
+        let stall = rig.stall().await;
+        for pts in 0..2 * FANIN_DEPTH as u64 {
+            rig.send("a", es_pes(0x100, 0x1B, 90_000 + pts));
+        }
+        rig.send("a", es_pcr_at(0x100, 0x1B, 900_000));
+        until("the feed's fan-in to take it all", || rig.untaken("a", 0x100) == 0).await;
+        while rig.out.try_recv().is_ok() {}
+        drop(stall);
+        let wire = rig.wire(Duration::from_millis(300)).await;
+        let pcrs: Vec<_> = wire.iter().filter_map(|(pid, p)| extract_pcr(p).map(|pcr| (*pid, pcr))).collect();
+        assert_eq!(pcrs, [(0x201, 900_000 * 300)]);
+    }
+
+    /// The clock rewriter of the assembled output says it has fallen back to
+    /// the source clock, as an input's does, and for the flow, whose output it
+    /// rewrites: before, it said so to the log alone.
+    #[tokio::test]
+    async fn the_assembled_outputs_clock_rewriter_reports_to_the_flow() {
+        use crate::engine::av_sync_mux::AvSyncPacer;
+        use crate::engine::master_clock::MasterClockHandle;
+        let plan = one_program(vec![slot("a", 0x100, 0x200, 0x1B), slot("a", 0x101, 0x201, 0x0F)]);
+        let pacer = Arc::new(AvSyncPacer::new(MasterClockHandle::wallclock()));
+        let mut rig = Rig::start_with(plan, Some(pacer), Default::default()).await;
+        // 2.4 s of PES time, no PCR.
+        for i in 0..60 {
+            rig.send("a", es_pes(0x101, 0x0F, 90_000 + 3_600 * i));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        let event = loop {
+            let event = tokio::time::timeout_at(end.into(), rig.events.recv())
+                .await
+                .expect("the rewriter's event")
+                .expect("events");
+            if event.details.as_ref().is_some_and(|d| d["error_code"] == "clock_rewrite_no_pcr") {
+                break event;
+            }
+        };
+        assert_eq!((event.flow_id.as_deref(), event.input_id.as_deref()), (Some("f1"), None));
+        assert_eq!(event.details.unwrap()["pcr_pids"], serde_json::json!([0x200]));
     }
 
     /// A swap that leaves a program waiting where a Take put it leaves it to

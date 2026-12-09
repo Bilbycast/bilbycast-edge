@@ -363,17 +363,132 @@ pub struct FlowRuntime {
     /// because the unregister has to happen synchronously, before the
     /// per-input cancel tokens fire and the broadcast::Senders drop.
     pub registered_input_ids: std::sync::Mutex<Vec<String>>,
-    /// PES Switch Phase 2.1c Stage 3: shim tasks that hold
-    /// [`crate::engine::manager::DemuxerHandle`]s for inputs this
-    /// flow's assembly references but does NOT own in `flow.input_ids`
-    /// (cross-flow ES routing). One shim per foreign input — each
-    /// task simply waits on the flow's cancel token, then drops its
-    /// `DemuxerHandle` so the FlowManager's refcounted demuxer
-    /// registry decrements. When the LAST flow referencing a foreign
-    /// input drops its handle, the shared demuxer task is cancelled.
-    /// Empty for non-assembled flows and for flows whose assembly
-    /// only references their own inputs.
-    pub foreign_demuxer_shims: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// The demuxers this flow holds for inputs its assembly reads but does
+    /// not own (cross-flow ES routing), by input id ([`ForeignDemuxer`]).
+    /// Taken at start and by every plan swap for each input the plan reads
+    /// that is not the flow's own and not held already, before the plan
+    /// reaches the assembler; released by the swap that puts a plan reading
+    /// it no longer on air, and by the flow's stop. When the LAST holder of
+    /// an input's demuxer lets it go, the shared demuxer task is cancelled.
+    /// Empty for non-assembled flows and for flows whose assembly only
+    /// reads their own inputs.
+    pub foreign_demuxers: tokio::sync::Mutex<HashMap<String, ForeignDemuxer>>,
+}
+
+/// A demuxer a flow holds for an input its assembly reads and another flow
+/// owns: a shim task holding the input's
+/// [`crate::engine::manager::DemuxerHandle`] until `release` fires — the
+/// flow's cancel (it is a child of the flow's token), or a plan swap that
+/// no longer reads the input ([`Self::release`]). A token rather than the
+/// handle itself, so a swap racing the flow's stop cannot keep one: a shim
+/// taken after the cancel lets its handle go at once.
+pub struct ForeignDemuxer {
+    pub(crate) release: CancellationToken,
+    pub(crate) shim: JoinHandle<()>,
+    /// [`crate::engine::manager::DemuxerHandle::stopped`] of the handle the
+    /// shim holds.
+    pub(crate) stopped: CancellationToken,
+}
+
+impl ForeignDemuxer {
+    /// Let the demuxer go, and wait (1 s at most) for the shim to have
+    /// dropped its handle.
+    async fn release(self) {
+        self.release.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.shim).await;
+    }
+}
+
+/// The inputs `plan` reads: each slot's source, its Switch legs, and the two
+/// legs behind a Hitless slot, whose own `source` is its merger's bus key,
+/// which no input publishes.
+fn plan_input_ids(plan: &AssemblyPlan) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for slot in plan.programs.iter().flat_map(|p| &p.slots) {
+        match (&slot.hitless_legs, &slot.switch_legs) {
+            (Some(legs), _) => {
+                ids.insert(legs.primary.clone());
+                ids.insert(legs.backup.clone());
+            }
+            (None, Some(legs)) => ids.extend(legs.iter().map(|(id, _)| id.clone())),
+            (None, None) => {
+                ids.insert(slot.source.0.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// Hold the node's demuxer of each input in `wanted` not held already, for
+/// a flow whose assembly reads them and whose own inputs they are not: the
+/// demuxer publishes the input's ES onto the bus the assembler's slots read.
+/// An input-host flow runs no demuxer of its own, so without one the slots
+/// on its input stay dark. An input with no publisher on the node (its flow
+/// not running) is skipped and tried again by the next swap. A held demuxer
+/// that has stopped (the input's owning flow stopped or restarted, which
+/// ends it) is let go and the input's taken again, so a swap that still
+/// reads the input brings its slots back.
+fn hold_foreign_demuxers(
+    wanted: &HashSet<String>,
+    held: &mut HashMap<String, ForeignDemuxer>,
+    flow_manager: &Arc<crate::engine::manager::FlowManager>,
+    bus: &Arc<NodeEsBus>,
+    event_sender: &EventSender,
+    flow_id: &str,
+    flow_cancel: &CancellationToken,
+) {
+    for iid in wanted {
+        match held.remove(iid) {
+            Some(live) if !live.stopped.is_cancelled() => {
+                held.insert(iid.clone(), live);
+                continue;
+            }
+            Some(stopped) => stopped.release.cancel(),
+            None => {}
+        }
+        // The `spawn_fn` only fires on the first reference node-wide; a
+        // later one reuses the running task. When this flow is the first
+        // (an input-host flow owns the input and runs no demuxer), the
+        // demuxer counts into a stub: the owning flow's counters are not
+        // this flow's to feed.
+        let foreign_id = iid.clone();
+        let bus = Arc::clone(bus);
+        let events = event_sender.clone();
+        let demuxer_flow_id = flow_id.to_string();
+        let stub_counters = Arc::new(crate::stats::collector::PerInputCounters::new(
+            "foreign".to_string(),
+            crate::stats::collector::InputConfigMeta {
+                mode: None,
+                local_addr: None,
+                remote_addr: None,
+                listen_addr: None,
+                bind_addr: None,
+                rtsp_url: None,
+                whep_url: None,
+            },
+        ));
+        let Some(handle) = flow_manager.acquire_demuxer(iid, move |rx, cancel| {
+            Some(spawn_ts_es_demuxer_consumer(
+                foreign_id,
+                rx,
+                bus,
+                cancel,
+                stub_counters,
+                events,
+                demuxer_flow_id,
+            ))
+        }) else {
+            continue;
+        };
+        let release = flow_cancel.child_token();
+        let until = release.clone();
+        let stopped = handle.stopped();
+        let shim = tokio::spawn(async move {
+            let _handle = handle;
+            until.cancelled().await;
+        });
+        held.insert(iid.clone(), ForeignDemuxer { release, shim, stopped });
+    }
 }
 
 /// Runtime state for a single input within a flow.
@@ -993,112 +1108,26 @@ impl FlowRuntime {
         // `finalize_spts_assembler` and for the assembler's Takes. A slot
         // on another flow's input is not judged: its clock is not here.
         let input_clocks = input_clocks(&config.inputs);
-        // PES Switch Phase 2.1c Stage 3: enable cross-flow ES routing.
-        // The assembly plan may reference inputs that are NOT in
-        // `flow.input_ids` — owned by sibling flows on the node.
-        // For each such foreign input, acquire a refcounted handle on
-        // the shared `TsEsDemuxer` so the demuxer stays alive while
-        // this flow holds the reference; spawn a shim task that
-        // releases the handle on flow cancel. Pid slots subscribe to
-        // the resulting `(input_id, source_pid)` bus channels just like
-        // own-flow slots. Essence resolution for foreign inputs still
-        // requires the foreign flow's PSI catalogue, which today's
-        // catalogue lookup (flow-scoped `per_input_counters`) doesn't
-        // surface — foreign-input Essence slots therefore fail with
-        // `pid_bus_essence_no_catalogue`. Operators should use
-        // explicit Pid slots for cross-flow refs until catalogue
-        // sharing lands as a follow-up.
-        let mut foreign_demuxer_shims: Vec<JoinHandle<()>> = Vec::new();
-        if let Some(build) = spts_build.as_ref() {
-            let own_input_ids: std::collections::HashSet<String> = config
-                .inputs
-                .iter()
-                .map(|d| d.id.clone())
-                .collect();
-            let mut foreign_seen: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            for program in &build.plan.programs {
-                for slot in &program.slots {
-                    let candidates: Vec<&str> = match &slot.switch_legs {
-                        Some(legs) => legs.iter().map(|(iid, _)| iid.as_str()).collect(),
-                        None => vec![slot.source.0.as_str()],
-                    };
-                    for iid in candidates {
-                        if own_input_ids.contains(iid) || foreign_seen.contains(iid) {
-                            continue;
-                        }
-                        foreign_seen.insert(iid.to_string());
-                        // Acquire a refcounted demuxer handle. The
-                        // `spawn_fn` only fires on first reference
-                        // node-wide; subsequent calls reuse the
-                        // running task. If the foreign input isn't
-                        // running on this node (publisher absent), the
-                        // acquire returns `None` and the shim is a
-                        // no-op — the slot will have no upstream data
-                        // until the owning flow comes online.
-                        let bus_for_demuxer = es_bus.as_ref().map(Arc::clone).unwrap_or_else(|| {
-                            // Unreachable: spts_build => es_bus is Some.
-                            // Defensive Arc clone so the closure stays
-                            // self-contained.
-                            Arc::clone(&node_es_bus)
-                        });
-                        // Foreign demuxer publishes onto the same node
-                        // bus; the slot's bus subscriber sees its
-                        // packets identically to own-input slots.
-                        // Per-input counters for cross-flow demuxer
-                        // are attributed to a synthetic node-level
-                        // accumulator since this flow doesn't own
-                        // PerInputCounters for foreign inputs. The
-                        // owning flow's demuxer still updates its
-                        // counters (because the demuxer was first
-                        // spawned by that flow); subsequent acquire
-                        // calls reuse the running task, so the
-                        // spawn_fn closure here is normally never
-                        // invoked — it's only the first-acquire path.
-                        // For the rare edge case where THIS flow is
-                        // the first to reference the foreign input
-                        // (e.g. owner flow hasn't yet completed
-                        // start), we provide a stub counters arc so
-                        // the demuxer can start without panicking.
-                        let foreign_id = iid.to_string();
-                        let stub_counters = std::sync::Arc::new(
-                            crate::stats::collector::PerInputCounters::new(
-                                "foreign".to_string(),
-                                crate::stats::collector::InputConfigMeta {
-                                    mode: None,
-                                    local_addr: None,
-                                    remote_addr: None,
-                                    listen_addr: None,
-                                    bind_addr: None,
-                                    rtsp_url: None,
-                                    whep_url: None,
-                                },
-                            ),
-                        );
-                        let demuxer_events = event_sender.clone();
-                        let demuxer_flow_id = config.config.id.clone();
-                        let demuxer_handle = flow_manager.acquire_demuxer(
-                            iid,
-                            move |rx, cancel| {
-                                Some(spawn_ts_es_demuxer_consumer(
-                                    foreign_id,
-                                    rx,
-                                    bus_for_demuxer,
-                                    cancel,
-                                    stub_counters,
-                                    demuxer_events,
-                                    demuxer_flow_id,
-                                ))
-                            },
-                        );
-                        let cancel = cancel_token.child_token();
-                        foreign_demuxer_shims.push(tokio::spawn(async move {
-                            let _demuxer_handle = demuxer_handle;
-                            cancel.cancelled().await;
-                        }));
-                    }
-                }
+        // Cross-flow ES routing: the plan may read inputs owned by sibling
+        // flows on the node. Hold the shared demuxer of each, so its ES
+        // reach the bus the slots read while this flow reads them
+        // ([`hold_foreign_demuxers`]); a plan swap does the same for the
+        // inputs it brings.
+        let mut foreign_demuxers: HashMap<String, ForeignDemuxer> = HashMap::new();
+        if let (Some(build), Some(bus)) = (spts_build.as_ref(), es_bus.as_ref()) {
+            let mut wanted = plan_input_ids(&build.plan);
+            for own in &config.inputs {
+                wanted.remove(&own.id);
             }
+            hold_foreign_demuxers(
+                &wanted,
+                &mut foreign_demuxers,
+                &flow_manager,
+                bus,
+                &event_sender,
+                &config.config.id,
+                &cancel_token,
+            );
         }
 
         let (pid_bus_assembler_handle, hitless_mergers) = match (spts_build, &es_bus) {
@@ -1687,7 +1716,7 @@ impl FlowRuntime {
             master_clock,
             flow_manager_weak: Arc::downgrade(&flow_manager),
             registered_input_ids: std::sync::Mutex::new(registered_input_ids),
-            foreign_demuxer_shims: tokio::sync::Mutex::new(foreign_demuxer_shims),
+            foreign_demuxers: tokio::sync::Mutex::new(foreign_demuxers),
         })
     }
 
@@ -2053,6 +2082,28 @@ impl FlowRuntime {
             reserve_plan_slot(&handle.plan_tx, flow_id, &self.event_sender, ASSEMBLER_ACK_TIMEOUT)
                 .await?;
 
+        // The demuxers of the inputs the new plan reads that other flows
+        // own, held before the plan reaches the assembler, so its fan-ins
+        // find ES on the bus: an input-host flow runs no demuxer of its own,
+        // and the slots of a plan swapped onto its input stayed dark.
+        // Nothing past the queue slot refuses the swap, so a refused swap
+        // has taken none.
+        let mut wanted = plan_input_ids(&build.plan);
+        for own in self.live_inputs.read().await.iter() {
+            wanted.remove(&own.id);
+        }
+        if let Some(flow_manager) = self.flow_manager_weak.upgrade() {
+            hold_foreign_demuxers(
+                &wanted,
+                &mut *self.foreign_demuxers.lock().await,
+                &flow_manager,
+                &bus,
+                &self.event_sender,
+                flow_id,
+                &self.cancel_token,
+            );
+        }
+
         // The mergers behind the new plan's Hitless slots. Their lock is held
         // for the whole swap, so the assembler runs the plan they were set
         // for and `current_assembly` names it.
@@ -2134,6 +2185,20 @@ impl FlowRuntime {
                 for output in retired {
                     self.stats.per_es_stats.remove(output.key());
                     output.release(&bus).await;
+                }
+                // And the demuxers of the other flows' inputs the plan no
+                // longer reads. An unconfirmed swap keeps them, since the
+                // stalled assembler runs the plan before until it takes this
+                // one; the next swap or the stop lets them go.
+                let unread: Vec<ForeignDemuxer> = self
+                    .foreign_demuxers
+                    .lock()
+                    .await
+                    .extract_if(|id, _| !wanted.contains(id))
+                    .map(|(_, held)| held)
+                    .collect();
+                for held in unread {
+                    held.release().await;
                 }
                 Ok(SwapOutcome::OnAir)
             }
@@ -3612,16 +3677,17 @@ impl FlowRuntime {
                 self.config.config.id, rec.recording_id,
             );
         }
-        // PES Switch Phase 2.1c Stage 3: drain any cross-flow demuxer
-        // shim tasks. Each holds a `DemuxerHandle` whose `Drop` impl
-        // decrements the FlowManager's refcounted demuxer slot; the
-        // task itself exits as soon as the parent cancel fires.
-        let foreign_shims: Vec<JoinHandle<()>> = {
-            let mut guard = self.foreign_demuxer_shims.lock().await;
-            std::mem::take(&mut *guard)
+        // The demuxers held for other flows' inputs: each shim drops its
+        // `DemuxerHandle`, which decrements the FlowManager's refcounted
+        // demuxer slot, as soon as the flow's cancel fires. A swap that
+        // took one after this drain took it on a cancelled token, and its
+        // shim let it go at once.
+        let foreign: Vec<ForeignDemuxer> = {
+            let mut guard = self.foreign_demuxers.lock().await;
+            guard.drain().map(|(_, held)| held).collect()
         };
-        for shim in foreign_shims {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), shim).await;
+        for held in foreign {
+            held.release().await;
         }
     }
 

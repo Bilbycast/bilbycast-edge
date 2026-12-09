@@ -374,7 +374,8 @@ learned after 2 s of source-PCR time (four times TR 101 290's 500 ms
 PSI repetition), the rewriter stops regenerating PCR and passes the
 **source clock** through — PCR and the untouched PES timestamps then
 agree — with DI=1 on the first passed-through PCR, and raises the
-Warning `clock_rewrite_pmt_not_learned` (input-scoped; see
+Warning `clock_rewrite_pmt_not_learned` (input-scoped, flow-scoped from
+a PID-bus flow's assembled output; see
 [`events-and-alarms.md`](events-and-alarms.md)). When a PMT is learned
 later, the anchor is re-established on the next PCR, again with DI=1,
 and regeneration resumes. A stream with parseable PSI never reaches
@@ -444,8 +445,11 @@ steps only, each capped at 1 s) or 2 s of wall time, it gives up waiting:
   as audio-only after 1 s of audio with no video, and only that first second
   is held.) PES then pass with their **source** timestamps, as they would
   with no rewriter at all — there is no regenerated PCR for them to
-  disagree with — and the Warning `clock_rewrite_no_pcr` (input-scoped)
-  says so. The first PCR that does arrive on a PCR PID establishes the
+  disagree with — and the Warning `clock_rewrite_no_pcr` says so
+  (input-scoped; flow-scoped from the rewriter of a PID-bus flow's
+  assembled output, which up to 0.118.0 said so only to the log — there
+  `pid_bus_program_no_pcr` names the program and where its input has the
+  PCR). The first PCR that does arrive on a PCR PID establishes the
   anchor, with DI=1, and regeneration starts from there. Without the bound
   every PES of such a stream was dropped for good and every output of the
   flow went silent.
@@ -1041,8 +1045,14 @@ pass with the master-clock work in.
   `rewrite_pcr_value`, patches the six adaptation-field bytes in place
   (`write_pcr_field_in_packet`), sets DI=1 whenever it re-anchors, and
   injects synthetic PCR_RR carrier packets on sparse-PCR sources — see
-  "PCR discontinuity bridging" above. Source PCR bytes reach the wire
-  untouched under per-input `passthrough_clock: true` or on a `bonded`
+  "PCR discontinuity bridging" above. A PCR on any other PID (a source
+  may carry one on its video PID as well as on the PCR PID its PMT
+  names) passes untouched, on the source clock, while that PID's PES
+  timestamps are regenerated: no receiver reads it, save a PID-bus flow
+  whose PCR slot reads that PID from an input-host flow's input, which
+  then needs `passthrough_clock: true` (configuration guide, "A PCR on a
+  PID of its own goes out with the program"). Source PCR bytes reach the
+  wire untouched under per-input `passthrough_clock: true` or on a `bonded`
   input, where the rewriter is not in the path at all; opting out to keep
   them therefore also opts out of PES PTS/DTS regeneration. That is the
   precondition the `epoch_lock` table below turns on. There is a third,
