@@ -1434,12 +1434,13 @@ async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
 
 /// The fragment's wait for the new source's audio is bounded on the new
 /// source's own video: a switch to a source sending none holds the old
-/// source's last second of audio unpublished while the new source's video
-/// runs on 0.52 s — the segment its first random-access point closes, and
-/// the one its next closes there — and publishes it, whole and once, in the
-/// segment its next closes 1.04 s on. A wait until the new audio came held
-/// the old tail for good, until shed; on an arrival clock it ended wherever
-/// the host had got to.
+/// source's last second of audio unpublished in every segment closed less
+/// than a second into the new source's video — the one its first
+/// random-access point closes, and one closed 0.52 s or 0.96 s in — and
+/// publishes it, whole and once, in the first closed past that second,
+/// 1.04 s or 1.48 s in. A wait until the new audio came held the old tail
+/// for good, until shed; on an arrival clock it ended wherever the host had
+/// got to.
 ///
 /// Not across a generation break: where the new source's random-access
 /// point 0.52 s on brings other parameter sets, the segment it closes is
@@ -1450,22 +1451,31 @@ async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
 #[tokio::test]
 async fn a_switch_to_a_source_without_audio_holds_the_old_tail_for_a_second_of_its_video() {
     use super::param_sets::tests::{h264_pps, h264_sps};
-    for new_sets in [false, true] {
-        let case = if new_sets { "a new generation 0.52 s on" } else { "one generation" };
+    // On half-second segments, B's random-access points after its first
+    // each close one, `close[0]` and `close[1]` pictures into its video;
+    // with `new_sets`, the first of them brings other parameter sets. In one
+    // generation, the two cases pin the second from both sides: a segment
+    // closed 0.96 s in is still held, and one closed 1.04 s in is not.
+    for (case, close, new_sets) in [
+        ("one generation, held 0.96 s", [24u64, 37], false),
+        ("one generation, released 1.04 s", [13, 26], false),
+        ("a new generation 0.52 s on", [13, 26], true),
+    ] {
         let mut out = Direct::new().await;
-        // Half-second segments, so B's random-access points 0.52 s and
-        // 1.04 s into its video each close one.
-        let (at, _, _) = switch_with_audio(&mut out, 0.5, 90, 27, None, |k| match k {
-            0 | 26 => (sky_idr(), true),
-            13 if new_sets => (vec![AUD.to_vec(), h264_sps(0, 0xB2), h264_pps(0, 0xB2), idr_slice()], true),
-            13 => (sky_idr(), true),
-            _ => (p(), false),
+        let (at, _, _) = switch_with_audio(&mut out, 0.5, 90, close[1] + 1, None, |k| {
+            if k == close[0] && new_sets {
+                (vec![AUD.to_vec(), h264_sps(0, 0xB2), h264_pps(0, 0xB2), idr_slice()], true)
+            } else if k == 0 || close.contains(&k) {
+                (sky_idr(), true)
+            } else {
+                (p(), false)
+            }
         })
         .await;
         let segs = published_runs(&out.origin);
-        assert_eq!(segs.len(), 4, "{case}: A's GOP, A's cut at B's IDR, B's cut at 0.52 s and at 1.04 s");
-        assert_eq!(video_sources(&segs[2]).len(), 13);
-        assert_eq!(video_sources(&segs[3]).len(), 13);
+        assert_eq!(segs.len(), 4, "{case}: A's GOP, A's cut at B's IDR, B's two cuts");
+        assert_eq!(video_sources(&segs[2]).len() as u64, close[0], "{case}");
+        assert_eq!(video_sources(&segs[3]).len() as u64, close[1] - close[0], "{case}");
         assert_eq!(out.state.video_seg.as_ref().unwrap().generation(), if new_sets { 2 } else { 0 }, "{case}");
         let hold = ts_48k(at - 90_000);
         let end = |frames: &[(u64, u32, u8, u32)]| frames.last().map(|f| f.0 + u64::from(f.1));
@@ -1477,8 +1487,9 @@ async fn a_switch_to_a_source_without_audio_holds_the_old_tail_for_a_second_of_i
             assert_eq!(last(&segs[2]), a_last, "{case}: released to A's last frame where the generation ends");
             assert_eq!(audio_frames(&segs[3]), [], "{case}: none of it in the new generation");
         } else {
-            assert_eq!(audio_frames(&segs[2]), [], "{case}: still held 0.52 s into B's video");
-            assert_eq!(last(&segs[3]), a_last, "{case}: released 1.04 s in, to A's last frame");
+            let secs = |k: u64| (k * PIC_90K) as f64 / 90_000.0;
+            assert_eq!(audio_frames(&segs[2]), [], "{case}: still held {} s into B's video", secs(close[0]));
+            assert_eq!(last(&segs[3]), a_last, "{case}: released {} s in, to A's last frame", secs(close[1]));
         }
 
         let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
