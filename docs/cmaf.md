@@ -582,11 +582,25 @@ the rule, and the new source's audio wins over the old one's tail:
   an overlap of under a frame, as any frame after a fragment can make. No
   player reads either as a discontinuity. So a switch just after a segment
   closed loses the part of the new source's head that overlaps the
-  published audio, no more. Nothing holds the old source's tail back for
-  the new audio before its first frame has come, so a segment the new
-  source's video closes in that time — at a random-access point demuxed
-  ahead of its first audio, whose boundary can lie past the whole tail — has
-  the same effect.
+  published audio, no more.
+- **A segment closing before the new audio comes leaves it room.** The new
+  source's first random-access point can be demuxed ahead of its first
+  audio frame, and its picture can lead its audio by more than the old
+  source's did, so a segment closed there has a boundary past the old
+  audio's whole tail. Until the new source's audio has reached the track,
+  for a second of arrival at most (`SWITCH_AUDIO_WAIT`), a fragment stops
+  short of the second behind where the audio was at the switch — the frame
+  that second begins in — which is as far back as the new audio can land;
+  the next fragment carries the rest. Taken whole, the fragment published
+  the tail and the new audio was dropped up to its end. A source that sends
+  no audio within the second is taken to have none, and the fragment after
+  that publishes the tail; the new audio is then joined at the published
+  end, as above. Silence `silent_fallback` lays meanwhile is not the new
+  source's audio and keeps the fragment short; the trim takes it with the
+  old tail. Such a fragment's audio can end a second or more before its
+  video, or be absent where the audio published already reached into that
+  second (a fragment with no audio run, as at an output's start); the next
+  fragment's audio carries on from where it ended.
 - **`audio_encode`.** The re-encoder is told of the switch
   (`AudioReencoder::note_switch`) and re-anchors on new audio behind its
   input instead of holding it back
@@ -615,7 +629,11 @@ the rule, and the new source's audio wins over the old one's tail:
   frame the partner lands in, which the next fragment carries, so the trim
   can still cut there. A second switch before that partner is out waits for its own:
   the first partner, run out of the encoder by the second re-anchor, trims
-  in, but neither ends that wait nor settles the switch.
+  in, but neither ends that wait nor settles the switch — also where the
+  second partner comes out of the encoder with it, in one batch, as it does
+  for a source whose PES carries several frames (MP2, AC-3, E-AC-3): the
+  switch settles once the batch is in, so the second partner, later in it,
+  still trims.
   A switch that also changes the source rate rebuilds the encoder (`encode::Splice`),
   and that junction gives way the same way: the retired encoder's run-out
   goes out whole and the new encoder's partner at its own stamp, where the

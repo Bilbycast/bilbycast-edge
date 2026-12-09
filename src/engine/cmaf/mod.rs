@@ -967,7 +967,22 @@ struct AudioSwitchArm {
     /// audio dropped for landing behind what was already published (90 kHz).
     trimmed_90k: u64,
     dropped_90k: u64,
+    /// When the switch came, on the intake's arrival clock, and whether the
+    /// new source's audio has reached the track since: until it has, for
+    /// [`SWITCH_AUDIO_WAIT`] at most, a fragment leaves the second the new
+    /// audio can land in unpublished (`take_fragment_audio`).
+    armed_at: std::time::Instant,
+    heard: bool,
 }
+
+/// How long after a switch, on the intake's arrival clock, a fragment waits
+/// for the new source's first audio before it publishes the old source's
+/// audio the new audio could have trimmed: the second the timeline keeps on
+/// one offset (`timeline::OWN_WINDOW_90K`). A new source's first audio comes
+/// within a PES interval of its first packet — one every 0.14 s on a
+/// broadcast mux, 0.17–0.26 s on an ffmpeg-muxed file (edge#212's sources);
+/// one that has sent none in a second is taken to have none.
+const SWITCH_AUDIO_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What input switches have done to an output's audio since it started
 /// (`buffer_audio_frames`), 90 kHz — internal, for the switch log line and
@@ -2360,7 +2375,7 @@ fn handle_other_audio_frame(
             config.id, stream_type, sample_rate, ch,
         );
     }
-    buffer_audio_frames(state, config, frames_to_buffer);
+    buffer_source_audio(state, config, frames_to_buffer);
 }
 
 #[cfg(not(feature = "media-codecs"))]
@@ -2966,6 +2981,25 @@ async fn push_video_sample(
     }
 }
 
+/// [`buffer_audio_frames`] for what the source's own audio handed on:
+/// passed through, or re-encoded (the frames a re-encoder hands back for a
+/// source frame, never its `silent_fallback` silence). Frames at all after a
+/// switch are the new source's audio reaching the track, which a fragment
+/// no longer waits for ([`AudioSwitchArm::heard`]): it has landed behind
+/// (and settles the switch), or ahead, where nothing is trimmed; or a
+/// re-encoder's re-anchor on it has run the old timeline out, and a
+/// fragment waits for that re-anchor's partner instead
+/// (`AudioReencoder::partner_pending_from`). A source frame a re-encoder
+/// holds back or is still priming on hands back none.
+fn buffer_source_audio(state: &mut CmafState, config: &CmafOutputConfig, frames: Vec<(Vec<u8>, u64)>) {
+    if !frames.is_empty()
+        && let Some(arm) = state.audio_switch.as_mut()
+    {
+        arm.heard = true;
+    }
+    buffer_audio_frames(state, config, frames);
+}
+
 /// Buffer AAC frames for the muxed fragment, reporting any the segmenter had
 /// to shed.
 ///
@@ -3021,7 +3055,7 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
         return;
     };
     let mut shed_90k = 0u64;
-    let mut ended = None;
+    let mut landed_any = false;
     let mut forward_past = false;
     for (data, pts) in frames {
         // Audio at or before what is already buffered — a source coming
@@ -3079,9 +3113,7 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             shed_90k += dropped.duration_90k;
         }
         if landed {
-            if !partner_pending {
-                ended = state.audio_switch.take();
-            }
+            landed_any = true;
         } else if state
             .audio_switch
             .is_some_and(|a| timeline::circ(pts, a.at_90k) >= timeline::OWN_WINDOW_90K)
@@ -3096,14 +3128,17 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     // yet to hand back its overlap partner: the run-out it put out first can
     // be what crosses the second — over silence laid since the switch — and
     // settled there the partner, behind it, was dropped as an overlap. Nor
-    // does a landing settle it then: what lands is an earlier re-anchor's
-    // partner and audio, run out of the encoder by a second switch's
-    // re-anchor, which still waits for its own partner; settled there, that
-    // partner was dropped as an overlap.
-    if forward_past && ended.is_none() && !partner_pending {
-        ended = state.audio_switch.take();
-    }
-    if let Some(arm) = ended {
+    // does a landing settle it before then: what lands can be an earlier
+    // re-anchor's partner and audio, run out of the encoder by a second
+    // switch's re-anchor, which still waits for its own partner — in a later
+    // batch, or later in this one, where a PES carries several frames
+    // (`handle_other_audio_frame`) and the second partner comes out of the
+    // encoder with them; settled at the first landing, that partner was
+    // dropped as an overlap.
+    if (landed_any || forward_past)
+        && !partner_pending
+        && let Some(arm) = state.audio_switch.take()
+    {
         end_audio_switch(state, arm, &config.id);
     }
     if shed_90k > 0 {
@@ -3134,16 +3169,20 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
 /// buffered there is nothing to trim, and a re-anchor behind would have its
 /// overlap partner dropped. Nothing else arms it, so a stray stamp or a
 /// loop's overlap is still dropped. A second switch before the first
-/// settles re-arms from what is buffered then.
+/// settles re-arms from what is buffered then. Until the new audio comes, a
+/// fragment leaves it room to land (`take_fragment_audio`).
 fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
     if let Some(arm) = state.audio_switch.take() {
         end_audio_switch(state, arm, output_id);
     }
+    let armed_at = state.arrival_instant();
     state.audio_switch = state.last_audio_buffered_90k.map(|at_90k| AudioSwitchArm {
         at_90k,
         behind_90k: None,
         trimmed_90k: 0,
         dropped_90k: 0,
+        armed_at,
+        heard: false,
     });
     if let (Some(arm), Some(reenc)) = (state.audio_switch, state.audio_reencoder.as_mut()) {
         reenc.note_switch(arm.at_90k, state.audio_seg.as_ref().and_then(AudioSegmenter::published_end_90k));
@@ -3299,7 +3338,7 @@ fn handle_audio_frame(
         vec![(data.to_vec(), pts)]
     };
 
-    buffer_audio_frames(state, config, frames_to_buffer);
+    buffer_source_audio(state, config, frames_to_buffer);
 }
 
 /// A passed-through AAC source whose configuration (rate, channels, object
@@ -3441,16 +3480,33 @@ fn build_muxed_segment_for_seq(
 /// comes one source frame later or two, in another call; a fragment taken
 /// in between published the audio the partner was to trim, the trim was
 /// refused and the partner dropped, and the new audio after it decoded
-/// garbled. Then tell the re-encoder where the published audio ends, which
-/// an unsettled switch re-anchors no further back than.
+/// garbled.
+///
+/// And just after an input switch, until the new source's audio has reached
+/// the track ([`AudioSwitchArm::heard`]) or [`SWITCH_AUDIO_WAIT`] of arrival
+/// has passed, short of the second behind where the audio was at the switch
+/// — where the new audio can land, and trims the old audio from
+/// ([`buffer_audio_frames`]). A segment the new source's video closes first
+/// — its first random-access point, whose picture can lead its audio by more
+/// than the old source's did, so the boundary lies past the old audio's
+/// whole tail — published that tail, and the new audio, behind it, was
+/// dropped up to its end.
+///
+/// Then tell the re-encoder where the published audio ends, which an
+/// unsettled switch re-anchors no further back than.
 fn take_fragment_audio(state: &mut CmafState, boundary_ts: u64) -> Option<(u64, u64, Vec<Sample>)> {
+    let now = state.arrival_instant();
+    let partner = state.audio_reencoder.as_ref().and_then(AudioReencoder::partner_pending_from);
+    let switch = state
+        .audio_switch
+        .filter(|a| !a.heard && now.saturating_duration_since(a.armed_at) < SWITCH_AUDIO_WAIT)
+        .map(|a| a.at_90k.wrapping_sub(timeline::OWN_WINDOW_90K.unsigned_abs()) & ((1 << 33) - 1));
     let seg = state.audio_seg.as_mut()?;
-    let boundary = state
-        .audio_reencoder
-        .as_ref()
-        .and_then(AudioReencoder::partner_pending_from)
-        .and_then(|from| seg.hold_from(from))
-        .map_or(boundary_ts, |hold| hold.min(boundary_ts));
+    let boundary = [partner, switch]
+        .into_iter()
+        .flatten()
+        .filter_map(|from| seg.hold_from(from))
+        .fold(boundary_ts, u64::min);
     let taken = seg.take_pending_samples(boundary);
     if let Some(reenc) = state.audio_reencoder.as_mut() {
         reenc.note_published(seg.published_end_90k());
