@@ -882,6 +882,14 @@ pub struct VideoReencoder {
     held_sets: super::param_sets::ParamSetCollector,
     /// The leading pictures of the random-access point the wait ended on.
     leading: super::random_access::LeadingPictures,
+    /// The source PTS (90 kHz) of the last picture fed to the encoder, which
+    /// the next must present after ([`Self::encode_decoded`]).
+    last_fed_pts: Option<u64>,
+    /// Decoded pictures dropped for stepping back since one was last fed;
+    /// seams met, and when the last was logged.
+    stepped_back: u32,
+    seams: u64,
+    seam_logged: Option<std::time::Instant>,
 }
 
 /// A [`VideoReencoder`]'s wait for a random-access point after an input
@@ -1028,6 +1036,10 @@ impl VideoReencoder {
             switch_wait_limit: super::random_access::threshold(segment_secs.unwrap_or(0.0)),
             held_sets: Default::default(),
             leading: Default::default(),
+            last_fed_pts: None,
+            stepped_back: 0,
+            seams: 0,
+            seam_logged: None,
         })
     }
 
@@ -1286,6 +1298,24 @@ impl VideoReencoder {
     }
 
     /// One decoded picture through the rate lock and the encoder.
+    ///
+    /// A picture presenting at or before the last one fed, by less than
+    /// `segmenter::REORDER_SLACK_90K` on the 33-bit clock, is dropped here:
+    /// the source stepped back at a seam — an input switch to a source whose
+    /// video lead is shorter, a splice or loop stepping back — within the
+    /// output timeline's own window, which keeps it (edge#212). The encoder
+    /// codes pictures in the order they come and its samples carry no
+    /// composition offset, so a picture stepping back reached the segmenter
+    /// as a sample stepping back, held one tick past the last: 1-tick
+    /// samples, presentation stepping back. The rendition shows the outgoing
+    /// source up to its newest picture, then the new source from past it,
+    /// where a passthrough rendition of the flow takes the new source from
+    /// its random-access point (`VideoSegmenter::push`); nothing is
+    /// re-stamped, so the audio and the other renditions stay where the
+    /// output timeline put them. A clip export (`replay::export_mp4`) of a
+    /// recording across such a seam drops them too, where the picture before
+    /// them was cut to a sample of one tick and they presented behind it.
+    /// The stamper still sees every decoded picture, so its count is right.
     fn encode_decoded(
         &mut self,
         decoded: &video_engine::DecodedFrame,
@@ -1297,6 +1327,13 @@ impl VideoReencoder {
         if !admitted {
             return Ok(());
         }
+        if let (Some(pts), Some(last)) = (src_pts, self.last_fed_pts)
+            && (last.wrapping_sub(pts) & PTS_MASK_33B) < super::segmenter::REORDER_SLACK_90K
+        {
+            self.stepped_back = self.stepped_back.saturating_add(1);
+            return Ok(());
+        }
+        self.note_seam_end(src_pts);
         if let Some(segment_secs) = self.segment_secs
             && !self.pipeline.is_open()
         {
@@ -1328,6 +1365,9 @@ impl VideoReencoder {
                 bail!("VideoEncoder encode_frame failed: {e}");
             }
         };
+        if src_pts.is_some() {
+            self.last_fed_pts = src_pts;
+        }
         if let Some(why) = self.pipeline.take_interlace_notice()
             && let (Some(events), Some(source)) = (self.events.as_ref(), self.source_codec)
         {
@@ -1356,6 +1396,31 @@ impl VideoReencoder {
             self.push_encoded(frame, out);
         }
         Ok(())
+    }
+
+    /// A picture presenting at `pts` goes to the encoder: if the pictures
+    /// before it were dropped for stepping back, the seam they made is
+    /// logged — the first, then at most one a minute with the running count,
+    /// as the passthrough segmenter's seams are.
+    fn note_seam_end(&mut self, pts: Option<u64>) {
+        let dropped = std::mem::take(&mut self.stepped_back);
+        if dropped == 0 {
+            return;
+        }
+        self.seams += 1;
+        if self.seam_logged.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        self.seam_logged = Some(std::time::Instant::now());
+        tracing::info!(
+            output_id = %self.output_id,
+            dropped,
+            pts,
+            seams = self.seams,
+            "CMAF video re-encode: the source's pictures stepped back behind the last one \
+             encoded; {dropped} decoded pictures were dropped, and the encoder resumes on the \
+             first past it"
+        );
     }
 
     /// Hand an encoded frame back with its picture's source PTS, found by
@@ -2355,6 +2420,35 @@ mod flush_tests {
         let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
         let want: Vec<Option<u64>> = (0..10).chain(11..31).map(|i| Some(i * 3_600)).collect();
         assert_eq!(pts, want);
+    }
+
+    /// A source stepping back at a seam within the output timeline's own
+    /// window — a splice, or a switch to a source whose video lead is
+    /// shorter — sends pictures presenting at or before the last one
+    /// encoded. They are dropped before the encoder, and it resumes on the
+    /// first past it: the rendition presents straight on, never back. They
+    /// used to be encoded in the order they came, and their samples, which
+    /// carry no composition offset, stepped back: held a tick past the last
+    /// by the segmenter, presenting there.
+    #[test]
+    fn a_decoded_picture_stepping_back_never_reaches_the_encoder() {
+        let src = x264_source(0, 100, 25, 0);
+        let mut re = pinned_reencoder();
+        let mut out = Vec::new();
+        for (i, au) in src.iter().enumerate() {
+            let mut nalus = Vec::new();
+            split_annex_b_to_nalus(&au.data, &mut nalus);
+            // From the IDR at 50 on, twelve frames back.
+            let frame = if i < 50 { i as u64 } else { i as u64 - 12 };
+            let pts = Some(frame * 3_600);
+            out.extend(re.encode_frame(&nalus, pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        out.extend(re.flush().unwrap());
+        let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
+        let want: Vec<Option<u64>> = (0..88).map(|i| Some(i * 3_600)).collect();
+        assert_eq!(pts, want, "38 to 49 a second time dropped");
+        assert_eq!(re.stepped_back, 0, "the drop ended at the first picture past it");
+        assert_eq!(re.seams, 1);
     }
 
     /// A new source that sends no random-access point the wait can end on —

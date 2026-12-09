@@ -38,7 +38,9 @@
 //! [`LeadingPictures`] is the rule that drops the leading pictures of the
 //! random-access point a wait for one ended on: after an input switch, the
 //! new source's first (`VideoSegmenter::await_random_access`, and the
-//! `video_encode` re-encoder's own wait).
+//! `video_encode` re-encoder's own wait), and at a seam, the point stepping
+//! back that the passthrough segmenter took or waited past
+//! (`VideoSegmenter::push`).
 
 use std::time::{Duration, Instant};
 
@@ -76,9 +78,12 @@ pub(super) fn threshold(segment_duration_secs: f64) -> Duration {
 /// but presents before the point the new source starts at, among the old
 /// source's last pictures. So once a wait for a random-access point has
 /// ended on one, every picture presenting before it is dropped until the
-/// next random-access point (edge#212). A random-access point taken in the
-/// ordinary run of a stream starts no such rule: what its leading pictures
-/// reference is in the media before it, which was not dropped.
+/// next random-access point (edge#212). So too at a seam, a random-access
+/// point stepping back, whose leading pictures reference, or present among,
+/// the outgoing source's pictures the seam dropped. A random-access point
+/// taken in the ordinary run of a stream starts no such rule: what its
+/// leading pictures reference is in the media before it, which was not
+/// dropped.
 ///
 /// An H.264 leading picture may itself be a reference picture (the middle B
 /// of a B-pyramid), and dropping it leaves a gap in `frame_num`. That is

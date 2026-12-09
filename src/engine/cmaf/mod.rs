@@ -78,8 +78,8 @@ use manifest::{
 };
 use param_sets::ParamSetCollector;
 use segmenter::{
-    AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, SegmentKind,
-    VideoSegmenter,
+    AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, Seam,
+    SeamResolved, SegmentKind, VideoSegmenter, Waited,
 };
 use upload::{ChunkedPutHandle, chunked_put, http_put};
 
@@ -933,6 +933,10 @@ struct CmafState {
     /// Source jumps absorbed by `timeline`, and when the last was logged.
     timeline_jumps: u64,
     timeline_jump_logged: Option<std::time::Instant>,
+    /// Seams the video segmenter met (`segmenter::Seam`), and when the last
+    /// was logged.
+    seams: u64,
+    seam_logged: Option<std::time::Instant>,
     /// An MPEG-2 video source with no `video_encode` has been reported.
     mpeg2_warned: bool,
     /// A decodable non-AAC audio source with no `audio_encode` has been
@@ -1406,6 +1410,8 @@ impl CmafState {
             last_audio_buffered_90k: None,
             timeline_jumps: 0,
             timeline_jump_logged: None,
+            seams: 0,
+            seam_logged: None,
             mpeg2_warned: false,
             audio_needs_encode_warned: false,
             intake_wait: std::time::Duration::ZERO,
@@ -1458,6 +1464,37 @@ impl CmafState {
             }
         }
         mapped.ts
+    }
+
+    /// Log a seam the video segmenter met — the first, then at most one a
+    /// minute with the running count, as [`Self::map_timestamp`] logs a jump.
+    /// A seam is where the source's video stepped back at a random-access
+    /// point, and the new source won (`VideoSegmenter::push`).
+    fn log_seam(&mut self, seam: &Seam, output_id: &str) {
+        self.seams += 1;
+        if self.seam_logged.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        self.seam_logged = Some(std::time::Instant::now());
+        let resolved = match seam.resolved {
+            SeamResolved::Trimmed { pictures } => format!(
+                "the new source wins: {pictures} queued pictures of the outgoing one from there on \
+                 were dropped"
+            ),
+            SeamResolved::Gated => "the overlap reaches video that cannot be taken back (the \
+                open segment's first picture, or one already published): the new source's video \
+                waits for a random-access point past it, the last picture held meanwhile"
+                .to_string(),
+        };
+        tracing::info!(
+            output_id,
+            step_ms = seam.step_90k as f64 / 90.0,
+            pts = seam.pts_90k,
+            dts = seam.dts_90k,
+            last_dts = seam.last_dts_90k,
+            seams = self.seams,
+            "CMAF output: the source's video stepped back at a random-access point; {resolved}"
+        );
     }
 
     /// The `#EXT-X-TARGETDURATION` to publish for `entries`, never below one
@@ -2724,13 +2761,22 @@ async fn push_video_sample(
         .as_mut()
         .map(|s| s.push(&pushed_nalus, pts, composition_offset_90k, pushed_is_keyframe))
         .unwrap_or_default();
-    if let Some(dropped) = outcome.waited_access_units {
-        tracing::info!(
+    if let Some(seam) = outcome.seam {
+        state.log_seam(&seam, &config.id);
+    }
+    match outcome.waited {
+        Some(Waited { access_units, discontinuity: true }) => tracing::info!(
             "CMAF output '{}': the new source's first random-access point after a stream \
-             discontinuity arrived; {dropped} access units before it were dropped, and the \
+             discontinuity arrived; {access_units} access units before it were dropped, and the \
              segment is cut there",
             config.id,
-        );
+        ),
+        Some(Waited { access_units, discontinuity: false }) => tracing::debug!(
+            "CMAF output '{}': a random-access point past the video already published arrived \
+             after a seam; {access_units} access units before it were dropped",
+            config.id,
+        ),
+        None => {}
     }
 
     // ── LL-CMAF chunked streaming path ──────────────────────────────
@@ -3753,9 +3799,10 @@ fn passthrough_track_ready(
 ) -> Option<bool> {
     state.source_params.observe(codec, nalus, is_keyframe);
     // After an input switch the segmenter waits for a random-access point
-    // (`VideoSegmenter::await_random_access`), and one whose parameter sets
-    // have not all arrived since does not end the wait: no decoder could
-    // start on it. It goes in as an ordinary access unit, to be dropped.
+    // (`VideoSegmenter::await_random_access`; a seam can make it wait too),
+    // and one whose parameter sets have not all arrived since does not end
+    // the wait: no decoder could start on it. It goes in as an ordinary
+    // access unit, to be dropped.
     let is_keyframe = is_keyframe
         && (!state.video_seg.as_ref().is_some_and(VideoSegmenter::awaiting_random_access)
             || state.source_params.complete_sets(codec).is_some());

@@ -378,6 +378,19 @@ published until a decoder could start on it:
   frames, as it does at the recovery point itself, whose `frame_num`
   follows nothing the old source sent; nothing presenting at or after a
   recovery point of count 0 references a leading picture.
+- **A random-access point that steps back is a seam, and the new source
+  wins** (see [Decode order](#decode-order)). A switch to a feed whose video
+  lead is shorter than the old one's — by under a second, which the
+  [timeline](#one-media-timeline-whatever-the-source-does) keeps where it is
+  — brings a first random-access point presenting behind the old source's
+  newest picture. The old source's pictures from the first one decoding or
+  presenting at or after it are dropped, the segment is cut at it, and the
+  new source runs from it at its own times. Where that would reach the
+  segment before (the point lies behind the open segment's first picture)
+  or a part already published, the wait goes on instead, for a
+  random-access point past the old source's newest picture, which the old
+  source's last picture is held to. Those pictures used to be held a tick
+  past the old source's last decode time: runs of 1-tick samples.
 - **The wait is watched.** Every access unit dropped still counts towards
   the [wait for a random-access point](#random-access-points), which the
   discontinuity may start again, so a new source with none is reported as
@@ -402,7 +415,10 @@ published until a decoder could start on it:
   stopped for good. The parameter sets held from access units the wait
   dropped go in ahead of the opening one's slices, VPS, SPS then PPS, in
   place of its own copies. The encoder runs on, so its GOP and the segments
-  it feeds are not cut.
+  it feeds are not cut. A decoded picture presenting at or behind the last
+  one encoded — the new source's video lead shorter — is dropped before the
+  encoder, so the rendition runs from the old source's newest picture to the
+  new source's first past it.
 
 A log line, not an event, says how many access units each wait dropped. The
 cost is the new source's pictures up to its first random-access point, as
@@ -563,7 +579,16 @@ past its own window is measured from the return, not from the excursion's
 newest (it used to open another offset one sample later). A synchronised
 step back of *less* than 1 s still passes as before (the video cannot tell
 it from reordering at that sample), and so does a video landing less than
-1 s behind its newest on the offset the audio met a switch on.
+1 s behind its newest on the offset the audio met a switch on. Such a step
+reaches the segmenter as it is: at a random-access point it is a seam, where
+the new source wins (see [Decode order](#decode-order)), and `video_encode`
+drops the decoded pictures behind the last one it encoded. A video step back
+of 1 s or more never reaches the segmenter, since the video takes an offset
+that continues it one step on. That is why, before edge#212, a 25 fps source
+spliced at its IDRs to step back 1 s — the IDR after the splice landing
+0.96 s behind the newest picture — was published as runs of 1-tick samples
+and one stepped back 2 s was not, although the segmenter held a step back of
+up to 3 s: only a composition offset reaches past the timeline's second.
 
 Measured against the rules before this change on 4 346 generated scenarios
 (switches between feeds with different video leads, 0.5–4 s apart or on
@@ -2026,10 +2051,44 @@ PES carried no timestamp is placed one frame after the last decode time,
 presenting as it decodes (it used to be pushed at 0, a sample stepping back to
 the epoch); the frame is learned only from two consecutive stamped decode
 times 5–200 ms apart, never from a picture placed or held, and is 3003 ticks
-until one has been seen. A decode time that steps back within three seconds of
-the last (the offset cap plus a second) — a broken stamp — is held one tick
-past it so no sample ends before it starts; further back is a restart and is
-followed.
+until one has been seen. A step back of less than three seconds (the offset
+cap plus a second), behind the last decode time or the newest presentation
+time, is one of two things; further back is a restart and is followed.
+
+- **At a random-access point it is a seam** (edge#212): an input switch to a
+  source whose video lead is shorter, or a splice or loop stepping back,
+  within the timeline's own window. Pictures of two sources overlap there and
+  only one's can be published: the new source wins. The outgoing source's
+  queued pictures from the first one decoding or presenting at or after the
+  point are dropped — a decode-order tail, so each picture kept keeps its
+  references — the point is taken at its own decode and presentation times,
+  and its leading pictures are dropped, as after an [input
+  switch](#after-an-input-switch). No timestamp moves, so the audio and the
+  other renditions stay where the timeline put them. When the overlap
+  reaches media already released — the open segment's first picture, where
+  the segment before it ends, or on the low-latency path a part already
+  published, whose presentation times count too — nothing queued is
+  dropped: the point is, and every access unit after it until a
+  random-access point past what was queued in decode and presentation time,
+  which the outgoing source's last picture runs up to. A seam cuts no
+  segment of its own (a stream discontinuity's wait still cuts where it
+  ends). Each logs at Info what it did — the first, then at most one a
+  minute with the running count.
+- **On any other picture it is a broken stamp**, held one tick past the last
+  decode time so no sample ends before it starts.
+
+Until edge#212 a random-access point stepping back was held like a broken
+stamp, and every picture after it too until the source's own decode times
+climbed past the last: runs of samples one tick long, as many as the step
+had frames, presentation stepping back, and `non monotonically increasing
+dts` from ffmpeg's muxer reading the published fragments.
+
+`video_encode` drops, ahead of its encoder, a decoded picture presenting at
+or before the last one it encoded by less than those three seconds: the
+encoder codes pictures in the order they come and its samples carry no
+composition offset, so such a picture was a sample stepping back, held a
+tick on. The re-encoded rendition shows the outgoing source up to its newest
+picture and the new source from past it.
 
 Until edge#156 the segmenter took each picture's PTS as its decode time, and a
 reordering source's decode-order PTS stepped back at every B-picture: zero
@@ -2091,6 +2150,22 @@ backward decode steps to none.
   `cmaf_no_random_access` with `segment_open: true` after max(10 s, three
   segments) (see [Random-access points](#random-access-points)), not
   bounded.
+- **A seam costs one source's pictures in the overlap.** Where a
+  random-access point steps back (see [Decode order](#decode-order)),
+  passthrough drops the outgoing source's pictures from the point on, up to
+  the step (under a second), and where that would reach media already
+  published, the new source's video until a random-access point past it — up
+  to a GOP, the outgoing source's last picture held meanwhile. The
+  low-latency path sends each part as it comes, so the overlap reaches a
+  part already sent whenever the step is longer than what has queued since
+  the last part, and a seam there usually costs that wait. On a B-picture
+  source the trim, a decode-order tail, can also take a picture presenting
+  before the point, which a player shows as the picture before it held a
+  frame longer. A `video_encode` rendition resolves the overlap the other
+  way — the outgoing source up to its newest picture, the new source from
+  past it — so a DVR session's passthrough main and all-intra proxy show
+  different pictures across a seam's overlap, on one timeline. A clip export
+  across a seam drops the pictures stepping back as the re-encode does.
 - **A source with several SPS: `avcC` and `@codecs` read the lowest-id
   one.** The `avcC` profile, compatibility and level bytes and the DASH
   `@codecs` string are read from the lowest-id SPS — for `avcC`, what FFmpeg

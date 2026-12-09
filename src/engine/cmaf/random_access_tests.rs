@@ -913,3 +913,96 @@ async fn parameter_sets_sent_ahead_of_the_random_access_point_end_the_wait_on_it
     assert_eq!(duration(&segs[1]), 17 * 3_600, "cut at the IDR after the sets");
     assert_eq!(sources(&segs[2]), [B; 25]);
 }
+
+// ── A random-access point stepping back (edge#212) ─────────────────────
+
+/// No sample of `segs` runs less than a quarter of a frame, and each
+/// segment starts where the one before it ended.
+fn no_tick_samples(segs: &[Fragment]) {
+    for (i, seg) in segs.iter().enumerate() {
+        assert!(seg.samples.iter().all(|(d, _, _)| *d >= 900), "segment {i}: {:?}", durations(seg));
+    }
+    for w in segs.windows(2) {
+        assert_eq!(w[1].base_dts, w[0].base_dts + duration(&w[0]));
+    }
+}
+
+fn durations(seg: &Fragment) -> Vec<u32> {
+    seg.samples.iter().map(|(d, _, _)| *d).collect()
+}
+
+/// `n` access units of `source`, 25 fps from frame `from_frame`, an IDR
+/// carrying its sets every 25 from the first.
+async fn gops(out: &mut Direct, source: u8, from_frame: u64, n: u64) {
+    let idr = from(source, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+    for i in 0..n {
+        let key = i % 25 == 0;
+        let au = if key { idr.clone() } else { from(source, p()) };
+        out.at(false, au, key, BASE + (from_frame + i) * 3_600, None).await;
+    }
+}
+
+/// An input switch to a source whose video lead is shorter: its first IDR
+/// presents six frames behind the old source's newest picture, within the
+/// output timeline's own window, which keeps it where it is. The new source
+/// wins: the old source's pictures from there on are not published, the
+/// segment open at the switch ends at the IDR, and the new source runs from
+/// it at its own times. The IDR and the pictures after it used to be held a
+/// tick past the old source's last decode time until their own climbed past
+/// it — six samples of one tick, the old source's last picture among them.
+#[tokio::test]
+async fn an_input_switch_stepping_back_publishes_the_new_source_from_its_random_access_point() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    gops(&mut out, B, 30, 51).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 4, "A's GOP, A's cut at B's IDR, B's two GOPs");
+    assert_eq!(sources(&segs[1]), [A; 5], "A's frames 25 to 29");
+    assert_eq!(durations(&segs[1]), [3_600; 5]);
+    assert_eq!(segs[2].base_dts, segs[1].base_dts + 5 * 3_600, "B's IDR at its own time");
+    assert_eq!(sources(&segs[2]), [B; 25]);
+    assert_eq!(segs[2].first_flags, 0x0200_0000, "opens on B's IDR");
+    no_tick_samples(&segs);
+}
+
+/// A switch whose first IDR steps back behind the open segment's first
+/// picture: the overlap reaches the segment before it, which cannot be taken
+/// back. The new source's video is not published until a random-access point
+/// past the old source's newest picture, which the old one is held to, and
+/// the segment is cut there.
+#[tokio::test]
+async fn an_input_switch_stepping_back_behind_the_open_segment_waits_for_a_point_past_it() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    gops(&mut out, B, 20, 51).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 3, "A's GOP, A's held to B's IDR at 45, B's GOP");
+    assert_eq!(sources(&segs[1]), [A; 11]);
+    assert_eq!(durations(&segs[1]).last(), Some(&(10 * 3_600)), "frame 35 held to 45");
+    assert_eq!(segs[2].base_dts, segs[0].base_dts + 45 * 3_600, "B's IDR at its own time");
+    assert_eq!(sources(&segs[2]), [B; 25]);
+    no_tick_samples(&segs);
+}
+
+/// A splice with no stream discontinuity — a loop or an edit stepping back at
+/// an IDR, within the output timeline's own window — is a seam too: the
+/// pictures before it that the IDR overlaps are dropped, and the segment
+/// runs on through it — the IDR five frames in, short of the target — to the
+/// next, every sample a frame long.
+#[tokio::test]
+async fn a_splice_stepping_back_at_a_random_access_point_trims_the_outgoing_pictures() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    gops(&mut out, B, 30, 26).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 2);
+    let expected: Vec<u8> = [[A; 5].as_slice(), [B; 25].as_slice()].concat();
+    assert_eq!(sources(&segs[1]), expected, "A's 25 to 29, then B's from 30");
+    assert_eq!(durations(&segs[1]), [3_600; 30]);
+    no_tick_samples(&segs);
+}

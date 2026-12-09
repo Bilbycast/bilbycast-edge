@@ -1243,7 +1243,7 @@ video and audio per GOP so a player reading forward keeps both fed.
 **Audio is never re-encoded.** AAC frames are already independently decodable,
 so there is nothing to gain and a generation of quality to lose.
 
-**Two trims worth knowing about.** The byte range opens on an IDR, but the
+**Three trims worth knowing about.** The byte range opens on an IDR, but the
 demux ahead of the muxer still yields frames before the first it marks as sync
 — the tail of the previous GOP, reassembled from a PES that began before the
 cut. They are not decodable: measured, a 30-second clip carried 240 samples of
@@ -1256,6 +1256,11 @@ every clip came out longer than it was asked for. That holds for the frames the
 decoder and encoder were still holding at the end too: they come back on their
 own pictures' PTS (they used to be stamped on the median step after the last).
 A frame whose PTS the decoder lost continues the median display-order step.
+And a recording across a seam — an input switch or splice whose video stepped
+back by under three seconds (see [CMAF decode order](cmaf.md#decode-order)) —
+hands the re-encoder pictures presenting at or before the last one it encoded:
+they are dropped before the encoder (edge#212), where the picture before them
+was cut to a sample of one tick and they presented behind it.
 
 **Expect up to a GOP more than you asked for.** The range ends at the first
 index entry *past* the requested out-point, so the clip covers the window
