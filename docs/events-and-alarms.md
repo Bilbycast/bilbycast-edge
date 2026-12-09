@@ -1288,7 +1288,7 @@ These are generated server-side in `bilbycast-manager/crates/manager-server/src/
 | `upgrade` | 7 | Remote binary upgrade lifecycle. See the [Remote upgrade section](#remote-upgrade-upgrade) — of the failure codes there only `upgrade_preflight_failed` is an event as well as a `command_ack` code |
 | `cellular` | 6 | Cellular uplink telemetry (modem / RutOS). See [Cellular uplink events](#cellular-uplink-events-cellular) |
 | `starlink` | 6 | Starlink dish telemetry. See [Starlink dish events](#starlink-dish-events-starlink) |
-| **Total** | **251** | The numbered rows above; `flow`, `video_encode` and the rows marked — are not in it |
+| **Total** | **255** | The numbered rows above; `flow`, `video_encode` and the rows marked — are not in it |
 
 **What the Count column counts.** Each number was recounted against the code
 on 2026-10-31: the events this document's tables list for that category (a
