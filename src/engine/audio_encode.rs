@@ -1460,6 +1460,41 @@ impl AudioEncoder {
         }
     }
 
+    /// How far before the PTS it re-anchors on ([`Self::reanchor_pts`]) the
+    /// first frame the encoder then hands out is stamped (90 kHz): the frame
+    /// whose window overlaps the first one carrying the new content, its
+    /// overlap partner. The anchor takes the codec's delay and its
+    /// resampler's off the stamps, and the re-anchor drops the frames of
+    /// zeros but the last: so one frame, the codec delay's remainder past
+    /// whole frames and the resampler's delay — for fdk AAC-LC (a 2048-sample
+    /// delay) one frame, for HE-AAC (5058, v2 7106) 2048 + 962 samples. An
+    /// encoder rebuilt behind another's run-out puts the same frame no
+    /// further back (`encode::Splice`). Worked out as the stamps are. `None`
+    /// for the ffmpeg subprocess backend, whose stamps are not on the media
+    /// timeline.
+    pub fn anchor_lead_90k(&self) -> Option<u64> {
+        let (frame, delay, resampled, rate): (u64, u64, u64, u64) = match &self.backend {
+            EncoderBackend::Ffmpeg { .. } => return None,
+            #[cfg(feature = "fdk-aac")]
+            EncoderBackend::InProcess { encoder, resampler, .. } => (
+                u64::from(encoder.frame_size()),
+                u64::from(encoder.codec_delay_samples()),
+                resampler.as_ref().map_or(0, |r| r.delay() as u64),
+                u64::from(self.params.target_sample_rate.max(1)),
+            ),
+            #[cfg(feature = "media-codecs")]
+            EncoderBackend::InProcessLibav { encoder, resampler, .. } => (
+                encoder.frame_size() as u64,
+                encoder.initial_padding() as u64,
+                resampler.as_ref().map_or(0, |r| r.delay() as u64),
+                u64::from(encoder.sample_rate().max(1)),
+            ),
+        };
+        // `submit_planar`'s anchor, less the frames `reanchor_pts` skips.
+        let skipped = (delay / frame.max(1)).saturating_sub(1) * frame;
+        Some((delay + resampled) * 90_000 / rate + self.upstream_delay_90k - skipped * 90_000 / rate)
+    }
+
     /// [`Self::reanchor_pts`] for an encoder fed through `stage`
     /// ([`Self::submit_through`]): what the stage's resampler still holds of
     /// the old timeline — its queue and its delay line, up to ~8 ms — goes
@@ -1698,6 +1733,24 @@ impl EncoderInputClock {
             }
         } else {
             Placement::Submit { reanchor: false }
+        }
+    }
+
+    /// [`Self::place`] just after an input switch, where the new source's
+    /// audio replaces what the encoder has taken past it (CMAF's
+    /// `AudioReencoder::note_switch`): a source behind the input by more than
+    /// the slack, but no more than `reach` (90 kHz), is re-anchored on
+    /// instead of held back — the caller's track takes the step back by
+    /// trimming what it had not yet sent, which reaches only so far. Within
+    /// the slack it is still placed at the input, past `reach` it is held
+    /// back, and everything else is as [`Self::place`].
+    pub(crate) fn place_after_switch(&self, pts: u64, fill_gaps: bool, reach: u64) -> Placement {
+        match self.place(pts, fill_gaps) {
+            // `Skip` only with a position more than the slack past `pts`.
+            Placement::Skip if self.position().is_some_and(|at| at - pts <= reach) => {
+                Placement::Submit { reanchor: true }
+            }
+            placement => placement,
         }
     }
 
@@ -2983,6 +3036,30 @@ mod input_clock_tests {
             assert_eq!(c.place(at - 9_000, fill), Placement::Skip, "100 ms behind");
             assert_eq!(c.place(at - 5 * 90_000, fill), Placement::Submit { reanchor: true }, "5 s behind");
             assert_eq!(c.place(at - 1_920, fill), Placement::Submit { reanchor: false }, "a frame behind");
+        }
+    }
+
+    /// Just after an input switch a source behind the input past the slack
+    /// is re-anchored on, not held back — as far back as the reach the
+    /// caller gives, and held back past it; within the slack, forwards and
+    /// past the cap the placement is [`EncoderInputClock::place`]'s.
+    #[test]
+    fn after_a_switch_a_source_behind_is_reanchored_on() {
+        let mut c = anchored(48_000);
+        c.took(48_000 * 10);
+        let at = c.position().unwrap();
+        for fill in [false, true] {
+            assert_eq!(c.place(at - 9_000, fill), Placement::Skip);
+            let reanchored = Placement::Submit { reanchor: true };
+            assert_eq!(c.place_after_switch(at - 9_000, fill, 90_000), reanchored, "100 ms behind");
+            assert_eq!(c.place_after_switch(at - 9_000, fill, 9_000), reanchored, "at the reach");
+            assert_eq!(c.place_after_switch(at - 9_001, fill, 9_000), Placement::Skip, "past the reach");
+            assert_eq!(c.place_after_switch(at - 2 * 90_000, fill, 90_000), Placement::Skip, "2 s behind");
+            for pts in [at - 1_920, at, at + 9_000, at - 5 * 90_000] {
+                for reach in [0, 90_000, u64::MAX] {
+                    assert_eq!(c.place_after_switch(pts, fill, reach), c.place(pts, fill), "{pts}");
+                }
+            }
         }
     }
 

@@ -308,6 +308,26 @@ pub fn aac_program_ts_timed(frames: &[(u64, &[u8])]) -> Vec<u8> {
     ts
 }
 
+/// An input switch on [`aac_program_ts_timed`]'s program: PAT, PMT version
+/// 0 and source `a`'s ADTS frames, then PAT, PMT version 1 — the bump
+/// `TsContinuityFixer` makes on a switch, which the demuxer turns into a
+/// `DemuxedFrame::Discontinuity` — and source `b`'s, each frame its own PES
+/// at its own PTS on the same audio PID.
+pub fn aac_program_ts_switch(a: &[(u64, &[u8])], b: &[(u64, &[u8])]) -> Vec<u8> {
+    let es: [(u8, u16, &[u8]); 2] = [(0x1B, 0x100, &[]), (0x0F, 0x101, &[])];
+    let mut ts = Vec::new();
+    let mut cc = 0u8;
+    for (version, frames) in [(0u8, a), (1, b)] {
+        let pmt = pmt_section(1, version, 0x100, &[], &es);
+        ts.extend_from_slice(&pat_packet(&[(1, 0x1000)], 0, version));
+        ts.extend_from_slice(&packetize_sections(0x1000, &[&pmt], version)[0]);
+        for &(pts, frame) in frames {
+            ts.extend(pes_packets(0x101, 0xC0, frame, pts, &mut cc));
+        }
+    }
+    ts
+}
+
 /// The whole ADTS frames of `adts`, split.
 pub fn split_adts(adts: &[u8]) -> Vec<&[u8]> {
     let mut frames = Vec::new();
