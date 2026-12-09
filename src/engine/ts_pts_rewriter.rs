@@ -3728,6 +3728,36 @@ mod tests {
         assert!(n > 100, "PES flow after the window: {n}");
     }
 
+    /// A PCR on a PID the PMT does not name as its PCR_PID — a source with
+    /// the PCR on its video PID as well as on a PID of its own — passes on
+    /// the source clock, while that PID's PES timestamps are regenerated
+    /// against the PCR PID's. A PID-bus slot that reads such a PID from an
+    /// input-host flow's input carries those PCRs (docs/clocking.md, "PCR
+    /// rewriting and PCR passthrough are all-or-nothing per input").
+    #[test]
+    fn a_pcr_off_the_pcr_pid_passes_on_the_source_clock() {
+        use crate::engine::ts_test_fixtures::{
+            packetize_sections, pat_packet, pes_start_packet, pmt_section,
+        };
+        let mut r = TsPtsRewriter::new(make_wallclock_pacer());
+        let mut out = Vec::new();
+        r.process(&pat_packet(&[(1, 0x1000)], 0, 0), &mut out);
+        let pmt = pmt_section(1, 0, 0x1FE, &[], &[(0x1B, 0x100, &[])]);
+        r.process(&packetize_sections(0x1000, &[&pmt], 0)[0], &mut out);
+        let src_pcr = 900_000 * 300;
+        out.clear();
+        r.process(&build_pcr_packet(0x1FE, src_pcr), &mut out);
+        let regenerated = extract_pcr(&out[out.len() - TS_PACKET_SIZE..]).unwrap();
+        out.clear();
+        r.process(&build_pcr_packet(0x100, src_pcr), &mut out);
+        assert_eq!(out.len(), TS_PACKET_SIZE);
+        assert_eq!(extract_pcr(&out), Some(src_pcr), "the video PID's PCR, as it came");
+        out.clear();
+        r.process(&pes_start_packet(0x100, 1, 0xE0, 900_000 + 3_600, None), &mut out);
+        let pts = extract_pes_pts(&out[out.len() - TS_PACKET_SIZE..]).unwrap();
+        assert_eq!(pts, (regenerated / 300 + 3_600) & ((1 << 33) - 1), "the video PID's PTS, regenerated");
+    }
+
     /// After PCR anchor, PES PTS rewrites preserve source PCR→PTS delta.
     #[test]
     fn pes_pts_preserves_pcr_pts_delta_after_anchor() {

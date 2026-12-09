@@ -1045,8 +1045,14 @@ pass with the master-clock work in.
   `rewrite_pcr_value`, patches the six adaptation-field bytes in place
   (`write_pcr_field_in_packet`), sets DI=1 whenever it re-anchors, and
   injects synthetic PCR_RR carrier packets on sparse-PCR sources — see
-  "PCR discontinuity bridging" above. Source PCR bytes reach the wire
-  untouched under per-input `passthrough_clock: true` or on a `bonded`
+  "PCR discontinuity bridging" above. A PCR on any other PID (a source
+  may carry one on its video PID as well as on the PCR PID its PMT
+  names) passes untouched, on the source clock, while that PID's PES
+  timestamps are regenerated: no receiver reads it, save a PID-bus flow
+  whose PCR slot reads that PID from an input-host flow's input, which
+  then needs `passthrough_clock: true` (configuration guide, "A PCR on a
+  PID of its own goes out with the program"). Source PCR bytes reach the
+  wire untouched under per-input `passthrough_clock: true` or on a `bonded`
   input, where the rewriter is not in the path at all; opting out to keep
   them therefore also opts out of PES PTS/DTS regeneration. That is the
   precondition the `epoch_lock` table below turns on. There is a third,
