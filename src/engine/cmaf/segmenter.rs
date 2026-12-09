@@ -1840,7 +1840,9 @@ impl AudioSegmenter {
     /// next segment at `boundary_ts` ([`VideoSegmenter::cap_open_segments`])
     /// — or that came before the output's first picture, at `boundary_ts`.
     /// Kept, it went into that segment's fragment, ahead of its first
-    /// picture by as much as the gap. How much was removed, 90 kHz.
+    /// picture by as much as the gap. At `u64::MAX`, everything buffered: a
+    /// video-only output's, and the old timeline's at a restart. How much
+    /// was removed, 90 kHz.
     pub fn discard_before(&mut self, boundary_ts: u64) -> u64 {
         let n = self.samples.iter().take_while(|f| f.dts_ts < boundary_ts).count();
         if n == 0 {

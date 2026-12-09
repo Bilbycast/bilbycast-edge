@@ -477,7 +477,8 @@ impl Direct {
     /// An H.264 access unit presenting at `pts` straight into the video
     /// segmenter, past the output's timeline, which takes a step back of
     /// seconds as a jump and carries the timeline on across it: a restart
-    /// reaches the segmenter only past it.
+    /// reaches the segmenter chiefly through pictures placed without a
+    /// timestamp, which this stands in for.
     async fn pushed(&mut self, nalus: Vec<Vec<u8>>, is_keyframe: bool, pts: u64) {
         let arrived = self.epoch + self.clock;
         self.state.intake_wait = std::time::Instant::now().saturating_duration_since(arrived);
@@ -504,6 +505,25 @@ impl Direct {
         )
         .await;
         self.clock += TICK;
+    }
+
+    /// An AAC frame of `source`'s, numbered `n` ([`aac_frame`]), straight
+    /// into the audio path at `pts`, past the output's timeline, as
+    /// [`Self::pushed`] puts a picture.
+    fn aac_pushed(&mut self, source: u8, n: u64, pts: u64) {
+        let DemuxedFrame::Aac { data, pts, config } = aac_frame(source, n, pts) else {
+            unreachable!("an AAC frame");
+        };
+        handle_audio_frame(
+            &mut self.state,
+            &self.demuxer,
+            &self.config,
+            &data,
+            pts,
+            config,
+            &self.events,
+            self.flow,
+        );
     }
 }
 
@@ -1077,6 +1097,136 @@ async fn the_outputs_first_fragment_carries_no_audio_before_its_first_picture() 
     for w in track.windows(2) {
         assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "no gap and no overlap");
     }
+}
+
+/// Audio frames that run on from one another, the first starting within a
+/// frame of `from` (90 kHz), every one `source`'s.
+fn audio_from(frames: &[(u64, u32, u8, u32)], from: u64, source: u8, what: &str) {
+    let first = frames.first().unwrap_or_else(|| panic!("{what}: carries audio"));
+    assert!(
+        first.0 >= ts_48k(from) && first.0 < ts_48k(from) + 1_024,
+        "{what}: its audio starts with its video: {first:?} against {}",
+        ts_48k(from),
+    );
+    assert!(frames.iter().all(|f| f.2 == source), "{what}: all {source:#x}'s: {frames:?}");
+    for w in frames.windows(2) {
+        assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "{what}: no gap and no overlap");
+    }
+}
+
+/// A restart's audio, through a muxed output: the segment the restart
+/// closes carries its audio from its first picture to where its pictures
+/// end, and the segment after the gap carries the restarted source's audio
+/// from its first picture on, and none of the old timeline's — the restart
+/// on a random-access point, which closes the one segment and opens the
+/// next in one push; on another picture, the source's video dropped until
+/// one; or in an input switch's wait. The old timeline's audio arrives
+/// 300 ms ahead of its pictures, so it runs on past the segment the restart
+/// closes; the restarted source's with its pictures. Opened in the push
+/// that closed it, the segment after the restart had the audio before its
+/// picture dropped as a gap's before the closed segment's fragment had
+/// taken it — the first half second of that segment's audio; a switch's
+/// hold left the closed segment's audio short of its pictures by the second
+/// held back for the new source's audio, which never lands there; and the
+/// restarted source's audio was dropped behind the old timeline's newest,
+/// the segment after the gap carrying none.
+#[tokio::test]
+async fn a_restart_keeps_each_timeline_in_its_own_audio() {
+    // Four-second GOPs at one-second segments: the segment the restart
+    // closes runs past the three seconds a restart steps back.
+    const GOP: u64 = 100;
+    const LEAD: u64 = 27_000;
+    // Half a second into the segment the restart closes, 3.46 s behind its
+    // last picture.
+    const BACK: u64 = BASE + GOP * PIC_90K + 45_000;
+    for (point, switch, flow) in [
+        (0, false, "edge212-restart-audio-point"),
+        (5, false, "edge212-restart-audio-wait"),
+        (5, true, "edge212-restart-audio-switch"),
+    ] {
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        let mut n = 0;
+        for i in 0..2 * GOP {
+            while n * AAC_90K <= i * PIC_90K + LEAD {
+                out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+                n += 1;
+            }
+            let key = i % GOP == 0;
+            out.at(false, if key { cap_idr() } else { p() }, key, BASE + i * PIC_90K, None).await;
+        }
+        if switch {
+            out.frame_in(DemuxedFrame::Discontinuity).await;
+        }
+        let mut m = 0;
+        for k in 0..point + 26 {
+            let key = k == point || k == point + 25;
+            out.pushed(if key { cap_idr() } else { p() }, key, BACK + k * PIC_90K).await;
+            while m * AAC_90K <= k * PIC_90K {
+                out.aac_pushed(B, m, BACK + m * AAC_90K);
+                m += 1;
+            }
+        }
+
+        let (listed, _) = rows(playlists(&out.origin).last().unwrap());
+        assert_eq!(listed.len(), 3, "{flow}: {listed:?}");
+        assert!(listed[2].2, "{flow}: the segment after the restart follows a gap");
+        let segs = published_runs(&out.origin);
+        assert_eq!(segs.len(), 3, "{flow}");
+        let closed = &segs[1];
+        let base = closed[&fmp4::VIDEO_TRACK_ID].base;
+        assert_eq!(base, BASE + GOP * PIC_90K, "{flow}");
+        let audio = audio_frames(closed);
+        audio_from(&audio, base, A, &format!("{flow}: the segment the restart closed"));
+        let end = ts_48k(BASE + 2 * GOP * PIC_90K);
+        let last = audio.last().unwrap();
+        assert!(
+            last.0 < end && last.0 + u64::from(last.1) >= end,
+            "{flow}: to its video's end: {last:?}"
+        );
+
+        let after = &segs[2];
+        let base = after[&fmp4::VIDEO_TRACK_ID].base;
+        assert_eq!(base, BACK + point * PIC_90K, "{flow}");
+        let what = format!("{flow}: the segment after the restart");
+        audio_from(&audio_frames(after), base, B, &what);
+    }
+}
+
+/// A restart before the output's first segment leaves the old timeline's
+/// audio behind: the first segment, opened by the restarted source's first
+/// random-access point, carries the restarted source's audio from that
+/// picture on. The old timeline's audio buffered past the restart went into
+/// it ahead of the restarted audio, which was dropped behind it.
+#[tokio::test]
+async fn a_restart_before_the_first_segment_leaves_the_old_audio_behind() {
+    const LEAD: u64 = 27_000;
+    const BACK: u64 = BASE + 10 * PIC_90K;
+    let mut out = Direct::on_flow("edge212-restart-audio-first", Duration::from_secs(300)).await;
+    let mut n = 0;
+    // Four seconds of pictures with the sets and no random-access point.
+    let with_sets = || vec![AUD.to_vec(), sky_sps(), sky_pps(), slice(Pic::P)];
+    for i in 0..100 {
+        while n * AAC_90K <= i * PIC_90K + LEAD {
+            out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+            n += 1;
+        }
+        out.at(false, with_sets(), false, BASE + i * PIC_90K, None).await;
+    }
+    assert!(out.state.video_seg.is_some() && !out.segment_open());
+    let mut m = 0;
+    for k in 0..31 {
+        let key = k == 5 || k == 30;
+        out.pushed(if key { cap_idr() } else { p() }, key, BACK + k * PIC_90K).await;
+        while m * AAC_90K <= k * PIC_90K {
+            out.aac_pushed(B, m, BACK + m * AAC_90K);
+            m += 1;
+        }
+    }
+    let segs = published_runs(&out.origin);
+    assert_eq!(segs.len(), 1);
+    let base = segs[0][&fmp4::VIDEO_TRACK_ID].base;
+    assert_eq!(base, BACK + 5 * PIC_90K);
+    audio_from(&audio_frames(&segs[0]), base, B, "the first segment");
 }
 
 /// A video-only output — low latency, here — buffers no audio: no fragment

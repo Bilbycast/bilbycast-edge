@@ -930,11 +930,12 @@ struct CmafState {
     /// before it — audio returning from an excursion over what was already
     /// published — is dropped rather than given a zero duration, unless an
     /// input switch has just come: then the new source's audio replaces what
-    /// is buffered from it on (`buffer_audio_frames`).
+    /// is buffered from it on (`buffer_audio_frames`). Forgotten at a
+    /// restart, with the old timeline's audio ([`forget_audio_timeline`]).
     last_audio_buffered_90k: Option<u64>,
     /// Where the audio track starts again: the first picture of the
     /// output's first segment, or of one a random-access point opened after
-    /// the open-segment cap's gap ([`AudioFloor`]).
+    /// a gap — the open-segment cap's, or a restart's ([`AudioFloor`]).
     audio_floor: Option<AudioFloor>,
     /// An input switch the audio has yet to settle after
     /// ([`arm_audio_switch`]), what switches have done to the audio, and when
@@ -1038,7 +1039,9 @@ struct AudioSwitchCounts {
 /// the decode time of a segment's first picture, where nothing came before
 /// it to carry the audio buffered — the output's first segment, or one a
 /// random-access point opened after the open-segment cap's gap
-/// (`VideoSegmenter::cap_open_segments`). The audio buffered before it is
+/// (`VideoSegmenter::cap_open_segments`) or a restart's
+/// (`segmenter::Restart`, whose old timeline's audio goes whole,
+/// [`forget_audio_timeline`]). The audio buffered before it is
 /// discarded when the segment opens ([`AudioSegmenter::discard_before`]),
 /// and a frame stamped before it that arrives later is dropped as it comes:
 /// a multiplexer sends a picture's PES ahead of the audio it presents with,
@@ -2993,12 +2996,24 @@ async fn push_video_sample(
     {
         state.log_cap_close(segment, &config.id);
     }
+    // A restart forgets the old timeline's audio ([`forget_audio_timeline`])
+    // once the segment it closed, if it closed one, has taken its own: on
+    // the whole-segment path its fragment is built below, and the audio
+    // waits for it; a low-latency fragment carries none.
+    let audio_after_restart_close =
+        outcome.restart.is_some() && outcome.completed_video.is_some() && !config.low_latency;
+    if outcome.restart.is_some() && !audio_after_restart_close {
+        forget_audio_timeline(state, &config.id);
+    }
     // A segment with nothing before it to carry the audio buffered has
     // opened: the output's first, whose audio from before its first
     // random-access point would go into its fragment ahead of its first
     // picture, or one a gap — the cap's, or a restart's — left ahead of, the
     // audio buffered meanwhile the dropped stretch's — up to the shed bound
-    // either way. The audio starts with the picture ([`AudioFloor`]).
+    // either way. The audio starts with the picture ([`AudioFloor`]). Not
+    // yet where a restart closed the segment before it in this push, whose
+    // fragment has still to take its own audio, the start of it lying
+    // behind this picture: what is left once it has is dropped whole.
     if outcome.new_segment_started
         && let Some(vs) = state.video_seg.as_ref()
         && (vs.open_segment_after_gap() || vs.closed_segment_end_dts_90k().is_none())
@@ -3006,7 +3021,7 @@ async fn push_video_sample(
     {
         let gap = vs.open_segment_after_gap();
         state.audio_floor = Some(AudioFloor { at_90k: base & ((1 << 33) - 1), dropped_90k: 0 });
-        if let Some(audio) = state.audio_seg.as_mut() {
+        if !audio_after_restart_close && let Some(audio) = state.audio_seg.as_mut() {
             let boundary = base * u64::from(audio.track.sample_rate) / 90_000;
             let removed_90k = audio.discard_before(boundary);
             if removed_90k > 0 {
@@ -3167,11 +3182,19 @@ async fn push_video_sample(
             // segment). That stays playable: the fragment simply carries no
             // run for the audio track, which is legal and which MSE handles
             // as a gap rather than a failure.
-            build_muxed_segment_for_seq(state, &seg, outcome.completed_video_samples.as_ref())
-                .unwrap_or((seg.bytes, seg.kind, seg.duration_90k))
+            build_muxed_segment_for_seq(
+                state,
+                &seg,
+                outcome.completed_video_samples.as_ref(),
+                outcome.restart.is_some(),
+            )
+            .unwrap_or((seg.bytes, seg.kind, seg.duration_90k))
         } else {
             (seg.bytes, seg.kind, seg.duration_90k)
         };
+        if audio_after_restart_close {
+            forget_audio_timeline(state, &config.id);
+        }
 
         let uri = match segment_kind {
             SegmentKind::Audio => format!("aud-{:05}.m4s", seg.sequence_number),
@@ -3451,8 +3474,9 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     let mut forward_past = false;
     for (data, pts) in frames {
         // Audio stamped before the first picture of a segment with nothing
-        // before it to carry it — the output's first, or the first after the
-        // cap's gap — arriving after that picture ([`AudioFloor`]).
+        // before it to carry it — the output's first, or the first after a
+        // gap, the cap's or a restart's — arriving after that picture
+        // ([`AudioFloor`]).
         if let Some(floor) = state.audio_floor.as_mut() {
             if timeline::circ(pts, floor.at_90k) < 0 {
                 floor.dropped_90k += seg.frame_90k();
@@ -3464,8 +3488,8 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             {
                 tracing::debug!(
                     "CMAF output '{}': dropped {} ms of audio that arrived stamped before the \
-                     first picture of the output, or of the segment after the open-segment \
-                     cap's gap",
+                     first picture of the output, or of the segment after a gap (the \
+                     open-segment cap's, or a restart's)",
                     config.id,
                     lifted.dropped_90k / 90,
                 );
@@ -3566,6 +3590,32 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
         );
     }
     pushed_any
+}
+
+/// A restart of the source's video below its old timeline
+/// (`segmenter::Restart`), on the audio: the video segmenter has forgotten
+/// the old timeline, and this forgets its audio — once the segment the
+/// restart closed, if it closed one, has taken its own
+/// (`push_video_sample`). What is still buffered then — past that
+/// segment's end, or all of it where none closed — is the old timeline's,
+/// and is dropped: the segment after the restart opens three seconds or
+/// more behind the old timeline's last picture, and kept, that audio went
+/// into its fragment ahead of the restarted audio. Nor does the newest
+/// audio buffered hold the restarted audio back any longer: a frame at or
+/// behind it is otherwise dropped as an overlap (`buffer_audio_frames`), and
+/// the segment after a restart carried none of its own audio until that had
+/// passed the old timeline's newest. Where the next segment opens, the
+/// audio starts with its picture ([`AudioFloor`]).
+fn forget_audio_timeline(state: &mut CmafState, output_id: &str) {
+    let removed_90k = state.audio_seg.as_mut().map_or(0, |audio| audio.discard_before(u64::MAX));
+    state.last_audio_buffered_90k = None;
+    if removed_90k > 0 {
+        tracing::debug!(
+            "CMAF output '{output_id}': dropped {} ms of audio buffered on the timeline the \
+             source's video restarted below",
+            removed_90k / 90,
+        );
+    }
 }
 
 /// Arm "the new source wins" for the audio at a stream discontinuity — the
@@ -3850,11 +3900,14 @@ fn encrypt_and_build_video_segment(
 /// Build a muxed segment containing both video samples (already in
 /// `seg.bytes` is video-only — we discard it and rebuild) and the
 /// audio frames buffered up to the boundary. Returns `None` if the
-/// caller should fall back to the video-only `seg.bytes`.
+/// caller should fall back to the video-only `seg.bytes`. `restarted`: a
+/// restart closed the segment (`segmenter::Restart`), and the next follows
+/// a gap.
 fn build_muxed_segment_for_seq(
     state: &mut CmafState,
     seg: &CompletedSegment,
     video_samples: Option<&(u64, u64, Vec<Sample>)>,
+    restarted: bool,
 ) -> Option<(Vec<u8>, SegmentKind, u64)> {
     let (v_seq, v_base, v_samples) = video_samples?;
     let (v_seq, v_base) = (*v_seq, *v_base);
@@ -3867,10 +3920,12 @@ fn build_muxed_segment_for_seq(
     // The push that closed this segment applied a change of parameter sets:
     // the next segment decodes against another init, behind an
     // `#EXT-X-DISCONTINUITY` (`CompletedSegment::generation`).
+    // So too, after a gap, where a restart closed it.
     let generation_ends = state.video_seg.as_ref().is_some_and(|v| v.generation() != seg.generation);
 
     // Take whatever audio is buffered for this segment's span.
-    let (_a_seq, a_base, a_samples) = take_fragment_audio(state, boundary_audio_ts, generation_ends)?;
+    let (_a_seq, a_base, a_samples) =
+        take_fragment_audio(state, boundary_audio_ts, generation_ends || restarted)?;
     if a_samples.is_empty() {
         return None;
     }
@@ -3930,7 +3985,12 @@ fn build_muxed_segment_for_seq(
 /// behind the end of it is dropped, joining past it, as before the switch
 /// rule; a re-anchor's partner behind it is dropped with that, the first
 /// new frame to join decoding against the old audio before it, at the
-/// discontinuity.
+/// discontinuity. So too for a segment a restart closed
+/// (`segmenter::Restart`): the next follows a gap, behind the tag, and the
+/// audio left buffered after this fragment is the old timeline's, dropped
+/// whole (`forget_audio_timeline`) — held, a restart in a switch's first
+/// second of video left the closed segment's audio short of its pictures by
+/// the second held back for the new source's, which never lands there.
 ///
 /// Then tell the re-encoder where the published audio ends, which an
 /// unsettled switch re-anchors no further back than.
