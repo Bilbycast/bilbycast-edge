@@ -1224,7 +1224,7 @@ fn decode_worker(
 ) {
     use video_codec::{ScalerDstFormat, VideoCodec};
     use video_engine::{VideoDecoder, VideoScaler};
-    use crate::engine::video_encode_util::{DecoderFor, LazyDecoder};
+    use crate::engine::video_encode_util::{DecoderFor, LazyDecoder, SourceScaler};
 
     let dst_fmt = match fmt {
         PgroupFormat::Yuv422_8bit => ScalerDstFormat::Yuv422p8,
@@ -1235,7 +1235,9 @@ fn decode_worker(
     // succeeds. An H.264 (re)open waits for an access unit that carries the
     // SPS, which seeds the decoder's reorder depth (`SpsOpenGate`).
     let mut decoder: LazyDecoder<VideoDecoder> = LazyDecoder::new();
-    let mut scaler: Option<VideoScaler> = None;
+    // Kept for the source it was built for: a frame of another size or
+    // pixel format gets one of its own.
+    let mut scaler: SourceScaler<VideoScaler> = SourceScaler::default();
 
     // ── PMT-vs-bitstream codec mismatch detection ────────────────────
     // The demuxer labels AUs purely from the PMT stream_type; a lying
@@ -1531,7 +1533,7 @@ fn decode_worker(
                     frames_since_open = 0;
                     keyframe_fed_since_open = false;
                     stalled = false;
-                    scaler = None;
+                    scaler.clear();
                 }
                 decoder
             }
@@ -1632,20 +1634,15 @@ fn decode_worker(
                 }
             };
             last_src_pts = Some(frame_pts);
-            if scaler.is_none() {
-                scaler = Some(
-                    match VideoScaler::new_with_dst_format(
-                        src_w, src_h, src_pix_fmt, width, height, dst_fmt,
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(error = %e, "ST 2110-20 output scaler init failed");
-                            break;
-                        }
-                    },
-                );
-            }
-            let s = scaler.as_ref().unwrap();
+            let s = match scaler.for_source(src_w, src_h, src_pix_fmt, || {
+                VideoScaler::new_with_dst_format(src_w, src_h, src_pix_fmt, width, height, dst_fmt)
+            }) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(error = %e, "ST 2110-20 output scaler init failed");
+                    break;
+                }
+            };
             let scaled = match s.scale(&dec_frame) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1715,7 +1712,7 @@ fn decode_worker(
                 cpu_retry_done = true;
                 force_cpu_fallback = true;
                 decoder.close(); // force reopen on the next AU
-                scaler = None;
+                scaler.clear();
                 tracing::warn!(
                     output_id = %output_id,
                     "ST 2110 output: retrying stalled decode with the threaded software decoder"
@@ -1742,7 +1739,7 @@ fn decode_worker(
                     codec_override = Some(retry);
                     force_cpu_fallback = false; // let the HW backend re-resolve
                     decoder.close();
-                    scaler = None;
+                    scaler.clear();
                     tracing::warn!(
                         output_id = %output_id,
                         ?retry,

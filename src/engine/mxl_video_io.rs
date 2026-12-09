@@ -507,7 +507,7 @@ fn decode_v210_worker(
     output_stats: Arc<OutputStatsAccumulator>,
     cancel: CancellationToken,
 ) {
-    use crate::engine::video_encode_util::{DecoderFor, LazyDecoder};
+    use crate::engine::video_encode_util::{DecoderFor, LazyDecoder, SourceScaler};
     use video_codec::{ScalerDstFormat, VideoCodec};
     use video_engine::{VideoDecoder, VideoScaler};
 
@@ -515,7 +515,9 @@ fn decode_v210_worker(
     // succeeds. An H.264 (re)open waits for an access unit that carries the
     // SPS, which seeds the decoder's reorder depth (`SpsOpenGate`).
     let mut decoder: LazyDecoder<VideoDecoder> = LazyDecoder::new();
-    let mut scaler: Option<VideoScaler> = None;
+    // Kept for the source it was built for: a frame of another size or
+    // pixel format gets one of its own.
+    let mut scaler: SourceScaler<VideoScaler> = SourceScaler::default();
     let mut synth_pts: i64 = 0;
     let mut grain_index: u64 = 0;
 
@@ -552,7 +554,7 @@ fn decode_v210_worker(
         }) {
             DecoderFor::Ready { decoder, fresh } => {
                 if fresh {
-                    scaler = None;
+                    scaler.clear();
                 }
                 decoder
             }
@@ -581,22 +583,19 @@ fn decode_v210_worker(
                 synth_pts
             });
 
-            if scaler.is_none() {
-                scaler = Some(
-                    match VideoScaler::new_with_dst_format(
-                        src_w, src_h, src_pix_fmt,
-                        width, height,
-                        ScalerDstFormat::Yuv422p10le,
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(target: "mxl.video.out", "{ctx}: scaler init failed: {e}");
-                            break;
-                        }
-                    },
-                );
-            }
-            let s = scaler.as_ref().unwrap();
+            let s = match scaler.for_source(src_w, src_h, src_pix_fmt, || {
+                VideoScaler::new_with_dst_format(
+                    src_w, src_h, src_pix_fmt,
+                    width, height,
+                    ScalerDstFormat::Yuv422p10le,
+                )
+            }) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(target: "mxl.video.out", "{ctx}: scaler init failed: {e}");
+                    break;
+                }
+            };
             let scaled = match s.scale(&dec_frame) {
                 Ok(s) => s,
                 Err(e) => {
