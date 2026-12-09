@@ -2134,11 +2134,15 @@ async fn handle_frame(
         // codec, the old source's last picture is still in the demuxer's PES
         // assembler and comes out *after* this frame, completed by the new
         // source's first PES — so any parameter sets it carries land in the
-        // fresh table. The new source's first random-access access unit that
-        // carries a kind replaces that kind; a new source that sends its sets
-        // only outside a random-access point merges them in by id beside the
-        // old picture's, as it would have with no reset at all. The demuxer
-        // ordering this rests on is pinned by
+        // fresh table, where they start a coded sequence of their own. The
+        // new source's SPS (or VPS), when its bytes differ, starts another
+        // (`param_sets`, the sequence epoch), and its first random-access
+        // point cuts each kind down to what the new source sent — whether
+        // its sets ride that point or come in an access unit ahead of it. A
+        // new source whose SPS is byte for byte the old one's keeps the old
+        // picture's extra ids beside its own, as it would have with no reset
+        // at all; they parse against that same SPS. The demuxer ordering
+        // this rests on is pinned by
         // `ts_demux::tests::old_source_last_picture_follows_the_discontinuity`.
         //
         // The new source must bring a random-access point of its own, and a
@@ -3707,7 +3711,14 @@ fn passthrough_track_ready(
 /// A change is a set the track does not hold — a new id, or an id whose bytes
 /// differ. A random-access point that leaves out an id the track carries is
 /// not one: the track keeps it, and an encoder re-sending a varying subset
-/// does not churn generations.
+/// does not churn generations. An id first sent between random-access points
+/// stays in the table across the next one (the sequence epoch in
+/// `param_sets`), so it is a change there: it goes into the init as a new
+/// generation, cut at that point, and stays in every later one until the
+/// source starts a new coded sequence or a discontinuity starts the table
+/// again (edge#212: the table used to drop it at that point, before this
+/// check saw it, and every picture naming it decoded against an init without
+/// it).
 ///
 /// The track carries every id, not one of each kind: the track used to be
 /// built from a cache holding the last SPS and PPS seen, and a source whose

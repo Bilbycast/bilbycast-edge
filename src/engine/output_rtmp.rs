@@ -7679,17 +7679,55 @@ pub(crate) mod tests {
         assert_eq!(take(&mut pv, H265, true), Some((tag.clone(), 1)));
         assert_eq!(header_sets(&tag).2.len(), 3);
         // (e) A new id between key pictures renews at once, and the header
-        // becomes the table: PPS2, which the key picture left out, goes.
+        // becomes the table: PPS2, which the key picture left out, stays in
+        // it, since no new SPS or VPS has started a new sequence (the table
+        // used to drop it at that key picture, edge#212).
         assert!(pv.observe(H265, &au(&[&hevc_pps(3, 1), &HEVC_TRAIL]), false));
         let (renewed, n) = take(&mut pv, H265, false).unwrap();
         assert_eq!(n, 1);
-        assert_eq!(header_sets(&renewed).2, vec![pps[0].clone(), pps[1].clone(), hevc_pps(3, 1)]);
+        assert_eq!(
+            header_sets(&renewed).2,
+            vec![pps[0].clone(), pps[1].clone(), pps[2].clone(), hevc_pps(3, 1)]
+        );
         // (f) A key picture with a changed SPS: renewed, one copy, not two.
         let sps150 = hevc_sps_full(HevcSpsSpec { level: 150, ..Default::default() });
         assert!(pv.observe(H265, &au(&[&vps, &sps150, &pps[0], &HEVC_IDR]), true));
         let (changed, n) = take(&mut pv, H265, true).unwrap();
         assert_eq!(n, 1);
         assert_eq!(header_sets(&changed), (vec![vps.clone()], vec![sps150], vec![pps[0].clone()]));
+    }
+
+    /// A PPS the source sends only between key pictures (BTS204's PID 0x111
+    /// does): the header is renewed once, ahead of the next picture, and key
+    /// pictures that leave it out renew nothing. It stays in the header
+    /// through a later renewal for another reason — a key picture bringing
+    /// PPS0 with new bytes — since the table keeps the id until a new SPS or
+    /// VPS starts a new sequence. That renewal used to drop it: the table had
+    /// lost it at the first key picture after it (edge#212).
+    #[test]
+    fn a_sporadic_pps_stays_in_the_header_across_key_pictures() {
+        let sps = [0x67, 0x42, 0xC0, 0x1E, 0xDA];
+        let pps0 = [0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0x65, 0x88, 0x84, 0x21];
+        let p = [0x41, 0x9A, 0x22, 0x21];
+        let key = au(&[&sps, &pps0, &idr]);
+        let mut pv = PassthroughVideo::default();
+        assert!(pv.observe(H264, &key, true));
+        assert_eq!(take(&mut pv, H264, true).map(|(_, n)| n), Some(2));
+        assert!(pv.observe(H264, &au(&[&h264_pps(1, 1), &p]), false), "renewed for the new id");
+        let (renewed, n) = take(&mut pv, H264, false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(header_sets(&renewed).2, vec![pps0.to_vec(), h264_pps(1, 1)]);
+        for _ in 0..3 {
+            assert!(!pv.observe(H264, &key, true), "a key picture leaving PPS1 out renews nothing");
+            assert_eq!(take(&mut pv, H264, true), Some((renewed.clone(), 1)), "its one re-send");
+            assert!(!pv.observe(H264, &au(&[&p]), false));
+        }
+        let pps0_new = h264_pps(0, 9);
+        assert!(pv.observe(H264, &au(&[&sps, &pps0_new, &idr]), true), "renewed for PPS0's bytes");
+        let (changed, n) = take(&mut pv, H264, true).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(header_sets(&changed).2, vec![pps0_new, h264_pps(1, 1)], "PPS1 kept");
     }
 
     /// A change of codec starts again: no header describes the new codec's

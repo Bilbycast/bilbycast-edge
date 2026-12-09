@@ -1429,6 +1429,25 @@ mod tests {
         no_vps.observe(CmafVideoCodec::H265, std::slice::from_ref(&hevc_pps), true);
         assert_eq!(err(STREAM_TYPE_H265, &no_vps), "replay_export_failed: missing HEVC VPS");
     }
+
+    /// A PPS the window sent only between random-access points (BTS204's PID
+    /// 0x111 does) is in the passthrough fallback's track, beside the ones
+    /// the random-access points carry: the slices naming it decode. The
+    /// table used to drop it at the next random-access point (edge#212).
+    #[test]
+    fn the_export_track_carries_a_pps_sent_between_raps() {
+        let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9];
+        let pps0 = vec![0x68, 0xEE, 0x3C, 0x80];
+        let pps1 = vec![0x68, 0x5B, 0x8F, 0x20];
+        let rap = vec![sps, pps0.clone(), vec![0x65, 0x88, 0x84, 0x21]];
+        let mut params = ParamSetCollector::default();
+        params.observe(CmafVideoCodec::H264, &rap, true);
+        params.observe(CmafVideoCodec::H264, &[pps1.clone(), vec![0x41, 0x9A, 0x02, 0x21]], false);
+        params.observe(CmafVideoCodec::H264, &rap, true);
+        let track = video_track_from_params(STREAM_TYPE_H264, &params).unwrap();
+        let pps: Vec<(u32, &[u8])> = track.param_sets.pps.iter().map(|p| (p.id, &p.nal[..])).collect();
+        assert_eq!(pps, vec![(0, &pps0[..]), (1, &pps1[..])]);
+    }
 }
 
 /// Needs x264 for the all-intra re-encode alone: the HEVC source is a
