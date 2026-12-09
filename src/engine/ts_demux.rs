@@ -1608,7 +1608,7 @@ pub(crate) fn mpeg2_au_is_keyframe(es: &[u8]) -> bool {
             // byte[i+5] — then picture_coding_type (3 bits), bits 5..3 of
             // byte[i+5]. Reading the low bit of byte[i+4] and the top two of
             // byte[i+5] took temporal_reference's low three bits instead, so
-            // no I-picture was flagged and a B-picture numbered 1 mod 8 was.
+            // whichever picture was numbered 1 mod 8 was flagged, of any type.
             let coding_type = (es[i + 5] >> 3) & 0x07;
             return coding_type == 1;
         }
@@ -1849,8 +1849,8 @@ mod tests {
 
     /// edge#234: `picture_coding_type` follows the 10-bit
     /// `temporal_reference`. Read three bits early it was temporal_reference
-    /// mod 8: no I-picture was a keyframe, and a B-picture numbered 1 mod 8
-    /// was.
+    /// mod 8: whichever picture was numbered 1 mod 8 was a keyframe, of any
+    /// type, and an I-picture only when it was the one so numbered.
     #[test]
     fn an_mpeg2_keyframe_is_an_i_picture_whatever_its_temporal_reference() {
         for tr in 0..12 {
