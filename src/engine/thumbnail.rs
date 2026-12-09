@@ -1133,7 +1133,8 @@ fn note_capture_error(
 enum AnchorKind {
     /// Codec-defined random-access point — H.264 IDR (NAL 5), HEVC
     /// NAL 19/20/21 (IDR_W_RADL / IDR_N_LP / CRA_NUT), MPEG-2
-    /// I-picture. The decoder can start cold from this AU.
+    /// I-picture whose AU opens with a sequence_header
+    /// ([`mpeg2_anchor`]). The decoder can start cold from this AU.
     Idr,
     /// Parameter-set-only marker — H.264 SPS (NAL 7), HEVC
     /// VPS/SPS/PPS (NAL 32/33/34), MPEG-2 sequence_header. Open-GOP
@@ -1252,20 +1253,7 @@ impl LiveState {
                     ..
                 } => {
                     self.codec = Some(video_codec::VideoCodec::Mpeg2);
-                    // MPEG-2: an AU opening with `sequence_header`
-                    // (0x000001B3) is a random-access point with the
-                    // I-picture inside the same AU. Prefer the codec-
-                    // defined I-picture flag (`is_keyframe`); fall back
-                    // to sequence_header for streams that don't surface
-                    // it through `is_keyframe`.
-                    let has_seq = mpeg2_starts_with_sequence_header(&es);
-                    let anchor = if is_keyframe {
-                        AnchorKind::Idr
-                    } else if has_seq {
-                        AnchorKind::ParamSet
-                    } else {
-                        AnchorKind::None
-                    };
+                    let anchor = mpeg2_anchor(&es, is_keyframe);
                     self.push_frame(es, pts, anchor);
                 }
                 // Audio variants are not consumed for thumbnails — drop them.
@@ -1395,6 +1383,23 @@ fn h265_nal_type(nalu: &[u8]) -> u8 {
         0xFF
     } else {
         (nalu[0] >> 1) & 0x3F
+    }
+}
+
+/// An MPEG-2 access unit's [`AnchorKind`]. A cold decoder starts only on an
+/// I-picture whose access unit opens with a `sequence_header`, because
+/// [`build_headers`] has none to inject for MPEG-2: that is `Idr`. One that
+/// opens with a sequence header but whose picture is not flagged an
+/// I-picture is `ParamSet`. An I-picture without one is no anchor: an
+/// I-frame-only stream, or an encoder that repeats the sequence header only
+/// every few GOPs, sends many, and anchored on the newest of them a fresh
+/// decoder decodes nothing.
+#[cfg(feature = "media-codecs")]
+fn mpeg2_anchor(es: &[u8], is_keyframe: bool) -> AnchorKind {
+    match (mpeg2_starts_with_sequence_header(es), is_keyframe) {
+        (true, true) => AnchorKind::Idr,
+        (true, false) => AnchorKind::ParamSet,
+        (false, _) => AnchorKind::None,
     }
 }
 
@@ -2198,6 +2203,35 @@ mod tests {
         let (_headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
         // Must anchor at index 5 (the IDR), not at 18 (latest ParamSet).
         assert_eq!(packets[0].1, 5);
+    }
+
+    /// An I-frame-only MPEG-2 feed whose encoder repeats the sequence header
+    /// on every other picture: the newest I-picture has none, and a fresh
+    /// decoder started on it decodes nothing. The anchor is the newest
+    /// I-picture that opens with one.
+    #[test]
+    fn mpeg2_anchors_on_an_i_picture_that_carries_a_sequence_header() {
+        let with_seq = [0x00, 0x00, 0x01, 0xB3, 0x2D, 0x00, 0x00, 0x01, 0x00];
+        let without = [0x00, 0x00, 0x01, 0x00, 0x00, 0x08];
+        assert_eq!(mpeg2_anchor(&with_seq, true), AnchorKind::Idr);
+        assert_eq!(mpeg2_anchor(&with_seq, false), AnchorKind::ParamSet);
+        assert_eq!(mpeg2_anchor(&without, true), AnchorKind::None);
+        assert_eq!(mpeg2_anchor(&without, false), AnchorKind::None);
+
+        let mut state = LiveState::new(None);
+        state.codec = Some(video_codec::VideoCodec::Mpeg2);
+        for pts in 0..9i64 {
+            let es = if pts % 2 == 0 { with_seq.to_vec() } else { without.to_vec() };
+            let anchor = mpeg2_anchor(&es, true);
+            state.push_frame(es, pts as u64, anchor);
+        }
+        let (headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
+        assert!(headers.is_empty(), "nothing to inject for MPEG-2");
+        assert_eq!(packets[0].1, 8, "the newest I-picture with a sequence header");
+        state.push_frame(without.to_vec(), 9, mpeg2_anchor(&without, true));
+        let (_headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
+        assert_eq!(packets[0].1, 8, "not the newer one without");
+        assert_eq!(packets.len(), 2);
     }
 
     #[test]
