@@ -3925,7 +3925,8 @@ pub const MAX_EPOCH_LOCK_OFFSET_MS: u32 = 800;
 /// - **Fixed** and **TargetMs** run the same code; `Fixed` also takes 0.
 /// - **TargetFrames**: the delay is expressed in video frames, converted to
 ///   milliseconds at the frame rate detected within 5 seconds of output start
-///   (once, at start), else `fallback_ms`.
+///   (once, at start; on a single-leg SRT output, at each connection), else
+///   `fallback_ms`.
 ///
 /// The ranges on each field are refused by the write routes
 /// (`validation::validate_changed_output_delay`), not at load.

@@ -77,9 +77,14 @@ capability matrix.
 **Output delay:** SRT, RIST, RTP, and UDP outputs accept an optional
 `delay` block for synchronizing parallel output paths with different
 processing latencies (e.g., a clean feed alongside a
-commentary-processed feed). Three modes: `fixed` (constant ms delay),
-`target_ms` (target end-to-end latency, self-adjusting), `target_frames`
-(target latency in video frames using auto-detected frame rate).
+commentary-processed feed). `fixed` (0-10000 ms) and `target_ms`
+(1-10000 ms) are the same delay: each packet leaves `ms` after the input
+received it (after the output took it, on an RTMP, WebRTC or replay
+input). `target_frames` is that many video frames at the frame rate
+detected when the output starts, else `fallback_ms`. Each output holds at
+most 64 MiB; a delay that needs more at the stream's rate drops packets
+into `packets_dropped` and raises a Warning `output_delay_overflow`. See
+[configuration-guide.md § Output delay](docs/configuration-guide.md#output-delay).
 
 **PES Switch (node-wide ES bus + access-unit-aligned splice):** the
 PID bus is **node-wide** — any flow's assembly can pull elementary

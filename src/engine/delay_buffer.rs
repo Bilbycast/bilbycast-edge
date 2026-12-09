@@ -160,7 +160,9 @@ impl DelayBuffer {
     /// raises a Warning `output_delay_overflow` (category `flow`,
     /// output-scoped). The episode lasts until
     /// [`OVERFLOW_EPISODE_QUIET_US`] of stream time passes with nothing
-    /// shed.
+    /// shed, or the buffer is dropped: a single-leg SRT output builds a
+    /// buffer for each connection, so each connection starts an episode of
+    /// its own.
     pub fn push_for_output(
         &mut self,
         packet: RtpPacket,
@@ -180,14 +182,16 @@ impl DelayBuffer {
             let max_mib = self.max_bytes / (1024 * 1024);
             tracing::warn!(
                 "Output '{output_id}': delay buffer full at {max_mib} MiB, holding {held_ms} ms \
-                 of its {delay_ms} ms delay; dropping the oldest packets"
+                 of its {delay_ms} ms delay; dropping packets before they are due"
             );
             events.emit_output_with_details(
                 EventSeverity::Warning,
                 category::FLOW,
                 format!(
-                    "Output '{output_id}': its {delay_ms} ms delay needs more than the delay \
-                     buffer's {max_mib} MiB at this bitrate; the oldest packets are being dropped"
+                    "Output '{output_id}': at this bitrate the delay buffer's {max_mib} MiB holds \
+                     {held_ms} ms of its {delay_ms} ms delay, so packets are dropped before they \
+                     are due and the output sends nothing while the rate stays this high; \
+                     shorten the delay"
                 ),
                 output_id,
                 serde_json::json!({
@@ -313,9 +317,11 @@ impl<'a> Iterator for DrainReady<'a> {
 /// For `TargetFrames`: waits up to 5 seconds for the frame rate to be
 /// detected via the `frame_rate_rx` watch channel. If detected, computes
 /// `target_ms = frames * 1000 / fps`. If not detected, falls back to
-/// `fallback_ms`. The delay is worked out once: the `frame_rate_rx` handed
-/// back beside the buffer is held by the output loops and read by none of
-/// them.
+/// `fallback_ms`. The delay is worked out once for each buffer: the
+/// `frame_rate_rx` handed back beside it is held by the output loops and
+/// read by none of them. A single-leg SRT output resolves a buffer for each
+/// connection, so its `TargetFrames` delay follows the frame rate seen when
+/// each peer connects.
 pub async fn resolve_output_delay(
     delay: &crate::config::models::OutputDelay,
     output_id: &str,
@@ -692,6 +698,12 @@ mod tests {
         assert_eq!(event.severity, EventSeverity::Warning);
         assert_eq!(event.category, category::FLOW);
         assert_eq!(event.output_id.as_deref(), Some("o1"));
+        assert_eq!(
+            event.message,
+            "Output 'o1': at this bitrate the delay buffer's 0 MiB holds 9 ms of its 5000 ms \
+             delay, so packets are dropped before they are due and the output sends nothing \
+             while the rate stays this high; shorten the delay"
+        );
         let details = event.details.expect("details");
         assert_eq!(details["error_code"], "output_delay_overflow");
         assert_eq!(details["delay_ms"], 5_000);

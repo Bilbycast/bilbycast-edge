@@ -242,7 +242,7 @@ pub struct OutputStatsAccumulator {
     /// (SO_TXTIME EOVERFLOW) so a socket-backpressure event on the default path
     /// is not misread as a PCR/pacing-lateness alarm. Distinct from
     /// `egress_shed` (residence-cap latency shed) and `packets_dropped`
-    /// (broadcast-channel lag).
+    /// (broadcast-channel lag, a full send queue, delay-buffer overflow).
     pub wire_short_write: AtomicU64,
     /// CPU index the wire-emit thread is pinned to via
     /// `pthread_setaffinity_np` (operator-configured via
@@ -257,7 +257,8 @@ pub struct OutputStatsAccumulator {
     /// de-jitter residence cap (default 250 ms — a source-rate-vs-wallclock
     /// mismatch or burst backing the queue up), the emitter drops the stale
     /// backlog and re-anchors, bounding end-to-end latency by construction.
-    /// Distinct from `packets_dropped` (broadcast-channel lag) and
+    /// Distinct from `packets_dropped` (broadcast-channel lag, a full send
+    /// queue, delay-buffer overflow) and
     /// `wire_pacing_late` (SO_TXTIME kernel EOVERFLOW). The companion
     /// residence value is already surfaced via the `latency.{avg,max}_us`
     /// metric (`record_latency` = `now − recv_time`). See

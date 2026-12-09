@@ -2625,7 +2625,10 @@ nothing.
 - `target_frames` is `frames` video frames at the frame rate media analysis
   detects within 5 s of the output's start, or `fallback_ms` when none is
   detected (no fallback: no delay). It is worked out once, when the output
-  starts; a later frame-rate change does not move it.
+  starts; a later frame-rate change does not move it. A single-leg SRT
+  output (no `redundancy`) builds its buffer anew each time a peer
+  connects, so it works the delay out again then, at the frame rate seen
+  at that moment.
 
 **Ranges.** `fixed` 0-10000 ms, `target_ms` 1-10000 ms, `target_frames`
 0.01-300 frames with `fallback_ms` 0-10000. `POST` / `PUT /api/v1/outputs`,
@@ -2641,7 +2644,8 @@ delay, 100 Mbit/s at 5 s. Past that it drops the oldest packets, which are
 the ones due next. Each drop counts into the output's `packets_dropped`,
 and the first of an overflow episode raises a Warning
 `output_delay_overflow` (re-armed once 60 s of the stream pass with nothing
-dropped). A delay the bound cannot hold at the stream's rate drops every
+dropped, and on a single-leg SRT output at each new connection, which
+starts a fresh buffer). A delay the bound cannot hold at the stream's rate drops every
 packet before it is due, so the output sends nothing until the rate falls:
 shorten the delay. Until edge#235 the bound was a packet count,
 `max((delay_s + 2) * 2000, 16384)`, so a 10 s delay held 24 000 datagrams

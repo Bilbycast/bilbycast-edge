@@ -1124,7 +1124,10 @@ pub struct OutputStats {
     pub bytes_sent: u64,
     /// Estimated send bitrate in bits per second.
     pub bitrate_bps: u64,
-    /// Number of packets dropped because the send channel was full.
+    /// Packets the output dropped rather than sent: broadcast-channel lag, a
+    /// full send queue, what an output `delay` buffer drops past its 64 MiB
+    /// bound (Warning `output_delay_overflow`), and causes particular to the
+    /// output type.
     pub packets_dropped: u64,
     /// Number of SMPTE 2022-1 FEC packets generated and sent for this output.
     pub fec_packets_sent: u64,
