@@ -1580,6 +1580,12 @@ impl CmafState {
     /// last line.
     fn map_timestamp(&mut self, track: timeline::Track, pts: u64, output_id: &str) -> u64 {
         let mapped = self.timeline.map(track, pts);
+        self.log_jump(track, mapped, output_id)
+    }
+
+    /// The timestamp `mapped` gives, logging the jump it absorbed, if any,
+    /// as [`Self::map_timestamp`] says.
+    fn log_jump(&mut self, track: timeline::Track, mapped: timeline::Mapped, output_id: &str) -> u64 {
         if let Some(jump) = mapped.jump {
             self.timeline_jumps += 1;
             let due = self
@@ -1600,12 +1606,16 @@ impl CmafState {
     }
 
     /// A video access unit's PTS on this output's timeline
-    /// ([`Self::map_timestamp`]); one whose PES carried none keeps it, and
-    /// is counted for the next one to be judged against
+    /// ([`Self::map_timestamp`]), its decode time that less
+    /// `composition_offset`, which the timeline learns the frame from
+    /// (`timeline::CmafTimeline::map_picture`); one whose PES carried none
+    /// keeps it, and is counted for the next one to be judged against
     /// (`timeline::CmafTimeline::note_unstamped_picture`).
-    fn map_video_timestamp(&mut self, pts: u64, pts_known: bool, output_id: &str) -> u64 {
+    fn map_video_timestamp(&mut self, pts: u64, composition_offset: u64, pts_known: bool, output_id: &str) -> u64 {
         if pts_known {
-            self.map_timestamp(timeline::Track::Video, pts, output_id)
+            let dts = pts.wrapping_sub(composition_offset) & ((1 << 33) - 1);
+            let mapped = self.timeline.map_picture(pts, dts);
+            self.log_jump(timeline::Track::Video, mapped, output_id)
         } else {
             self.timeline.note_unstamped_picture();
             pts
@@ -2212,22 +2222,30 @@ async fn handle_frame(
     // and is counted, the next stamp judged against where it went
     // (`CmafTimeline::note_unstamped_picture`).
     // A DTS is not mapped on its own: it rides as the picture's composition
-    // offset (PTS − DTS), which the mapping — an offset — does not change.
+    // offset (PTS − DTS), which the mapping — an offset — does not change;
+    // the timeline is handed the decode time beside the PTS, to learn the
+    // frame from (`CmafTimeline::map_picture`).
     let frame = match frame {
-        DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known, dts } => DemuxedFrame::H264 {
-            pts: state.map_video_timestamp(pts, pts_known, &config.id),
-            dts: dts.map(|d| composition_offset_90k(pts, d)),
-            nalus,
-            is_keyframe,
-            pts_known,
-        },
-        DemuxedFrame::H265 { nalus, pts, is_keyframe, pts_known, dts } => DemuxedFrame::H265 {
-            pts: state.map_video_timestamp(pts, pts_known, &config.id),
-            dts: dts.map(|d| composition_offset_90k(pts, d)),
-            nalus,
-            is_keyframe,
-            pts_known,
-        },
+        DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known, dts } => {
+            let offset = dts.map(|d| composition_offset_90k(pts, d));
+            DemuxedFrame::H264 {
+                pts: state.map_video_timestamp(pts, offset.unwrap_or(0), pts_known, &config.id),
+                dts: offset,
+                nalus,
+                is_keyframe,
+                pts_known,
+            }
+        }
+        DemuxedFrame::H265 { nalus, pts, is_keyframe, pts_known, dts } => {
+            let offset = dts.map(|d| composition_offset_90k(pts, d));
+            DemuxedFrame::H265 {
+                pts: state.map_video_timestamp(pts, offset.unwrap_or(0), pts_known, &config.id),
+                dts: offset,
+                nalus,
+                is_keyframe,
+                pts_known,
+            }
+        }
         DemuxedFrame::Aac { data, pts, config: aac } => DemuxedFrame::Aac {
             pts: state.map_timestamp(timeline::Track::Audio, pts, &config.id),
             data,
@@ -2239,7 +2257,7 @@ async fn handle_frame(
             data,
         },
         DemuxedFrame::Mpeg2 { es, pts, is_keyframe, pts_known } => DemuxedFrame::Mpeg2 {
-            pts: state.map_video_timestamp(pts, pts_known, &config.id),
+            pts: state.map_video_timestamp(pts, 0, pts_known, &config.id),
             es,
             is_keyframe,
             pts_known,

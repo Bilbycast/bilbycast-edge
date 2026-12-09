@@ -1559,6 +1559,141 @@ async fn a_sparsely_stamped_source_jumping_between_its_stamps_is_published_in_st
     }
 }
 
+/// A source sending one B-frame (IBP) that stamps every picture until, at
+/// picture 255, it stamps only its random-access points, 2 s apart — an
+/// input switch to another encoder, with or without the stream
+/// discontinuity — its clock jumping 1.5 s or 2 s forward there on both
+/// tracks, the audio level with its pictures in the mux or 300 ms ahead, is
+/// published with its audio and video in step after the jump: every
+/// segment after it has its first picture and first audio frame on one
+/// offset from the source, and no picture under a frame or over two. In
+/// decode order its presentation times step by two frames and one back
+/// (f, 3f, 2f, 5f, 4f): the output's timeline, learning the frame from two
+/// pictures stamped in a row by their PTS, took two, placed the first GOP
+/// after the jump two frames apart, its stamp a GOP behind them, and put
+/// the video on an offset of its own seconds off its audio for good. It
+/// learns the frame from the decode times the PES give, as the segmenter
+/// places the pictures.
+#[tokio::test]
+async fn a_b_frame_source_that_stops_stamping_every_picture_as_its_clock_jumps_is_published_in_step() {
+    const GOP: u64 = 50;
+    const AT: u64 = 5 * 51;
+    for (step, lead, discontinuity, flow) in [
+        (180_000i64, 0i64, false, "edge212-ibp-jump-level"),
+        (135_000, 27_000, false, "edge212-ibp-jump-lead"),
+        (180_000, 0, true, "edge212-ibp-switch-level"),
+        (135_000, 27_000, true, "edge212-ibp-switch-lead"),
+    ] {
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        let mut n = 0u64;
+        for i in 0..AT + 5 * GOP {
+            while (n * AAC_90K) as i64 <= (i * PIC_90K) as i64 + lead {
+                let own = BASE + n * AAC_90K;
+                let frame = if n * AAC_90K >= AT * PIC_90K {
+                    aac_frame(B, n, own.wrapping_add_signed(step))
+                } else {
+                    aac_frame(A, n, own)
+                };
+                out.frame_in(frame).await;
+                n += 1;
+            }
+            if discontinuity && i == AT {
+                out.frame_in(DemuxedFrame::Discontinuity).await;
+            }
+            let dts = BASE + i * PIC_90K;
+            if i < AT {
+                // GOPs of 51 pictures in decode order: the IDR presenting a
+                // frame on, then P and B pictures by turns, each P
+                // presenting two frames on and each B as it decodes.
+                let (nalus, key, offset) = match i % 51 {
+                    0 => (from(i as u8, cap_idr()), true, PIC_90K),
+                    k if k % 2 == 1 => (p(), false, 2 * PIC_90K),
+                    _ => (vec![AUD.to_vec(), slice(Pic::B)], false, 0),
+                };
+                out.at(false, nalus, key, dts + offset, (offset > 0).then_some(dts)).await;
+            } else if (i - AT).is_multiple_of(GOP) {
+                let dts = dts.wrapping_add_signed(step);
+                out.at(false, from(i as u8, cap_idr()), true, dts + PIC_90K, Some(dts)).await;
+            } else {
+                out.frame_in(DemuxedFrame::H264 { nalus: p(), pts: 0, is_keyframe: false, pts_known: false, dts: None })
+                    .await;
+                out.clock += TICK;
+            }
+        }
+        let segs = published_runs(&out.origin);
+        let after: Vec<_> = segs.iter().filter(|seg| audio_frames(seg).iter().any(|f| f.2 == B)).collect();
+        assert!(after.len() >= 3, "{flow}: {} segments carry the source after the jump", after.len());
+        for seg in after.iter().skip(1) {
+            let video = &seg[&fmp4::VIDEO_TRACK_ID];
+            let first = audio_frames(seg)[0];
+            assert_eq!(first.2, B, "{flow}");
+            let audio_off = first.0 as i64 - ts_48k(BASE + u64::from(first.3) * AAC_90K) as i64;
+            let mark = video_sources(seg)[0];
+            let pic = (0..5).map(|m| AT + m * GOP).find(|i| *i as u8 == mark).expect("a random-access point");
+            let video_off = ts_48k(video.base) as i64 - ts_48k(BASE + pic * PIC_90K) as i64;
+            assert!((video_off - audio_off).abs() <= 1_024, "{flow}: picture {pic}: video {video_off}, audio {audio_off}");
+            let each: Vec<u32> = video.samples.iter().map(|s| s.0).collect();
+            assert!(each.iter().all(|d| (PIC_90K..=2 * PIC_90K).contains(&u64::from(*d))), "{flow}: {each:?}");
+        }
+    }
+}
+
+/// A 25 fps source with audio stamping only its IDRs, switched to a
+/// video-only source at 50 fps stamping only its IDRs — 2 s GOPs either
+/// side — is published on its own clock: every picture of the new source
+/// a 50 fps frame, each of its segments opening at its IDR's own decode
+/// time. The old source's audio, stopped at the switch, was still asked
+/// about the new source's first span by its last timestamp — taken for
+/// quiet only once the video's stamps had come three seconds past it, a
+/// GOP late — and refused the 20 ms frame the span showed: that GOP was
+/// placed 40 ms a picture, published at half speed, and every segment
+/// after it 2 s off its clock.
+#[tokio::test]
+async fn a_switch_to_a_video_only_source_at_another_frame_rate_is_published_on_its_clock() {
+    const AT: u64 = 300;
+    const GOP_A: u64 = 50;
+    const GOP_B: u64 = 100;
+    const FRAME_50: u64 = 1_800;
+    let mut out = Direct::on_flow("edge212-switch-video-only-50", Duration::from_secs(300)).await;
+    let mut n = 0;
+    for i in 0..AT {
+        while n * AAC_90K <= i * PIC_90K {
+            out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+            n += 1;
+        }
+        if i % GOP_A == 0 {
+            out.at(false, from(A, cap_idr()), true, BASE + i * PIC_90K, None).await;
+        } else {
+            let nalus = from(A, p());
+            out.frame_in(DemuxedFrame::H264 { nalus, pts: 0, is_keyframe: false, pts_known: false, dts: None }).await;
+            out.clock += TICK;
+        }
+    }
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    let start = BASE + AT * PIC_90K;
+    for k in 0..6 * GOP_B {
+        let (nalus, pts_known) = if k % GOP_B == 0 {
+            // Each IDR marked with its GOP's number.
+            (from(0xC0 + (k / GOP_B) as u8, cap_idr()), true)
+        } else {
+            (from(B, p()), false)
+        };
+        let pts = if pts_known { start + k * FRAME_50 } else { 0 };
+        out.frame_in(DemuxedFrame::H264 { nalus, pts, is_keyframe: pts_known, pts_known, dts: None }).await;
+        out.clock += Duration::from_millis(20);
+    }
+    let segs = published_runs(&out.origin);
+    let new: Vec<_> = segs.iter().filter(|seg| video_sources(seg).first().is_some_and(|m| m & 0xF0 == 0xC0)).collect();
+    assert!(new.len() >= 4, "{} segments of the new source", new.len());
+    for seg in new {
+        let video = &seg[&fmp4::VIDEO_TRACK_ID];
+        let gop = u64::from(video_sources(seg)[0] - 0xC0);
+        assert_eq!(video.base, start + gop * GOP_B * FRAME_50, "GOP {gop}: on the source's clock");
+        let each: Vec<u32> = video.samples.iter().map(|s| s.0).collect();
+        assert!(each.iter().all(|d| u64::from(*d) == FRAME_50), "GOP {gop}: {each:?}");
+    }
+}
+
 /// A video-only source at 50 fps stamping only its IDRs, 2 s or 1.2 s
 /// apart, is published on its own clock: each segment a GOP, every picture
 /// a frame. Each stamp was a step past the video's own window, which the

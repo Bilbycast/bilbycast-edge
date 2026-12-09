@@ -598,24 +598,42 @@ pictures whose PES carried no timestamp, each a frame past the one before
 it, as the segmenter places them — by the frame the span to the next stamp
 shows over them where that is 5–200 ms a picture, else the one last shown
 (see [Decode order](#decode-order)) — so the next stamp is judged against
-the last of them. A span can hide a jump, though: three source seconds over
-fifty pictures is a plausible 60 ms a picture. So a frame that would move
-the pictures half a window (0.5 s) or more off the frame already learned
-(from earlier spans, or from two stamped pictures in a row) is taken only
-where the audio shows the source ran on — the stamp, on the video's offset,
-keeps its relation to the audio's newest within the timeline's own 1 s
-window — or there is no audio, or it has gone quiet; otherwise the pictures
+the last of them. Spans and frames are of decode times, the PTS less the
+composition offset the PES gave, as the segmenter learns them: in decode
+order a B-frame source's presentation times step by two frames and more
+(an IBP source's f, 3f, 2f, 5f, 4f), so two stamped pictures in a row,
+taken by their PTS, taught two frames, and such a source that then stopped
+stamping every picture as its clock jumped had its pictures placed two
+frames apart and its audio and video 2–7 s apart for good. (An MPEG-2
+source's PES give no decode time the demuxer surfaces, so its frame is
+still learned from its PTS.) A span can hide a jump, though: three source
+seconds over fifty pictures is a plausible 60 ms a picture. So a frame
+that would move the pictures half a window (0.5 s) or more off the frame
+already learned (from earlier spans, or from two stamped pictures in a
+row) is taken only where the audio shows the source ran on — the stamp,
+on the video's offset, keeps its relation to the audio's newest within the
+timeline's own 1 s window — or there is no audio, or it has gone quiet, or
+it has stopped: no audio timestamp since the last video one, and the
+pictures handed out since the audio's last timestamp, stamped or not, at
+the frame already learned, run past the own window. Otherwise the pictures
 are placed by the frame already learned and the stamp is judged as a step
 against them, so the video takes the jump the audio takes. Taking every
 plausible span as frames, a source stamping only its random-access points
 that jumped 1.2 s to several seconds mid-GOP had the jump stretched or
 squashed into its GOP's pictures and kept on the video's offset, while the
 audio, stamped every frame, took it as a jump: A/V apart by the jump for
-good. Left as it is: a fully stamped source that, at the moment its clock
-jumps forward 1.5–2.5 s, also goes over to stamping only the random-access
-points of 4 s GOPs at twice its frame rate, its video at or ahead of its
-audio in the mux, keeps the frame it stamped at, and its video stays apart
-from its audio. Judged against the last stamp
+good. Gone quiet is judged on the stamps, three seconds of them past the
+audio's last, which a source stamping only its 2 s random-access points
+reaches a GOP late: a switch to a video-only such feed at another frame
+rate had its first GOP's frame refused by the old source's stopped audio,
+that GOP published at half or double speed, and the video 2 s off its
+clock for good. Left as it is: a fully stamped source that, at the moment
+its clock jumps forward 1–2.5 s, also goes over to stamping only the
+random-access points of GOPs of 2 s or more at a frame rate higher by
+half or more (at less than twice its rate 3–4 s GOPs only; a B-frame
+source's 1 s GOPs too at 2.4 times its rate and more), its video at or
+ahead of its audio in the mux, keeps the frame it stamped at, and its
+video stays apart from its audio. Judged against the last stamp
 alone, a source stamping only its random-access points had every stamp a
 step past its own window, closed a frame on a video-only output, and one
 stepping back under a second behind that stamp — three seconds behind its

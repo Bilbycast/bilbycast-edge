@@ -116,15 +116,18 @@
 //! timestamp: a picture whose PES carried none
 //! ([`CmafTimeline::note_unstamped_picture`]) is placed a frame past the one
 //! before it by the segmenter, and the next timestamp is judged against
-//! the last of them — the frame the span between two timestamps shows over
+//! the last of them — the frame the span between two decode times shows over
 //! the pictures between, as the segmenter learns it, or, where that frame
 //! would move them half a window or more off the frame already learned and
-//! the audio does not show the source ran on (the stamp keeps its A/V
-//! relation within the own window), the frame already learned, two stamped
-//! pictures in a row teaching it too: a span can hide a jump (three source
-//! seconds over fifty pictures is a plausible 60 ms a picture), and taken
-//! as frames, the jump left the video on its offset while the audio,
-//! stamped every frame, took it as a jump — A/V apart for good. Judged
+//! the audio, still sending, does not show the source ran on (the stamp
+//! keeps its A/V relation within the own window), the frame already
+//! learned, the decode times of two stamped pictures in a row teaching it
+//! too: a span can hide a jump (three source seconds over fifty pictures is
+//! a plausible 60 ms a picture), and taken as frames, the jump left the
+//! video on its offset while the audio, stamped every frame, took it as a
+//! jump — A/V apart for good. Audio that has had no timestamp for longer
+//! than the own window, by the pictures since at the frame learned, has
+//! stopped, and is not asked ([`CmafTimeline::map`]). Judged
 //! against the last timestamp alone, a source stamping only its
 //! random-access points had each stamp less than a second on a step past
 //! its own window — closed a frame on a video-only output, its segments
@@ -213,6 +216,12 @@ struct Line {
     /// video is mapped before the picture ahead of the gap.
     other_at_last: u64,
     other_at_prev: u64,
+    /// The pictures handed out since the other track last had a timestamp,
+    /// stamped or not (video; the audio's own timestamps since the video's
+    /// last on the audio's line, read by nothing): how long the other track
+    /// has gone without one, which its `advance` and this track's do not
+    /// say of a sparsely stamped source (see [`CmafTimeline::map`]).
+    since_other: u64,
     /// How many times the source has stepped this track forward further than
     /// any frame, and the other track's count when this one had its last
     /// timestamp but one: the other leaping since shows a step of this
@@ -233,17 +242,21 @@ struct Line {
     continue_at: Option<u64>,
     /// Pictures handed out without a timestamp since the track's last one
     /// ([`CmafTimeline::note_unstamped_picture`]), and the frame they step
-    /// by: the span between two timestamps over the pictures it covers,
+    /// by: the span between two decode times over the pictures it covers,
     /// where that is a plausible one (`segmenter::PLAUSIBLE_FRAME_STEP_90K`)
     /// and nothing shows it to hide a jump (see [`CmafTimeline::map`]), or
-    /// the smallest recent step between two pictures each stamped
-    /// (`stamped_steps`, since the last picture without one). Video only, of
-    /// a source that stamps one picture in a few or only its random-access
-    /// points; with none, the track is judged as before.
+    /// the smallest recent step between the decode times of two pictures
+    /// each stamped (`stamped_steps`, since the last picture without one).
+    /// Video only, of a source that stamps one picture in a few or only its
+    /// random-access points; with none, the track is judged as before.
+    /// `last_decode` is the decode time of the track's last timestamp
+    /// ([`CmafTimeline::map_picture`]; the timestamp itself where none is
+    /// given).
     unstamped: u64,
     frame: Option<u64>,
     stamped_steps: [u64; STEP_HISTORY],
     n_stamped_steps: usize,
+    last_decode: Option<u64>,
     /// This track's output timestamp less the other's newest, at its last
     /// timestamp: whether a timestamp after pictures without one keeps the
     /// A/V relation on the track's offset.
@@ -461,6 +474,7 @@ impl CmafTimeline {
     /// last one went, not against the last alone (see [`Self::map`]).
     pub fn note_unstamped_picture(&mut self) {
         self.video.unstamped = self.video.unstamped.saturating_add(1);
+        self.video.since_other = self.video.since_other.saturating_add(1);
     }
 
     /// Map a source timestamp (90 kHz) of `track` onto the output timeline.
@@ -476,11 +490,14 @@ impl CmafTimeline {
     /// a frame that would move those pictures half a window or more off the
     /// one already learned only where the audio shows the source ran on
     /// (this timestamp keeps its A/V relation within the own window), or
-    /// there is no audio to ask, as a span can hide a jump. Its own window,
-    /// the offsets that fit and a new offset's step are all measured from
-    /// the last of them. A span learned unchecked took a jump of a second or
-    /// more as frames, the video on its offset and the audio stepping: A/V
-    /// apart for good. Judged against the last timestamp
+    /// there is no audio to ask — none, gone quiet, or stopped: no audio
+    /// timestamp since the last video one, the pictures since, at the frame
+    /// learned, running past the own window — as a span can hide a jump.
+    /// Spans and frames are of decode times ([`Self::map_picture`]). Its own
+    /// window, the offsets that fit and a new offset's step are all measured
+    /// from the last of them. A span learned unchecked took a jump of a
+    /// second or more as frames, the video on its offset and the audio
+    /// stepping: A/V apart for good. Judged against the last timestamp
     /// alone, a video-only source stamping less than once a second had every
     /// stamp taken for a step past its own window and closed a frame on, its
     /// pictures placed seconds past the next stamp; and a source stepping
@@ -489,7 +506,27 @@ impl CmafTimeline {
     /// two seconds past it, published three seconds back without its audio
     /// (edge#212).
     pub fn map(&mut self, track: Track, src: u64) -> Mapped {
+        self.map_decoding(track, src, src)
+    }
+
+    /// Map a picture's presentation timestamp `pts` (90 kHz) onto the output
+    /// timeline as [`Self::map`] does, `dts` being its decode time — its PTS
+    /// less the composition offset its PES gave, as the video segmenter
+    /// writes it. The frame is learned from decode times: in decode order
+    /// the presentation times of a B-frame source step by two frames and
+    /// more (an IBP source's f, 3f, 2f, 5f, 4f; a B-pyramid's), so two
+    /// pictures stamped in a row, taken by their PTS, taught two frames, and
+    /// a source that then stopped stamping every picture as its clock jumped
+    /// had its pictures placed two frames apart, the stamp a GOP behind
+    /// them, and A/V 2–7 s apart for good.
+    pub fn map_picture(&mut self, pts: u64, dts: u64) -> Mapped {
+        self.map_decoding(Track::Video, pts, dts)
+    }
+
+    /// [`Self::map`], `decode` being the timestamp's decode time.
+    fn map_decoding(&mut self, track: Track, src: u64, decode: u64) -> Mapped {
         let src = src & MASK_33;
+        let decode = decode & MASK_33;
         let programme = self.programme;
         let lone_gap = self.lone_gap_90k;
         let (me, other) = match track {
@@ -514,18 +551,19 @@ impl CmafTimeline {
         // track's own window (a second: the other track, read where it has
         // got to, runs up to a gap's length off a relation measured just
         // after one) — or there is no other track to ask, or it has gone
-        // quiet, or the last timestamp left no relation (one past its own
-        // window, a step the track met); otherwise they are
-        // placed by the frame learned, and the timestamp is judged as a
-        // step against them. Two timestamps on pictures in a row teach the
-        // frame too (the smallest recent step, a B-frame source's
-        // reordering aside), so a source that stops stamping every picture
-        // as its clock jumps is judged by its own frame, not one its jump
-        // shows.
+        // quiet, or it has stopped (below), or the last timestamp left no
+        // relation (one past its own window, a step the track met);
+        // otherwise they are placed by the frame learned, and the timestamp
+        // is judged as a step against them. Two timestamps on pictures in a
+        // row teach the frame too (the smallest recent step between their
+        // decode times), so a source that stops stamping every picture as
+        // its clock jumps is judged by its own frame, not one its jump
+        // shows. Spans and steps are of decode times: in decode order a
+        // B-frame source's presentation times step by two frames and more.
         let unstamped = std::mem::take(&mut me.unstamped);
         let mut placed = 0;
-        if let (Some(prev), Some(newest)) = (me.last_src, me.newest) {
-            let span = u64::try_from(circ(src, prev)).ok();
+        if let (Some(prev), Some(newest)) = (me.last_decode, me.newest) {
+            let span = u64::try_from(circ(decode, prev)).ok();
             if unstamped == 0 {
                 if let Some(step) = span.filter(|s| super::segmenter::PLAUSIBLE_FRAME_STEP_90K.contains(s)) {
                     me.stamped_steps[me.n_stamped_steps % STEP_HISTORY] = step;
@@ -540,8 +578,24 @@ impl CmafTimeline {
                 let moves_far = |f: u64, learned: u64| f.abs_diff(learned).saturating_mul(unstamped) >= HALF_WINDOW_90K;
                 let other_quiet = other.newest.is_some()
                     && me.advance.saturating_sub(other.other_at_last) > CROSS_WINDOW_90K as u64;
+                // Gone quiet is judged by this track's progress, which moves
+                // only at its stamps, a GOP behind on such a source: the
+                // audio of a switch to a video-only feed stamping only its
+                // random-access points was still asked at the next stamp,
+                // its newest the one before the switch, and a new frame
+                // there (25 to 50 fps) refused — that GOP published at half
+                // speed and the video 2 s off its clock for good. The other
+                // track has stopped when the pictures handed out since its
+                // last timestamp, at the frame learned, run past the own
+                // window: past the 700 ms MPEG-TS lets a PTS go unrepeated,
+                // with room for a frame learned at a slower rate than the
+                // source has moved to. By the frame learned, not the one in
+                // question: a jump's span stretches each picture, and a
+                // track merely between two PES would be taken for stopped.
+                let other_stopped = other.newest.is_some()
+                    && me.frame.is_some_and(|f| me.since_other.saturating_mul(f) > OWN_WINDOW_90K as u64);
                 let ran_on = match (other.newest, me.relation) {
-                    (Some(o), Some(r)) if !other_quiet => {
+                    (Some(o), Some(r)) if !other_quiet && !other_stopped => {
                         (circ((src + me.offset) & MASK_33, o) - r).unsigned_abs() <= OWN_WINDOW_90K as u64
                     }
                     _ => true,
@@ -558,6 +612,9 @@ impl CmafTimeline {
                 me.newest = Some(newest.wrapping_add(placed) & MASK_33);
             }
         }
+        me.last_decode = Some(decode);
+        me.since_other = me.since_other.saturating_add(1);
+        other.since_other = 0;
         // Whether the track's last two steps were longer than any frame's
         // (or it has had none): a slow picture source, whose pictures the
         // demuxer hands out an interval late. One long step is a few lost
@@ -2052,18 +2109,54 @@ mod tests {
     /// What each video stamp and audio frame of `sw` maps to, with where
     /// the source would have had it without the step.
     fn stepping(sw: &Stepping, stamped: impl Fn(u64) -> bool) -> Vec<(Track, u64, u64)> {
+        stepping_with(sw, &IPP, 1, stamped)
+    }
+
+    /// The order a source sends its pictures in before its step: after an
+    /// IDR presenting `delay` frames past its decode time, mini-GOPs whose
+    /// pictures present, in decode order, `pattern` frames past the
+    /// mini-GOP's start (and `delay` more). From the step on the source
+    /// sends no reordered pictures, each presenting `delay` frames past its
+    /// decode time.
+    struct Order {
+        pattern: &'static [u64],
+        delay: u64,
+    }
+
+    const IPP: Order = Order { pattern: &[0], delay: 0 };
+    /// One B-frame: decode-order PTS f, 3f, 2f, 5f, 4f, …
+    const IBP: Order = Order { pattern: &[1, 0], delay: 1 };
+    /// x264's default three B-frames with b-pyramid normal (P4 B2 b1 b3).
+    const PYRAMID: Order = Order { pattern: &[3, 1, 0, 2], delay: 1 };
+
+    /// [`stepping`] with the pictures before the step sent in `order`, each
+    /// video timestamp mapped with its decode time
+    /// ([`CmafTimeline::map_picture`]), and the audio's frames handed out
+    /// `pes` at a time, as a PES carrying that many is demuxed.
+    fn stepping_with(sw: &Stepping, order: &Order, pes: u64, stamped: impl Fn(u64) -> bool) -> Vec<(Track, u64, u64)> {
         const BASE: u64 = 900_000;
         let switch_at = sw.at * sw.f1;
         let time = |i: u64| if i < sw.at { i * sw.f1 } else { switch_at + (i - sw.at) * sw.f2 };
+        let m = order.pattern.len() as u64;
+        let presented = |i: u64| match i {
+            0 => order.delay * sw.f1,
+            i if i < sw.at => ((i - 1) / m * m + 1 + order.pattern[((i - 1) % m) as usize] + order.delay) * sw.f1,
+            i => time(i) + order.delay * sw.f1,
+        };
         let shift = |own: u64, t: u64| if t >= switch_at { own.wrapping_add_signed(sw.step) } else { own };
         let mut tl = CmafTimeline::default();
         let mut out = Vec::new();
         let mut n = 0u64;
         let audio = |tl: &mut CmafTimeline, out: &mut Vec<(Track, u64, u64)>, n: &mut u64, upto: i64| {
             while (*n * 1_920) as i64 <= upto && *n * 1_920 < sw.audio_until {
-                let own = BASE + *n * 1_920;
-                out.push((Track::Audio, tl.map(Track::Audio, shift(own, *n * 1_920)).ts, own));
-                *n += 1;
+                for _ in 0..pes {
+                    if *n * 1_920 >= sw.audio_until {
+                        break;
+                    }
+                    let own = BASE + *n * 1_920;
+                    out.push((Track::Audio, tl.map(Track::Audio, shift(own, *n * 1_920)).ts, own));
+                    *n += 1;
+                }
             }
         };
         for i in 0..sw.pictures {
@@ -2072,8 +2165,9 @@ mod tests {
                 audio(&mut tl, &mut out, &mut n, t + sw.lead);
             }
             if stamped(i) {
-                let own = BASE + time(i);
-                out.push((Track::Video, tl.map(Track::Video, shift(own, time(i))).ts, own));
+                let own = BASE + presented(i);
+                let (pts, dts) = (shift(own, time(i)), shift(BASE + time(i), time(i)));
+                out.push((Track::Video, tl.map_picture(pts, dts).ts, own));
             } else {
                 tl.note_unstamped_picture();
             }
@@ -2106,11 +2200,17 @@ mod tests {
     /// Whether the video and the audio end on one offset — the source's own
     /// A/V relation — with every video stamp past the one before.
     fn av_in_step(out: &[(Track, u64, u64)]) -> bool {
+        let video: Vec<u64> = out.iter().filter(|(t, ..)| *t == Track::Video).map(|&(_, ts, _)| ts).collect();
+        av_together(out) && video.windows(2).all(|w| circ(w[1], w[0]) > 0)
+    }
+
+    /// Whether the video and the audio end on one offset, the stamps of a
+    /// B-frame source stepping back in decode order as they may.
+    fn av_together(out: &[(Track, u64, u64)]) -> bool {
         let last = |track: Track| {
             out.iter().rev().find(|(t, ..)| *t == track).map(|&(_, ts, own)| circ(ts, own)).unwrap()
         };
-        let video: Vec<u64> = out.iter().filter(|(t, ..)| *t == Track::Video).map(|&(_, ts, _)| ts).collect();
-        last(Track::Video) == last(Track::Audio) && video.windows(2).all(|w| circ(w[1], w[0]) > 0)
+        last(Track::Video) == last(Track::Audio)
     }
 
     /// A source stamping only its random-access points whose clock steps
@@ -2203,6 +2303,36 @@ mod tests {
         }
     }
 
+    /// The B-frame sources of the test above: one B-frame (IBP), and x264's
+    /// default B-pyramid, stamping every picture until 250, their clock
+    /// jumping there as they stop. In decode order their presentation times
+    /// step by two frames and more (f, 3f, 2f, 5f, 4f), so the frame two
+    /// pictures stamped in a row taught, by their PTS, was two frames: the
+    /// first GOP's pictures were placed two frames apart, its stamp landed
+    /// a GOP behind them, and the video opened an offset past them while
+    /// the audio took the jump — A/V 2–7 s apart for good. The frame is
+    /// learned from their decode times.
+    #[test]
+    fn a_b_frame_source_that_stops_stamping_every_picture_as_its_clock_jumps_keeps_audio_and_video_together() {
+        let cases = [
+            (3_600u64, 50u64, 180_000i64),
+            (3_600, 100, 108_000),
+            (3_600, 100, 135_000),
+            (1_800, 50, 135_000),
+            (1_800, 100, 180_000),
+        ];
+        for (name, order) in [("IBP", &IBP), ("B-pyramid", &PYRAMID)] {
+            for (f2, gop, step) in cases {
+                for lead in [27_000i64, 0, -1, -27_000] {
+                    let sw = Stepping { f1: 3_600, f2, at: 250, step, lead, pictures: 250 + 5 * gop, audio_until: u64::MAX };
+                    let out = stepping_with(&sw, order, 1, |i| i < 250 || (i - 250) % gop == 0);
+                    let ends = ending(&out);
+                    assert!(av_together(&out), "{name}, {f2}, GOP {gop}, step {step}, lead {lead}: {ends}");
+                }
+            }
+        }
+    }
+
     /// A source stamping only its random-access points that moves to
     /// another frame rate (25 to 50 fps, and back) at a random-access point,
     /// with or without a jump of its clock there. Its next span shows the
@@ -2234,21 +2364,87 @@ mod tests {
         }
     }
 
-    /// A source stamping only its random-access points whose audio stops
-    /// (a switch to a video-only feed) and which then moves to another frame
-    /// rate stays on its own clock: with the audio gone quiet there is no
-    /// track to ask whether the new frame its span shows hides a jump, and
-    /// it is taken as the source's. Judged against the quiet audio's last
-    /// timestamp, every span was refused, each stamp landing seconds behind
-    /// the pictures placed at the old frame and continued past them.
+    /// A source stamping only its random-access points (2 s GOPs) whose
+    /// audio stops — a switch to a video-only feed — and which moves to
+    /// another frame rate stays on its own clock: with the audio stopped
+    /// there is no track to ask whether the new frame its span shows hides
+    /// a jump, and it is taken as the source's. The audio stops 8 s or 1 s
+    /// before the change, at it, or half a second after it, the change
+    /// coming at a stamp. Judged against the audio's last timestamp, every
+    /// span was refused, each stamp landing seconds behind the pictures
+    /// placed at the old frame and continued past them; and the audio taken
+    /// for quiet only once the video's stamps had come a cross window past
+    /// it — a GOP late on such a source, its progress moving at its stamps —
+    /// the first GOP of the new rate was published at half or double speed
+    /// and the video 2 s off its clock for good. It is taken for stopped
+    /// once the pictures since its last timestamp, at the frame learned,
+    /// run past the own window, wherever the stamps fall.
     #[test]
     fn a_sparsely_stamped_source_changing_frame_rate_after_its_audio_stops_stays_on_its_clock() {
         for (f1, f2) in [(3_600u64, 1_800u64), (1_800, 3_600)] {
             let (g1, g2) = (180_000 / f1, 180_000 / f2);
-            let sw = Stepping { f1, f2, at: 6 * g1, step: 0, lead: 0, pictures: 6 * g1 + 6 * g2, audio_until: 360_000 };
-            let out = stepping(&sw, |i| if i < 6 * g1 { i % g1 == 0 } else { (i - 6 * g1) % g2 == 0 });
-            let wrong: Vec<_> = out.iter().filter(|(_, ts, own)| ts != own).collect();
-            assert!(wrong.is_empty(), "{f1} to {f2}: {wrong:?}");
+            let change = 6 * g1 * f1;
+            for stops in [change - 720_000, change - 90_000, change, change + 45_000] {
+                let sw = Stepping { f1, f2, at: 6 * g1, step: 0, lead: 0, pictures: 6 * g1 + 6 * g2, audio_until: stops };
+                let out = stepping(&sw, |i| if i < 6 * g1 { i % g1 == 0 } else { (i - 6 * g1) % g2 == 0 });
+                let wrong: Vec<_> = out.iter().filter(|(_, ts, own)| ts != own).collect();
+                assert!(wrong.is_empty(), "{f1} to {f2}, audio stopping at {stops}: {wrong:?}");
+            }
+        }
+    }
+
+    /// A source stamping every picture — without B-frames, with one, and a
+    /// B-pyramid — that switches to a video-only feed stamping only its
+    /// random-access points (2 s GOPs), at its own frame rate or another,
+    /// its audio stopping at the switch or a second before it, stays on its
+    /// own clock. The audio, stopped, is not asked about the new feed's
+    /// spans; the pictures it has gone without a timestamp for count the
+    /// stamped ones before the switch. Asked, its last timestamp put the
+    /// first GOP's span out of relation, the frame it showed was refused,
+    /// and the video went 2–8 s off its clock for good.
+    #[test]
+    fn a_fully_stamped_source_switching_to_a_video_only_sparsely_stamped_feed_stays_on_its_clock() {
+        for (name, order) in [("IPP", &IPP), ("IBP", &IBP), ("B-pyramid", &PYRAMID)] {
+            for (f1, f2) in [(3_600u64, 3_600u64), (3_600, 1_800), (1_800, 3_600), (1_800, 1_800)] {
+                let (at, gop) = (500, 180_000 / f2);
+                for before in [0, 90_000] {
+                    let sw = Stepping {
+                        f1,
+                        f2,
+                        at,
+                        step: 0,
+                        lead: 0,
+                        pictures: at + 5 * gop,
+                        audio_until: at * f1 - before,
+                    };
+                    let out = stepping_with(&sw, order, 1, |i| i < at || (i - at) % gop == 0);
+                    let wrong: Vec<_> =
+                        out.iter().filter(|(t, ts, own)| *t == Track::Video && ts != own).collect();
+                    assert!(wrong.is_empty(), "{name}, {f1} to {f2}, audio stopping {before} before: {wrong:?}");
+                }
+            }
+        }
+    }
+
+    /// A source stamping one picture in a few whose audio comes in long PES
+    /// — 341 ms, or 683 ms, near the 700 ms MPEG-TS lets a PTS go
+    /// unrepeated — and whose clock jumps 2–3 s between two stamps (its
+    /// frame rate doubling there, in the second case) keeps A/V together.
+    /// Between two PES the audio has had no timestamp for a few pictures,
+    /// and is asked all the same: it has not stopped, and the jump the span
+    /// hides is the audio's too. Taken for stopped by those pictures at the
+    /// frame the span shows, which the jump stretches, or past 700 ms at
+    /// the frame learned, twice the new one, the span was learned and A/V
+    /// ended apart by the jump.
+    #[test]
+    fn a_sparsely_stamped_source_whose_audio_comes_in_long_pes_is_asked_between_them() {
+        // (audio frames a PES, frame from the jump on, GOP, jump, lead, phase)
+        let cases = [(16u64, 3_600u64, 25u64, 270_000i64, 27_000i64, 1u64), (32, 1_800, 50, 180_000, 0, 2)];
+        for (pes, f2, gop, step, lead, phase) in cases {
+            let at = 12 * gop.max(20) + phase * gop / 3;
+            let sw = Stepping { f1: 3_600, f2, at, step, lead, pictures: at + 8 * gop.max(20), audio_until: u64::MAX };
+            let out = stepping_with(&sw, &IPP, pes, |i| i % gop == 0);
+            assert!(av_in_step(&out), "{pes} a PES, {f2}, GOP {gop}, step {step}, lead {lead}: {}", ending(&out));
         }
     }
 }
