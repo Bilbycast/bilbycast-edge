@@ -34,8 +34,8 @@
 use std::ops::Range;
 
 use super::ts_parse::{
-    max_section_length, mpeg2_crc32, ts_cc, ts_payload_offset, ts_pusi, TS_PACKET_SIZE,
-    TS_SYNC_BYTE,
+    announces_next, max_section_length, mpeg2_crc32, ts_cc, ts_payload_offset, ts_pusi,
+    TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
 
 // ───────────────────────────── PMT view ─────────────────────────────
@@ -118,19 +118,30 @@ pub fn is_pmt_for(section: &[u8], program_number: u16) -> bool {
         && u16::from_be_bytes([section[3], section[4]]) == program_number
 }
 
-/// Index of `program`'s PMT among a unit's sections. An exact
+/// Index of `program`'s PMT in force among a unit's sections. An exact
 /// program_number match wins; when the PAT maps no other program to the
 /// PID (`pid_shared == false`) the first long-form PMT is accepted too, as
 /// every parser did before, so a mux whose PMT program_number disagrees
 /// with its PAT keeps working.
+///
+/// A PMT announcing the next one (`current_next_indicator` 0,
+/// [`announces_next`]) is never the program's PMT: the TS demuxer, the
+/// display's audio meter, the HLS audio remux and the transcode replacers
+/// read the program's streams from it, and a replacer rebuilds it. Taken
+/// for it, an announced PMT changing the audio or video made a replacer
+/// reset its source state at every repetition, and its content-tracked
+/// output version stepped at every one, so downstream saw the PMT in force
+/// change version each time (edge#212). It goes out as it came, beside the
+/// one in force.
 pub fn pmt_index(sections: &[Vec<u8>], program: u16, pid_shared: bool) -> Option<usize> {
-    sections.iter().position(|s| is_pmt_for(s, program)).or_else(|| {
+    let in_force = |s: &Vec<u8>| !announces_next(s, 0);
+    sections.iter().position(|s| is_pmt_for(s, program) && in_force(s)).or_else(|| {
         if pid_shared {
             None
         } else {
             sections
                 .iter()
-                .position(|s| s.len() >= 5 && s[0] == 0x02 && s[1] & 0x80 != 0)
+                .position(|s| s.len() >= 5 && s[0] == 0x02 && s[1] & 0x80 != 0 && in_force(s))
         }
     })
 }
@@ -957,17 +968,20 @@ impl PsiUnitStage {
     }
 }
 
-/// Re-stamp `version` into every long-form PMT section of a cached PMT-PID
-/// unit (its source packets, first one PUSI), recomputing each CRC, and
-/// lay the unit out again over the same packets. Other sections — a 0xC0
-/// table ahead of the PMT — stay byte-identical. Used by the input-switch
-/// PSI injection, which used to stamp the section at the pointer target of
-/// the unit's FIRST packet only: a short-form 0xC0 table got a "version"
-/// and a "CRC" written over its data, and a PMT continuing into a second
-/// packet could not be stamped at all. Returns the packets unchanged when
-/// they do not reassemble into a complete unit.
-pub fn restamp_pmt_unit(
+/// Re-stamp `version` into every section of `table_id` in force in a cached
+/// PAT or PMT-PID unit (its source packets, first one PUSI), recomputing
+/// each CRC, and lay the unit out again over the same packets. Other
+/// sections — a 0xC0 table ahead of the PMT, a table announcing the next
+/// one (`current_next_indicator` 0, [`announces_next`]) — stay
+/// byte-identical. Used by the input-switch PSI injection, which used to
+/// stamp the section at the pointer target of the unit's FIRST packet only:
+/// a short-form 0xC0 table got a "version" and a "CRC" written over its
+/// data, and a table continuing into a second packet could not be stamped
+/// at all. Returns the packets unchanged when they do not reassemble into a
+/// complete unit.
+pub fn restamp_psi_unit(
     packets: &[[u8; TS_PACKET_SIZE]],
+    table_id: u8,
     version: u8,
 ) -> Vec<[u8; TS_PACKET_SIZE]> {
     let mut stage = PsiUnitStage::new("psi_restamp");
@@ -983,7 +997,8 @@ pub fn restamp_pmt_unit(
     };
     for i in 0..unit.sections().len() {
         let mut section = unit.sections()[i].clone();
-        if section.first() == Some(&0x02)
+        if section.first() == Some(&table_id)
+            && !announces_next(&section, 0)
             && super::ts_parse::set_psi_version_at(&mut section, 0, version)
         {
             unit.replace_section(i, section);
@@ -1577,11 +1592,57 @@ mod tests {
         assert!(verify_psi_crc(&out, 13));
     }
 
+    /// A PMT announcing the next one is never the program's PMT, whether it
+    /// matches the program or is the first PMT on an unshared PID; the PMT
+    /// in force behind it is.
+    #[test]
+    fn pmt_index_passes_an_announced_pmt_over() {
+        use crate::engine::ts_test_fixtures::announced_section;
+        let es: &[(u8, u16, &[u8])] = &[(0x1B, 0x200, &[])];
+        let next = announced_section(pmt_section(1, 1, 0x200, &[], es));
+        let now = pmt_section(1, 0, 0x200, &[], es);
+        let other = pmt_section(2, 0, 0x300, &[], es);
+        assert_eq!(pmt_index(&[next.clone(), now.clone()], 1, false), Some(1));
+        assert_eq!(pmt_index(&[next.clone(), now], 1, true), Some(1));
+        assert_eq!(pmt_index(&[next.clone(), other.clone()], 1, false), Some(1), "first in force");
+        assert_eq!(pmt_index(std::slice::from_ref(&next), 1, false), None);
+        assert_eq!(pmt_index(&[next, other], 1, true), None);
+    }
+
+    /// A restamp stamps the table in force and leaves a table announced for
+    /// next, beside it in the unit, byte for byte as it came: stamped, it
+    /// went out at the switch's version, the one version of the table with
+    /// two contents.
+    #[test]
+    fn restamp_spares_a_table_announced_for_next() {
+        use crate::engine::ts_test_fixtures::{announced_section, pat_section};
+        let es: &[(u8, u16, &[u8])] = &[(0x1B, 0x200, &[])];
+        let next = announced_section(pmt_section(1, 4, 0x200, &[], es));
+        let now = pmt_section(1, 3, 0x200, &[], es);
+        let unit = packetize_sections(0x100, &[&now, &next], 0);
+        let out = restamp_psi_unit(&unit, 0x02, 9);
+        let mut asm = crate::engine::ts_parse::SectionAssembler::new();
+        let got: Vec<Vec<u8>> = asm.push_packet(&out[0]).map(|s| s.to_vec()).collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0][5] >> 1) & 0x1F, 9, "the table in force takes the stamp");
+        assert!(crc_ok(&got[0]));
+        assert_eq!(got[1], next, "the next table as it came");
+        // A PAT unit: its PAT is stamped, an announced PAT left alone.
+        let pat_now = pat_section(&[(1, 0x100)], 3);
+        let pat_next = announced_section(pat_section(&[(1, 0x101)], 4));
+        let unit = packetize_sections(0, &[&pat_now, &pat_next], 0);
+        let out = restamp_psi_unit(&unit, 0x00, 9);
+        let got: Vec<Vec<u8>> = asm.push_packet(&out[0]).map(|s| s.to_vec()).collect();
+        assert_eq!((got[0][5] >> 1) & 0x1F, 9);
+        assert!(crc_ok(&got[0]));
+        assert_eq!(got[1], pat_next);
+    }
+
     #[test]
     fn restamp_reaches_a_two_packet_pmt_and_spares_other_sections() {
         let (sec, _) = two_packet_pmt(7, 3);
         let pkts = packetize_sections(0x40, &[&sec], 5);
-        let out = restamp_pmt_unit(&pkts, 11);
+        let out = restamp_psi_unit(&pkts, 0x02, 11);
         assert_eq!(out.len(), 2);
         let mut asm = crate::engine::ts_parse::SectionAssembler::new();
         let got: Vec<Vec<u8>> = out.iter().flat_map(|p| asm.push_packet(p).map(|s| s.to_vec()).collect::<Vec<_>>()).collect();
@@ -1590,7 +1651,7 @@ mod tests {
         assert!(crc_ok(&got[0]));
         // VH1: the 0xC0 section ahead of the PMT is untouched.
         let vh1 = vh1_pmt_packet();
-        let out = restamp_pmt_unit(&[vh1], 4);
+        let out = restamp_psi_unit(&[vh1], 0x02, 4);
         assert_eq!(&out[0][..VH1_PMT_OFFSET], &vh1[..VH1_PMT_OFFSET]);
         assert_eq!((out[0][VH1_PMT_OFFSET + 5] >> 1) & 0x1F, 4);
         assert!(verify_psi_crc(&out[0], VH1_PMT_OFFSET));

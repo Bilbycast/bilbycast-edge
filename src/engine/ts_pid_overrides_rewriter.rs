@@ -64,8 +64,9 @@ use crate::config::models::{TsPidOverridesEntry, TsPidOverridesMap};
 
 use super::packet::RtpPacket;
 use super::ts_parse::{
-    descriptor_audio_kind, descriptors_indicate_text_service, mpeg2_crc32, parse_pat_programs,
-    psi_crc_offset, ts_has_adaptation, ts_pid, ts_pusi, PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
+    descriptor_audio_kind, descriptors_indicate_text_service, mpeg2_crc32, parse_pat_programs_at,
+    pat_section_offset, psi_crc_offset, sections_in_packet, ts_pid, ts_pusi, PAT_PID,
+    TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
 use super::ts_pmt_edit::{parse_pmt, rebuild_pmt_section, EsEdit, PmtEdit, PsiUnit, PsiUnitStage};
 
@@ -253,16 +254,23 @@ impl TsPidOverridesRewriter {
     }
 
     /// Parse PAT, learn program → PMT_PID mapping, and seed remaps for
-    /// programs whose entries override `pmt_pid`.
+    /// programs whose entries override `pmt_pid`. A PAT announcing the next
+    /// one (`current_next_indicator` 0) is rewritten on its way out like any
+    /// PAT, but teaches nothing: read as the PAT in force, one naming other
+    /// PMT PIDs took the program's real PMT out of the map, so it went out
+    /// unedited until the next PAT in force.
     fn observe_pat(&mut self, pkt: &[u8]) {
+        let Some(at) = pat_section_offset(pkt) else {
+            return;
+        };
         // Skip if the version hasn't bumped.
-        let version = pat_version(pkt);
+        let version = pat_version(pkt, at);
         if version.is_some() && self.last_pat_version == version {
             return;
         }
         self.last_pat_version = version;
         self.pmt_pid_to_program.clear();
-        let pat_programs = parse_pat_programs(pkt);
+        let pat_programs = parse_pat_programs_at(pkt, at);
         self.shared_pmt_pids = pat_programs
             .iter()
             .filter(|(_, pid)| pat_programs.iter().filter(|(_, p)| p == pid).count() > 1)
@@ -455,8 +463,9 @@ impl TsPidOverridesRewriter {
 
     /// Emit a (possibly-rewritten) PAT.
     fn emit_pat(&self, pkt: &[u8], out: &mut Vec<u8>) {
-        // Walk the PAT and rewrite any program_map_PID entries we have
-        // overrides for. Re-CRC the section.
+        // Walk every PAT section in the packet and rewrite any
+        // program_map_PID entries we have overrides for. Re-CRC each
+        // section that changed.
         let Some(rewritten) = rewrite_pat(pkt, &self.overrides) else {
             out.extend_from_slice(pkt);
             return;
@@ -489,7 +498,13 @@ impl TsPidOverridesRewriter {
             else {
                 continue;
             };
-            self.observe_pmt(&section, program_number);
+            // A PMT announcing the next one (`current_next_indicator` 0) is
+            // rewritten like the PMT in force, but teaches nothing: learned
+            // from, it re-seeded the remaps from the announced streams, and
+            // back, at every repetition.
+            if !crate::engine::ts_parse::announces_next(&section, 0) {
+                self.observe_pmt(&section, program_number);
+            }
             let (Some(o), state) =
                 (self.overrides.get(&program_number), self.programs.get(&program_number))
             else {
@@ -549,53 +564,52 @@ fn is_unambiguous_audio_stream_type(st: u8) -> bool {
     matches!(st, 0x03 | 0x04 | 0x0F | 0x11 | 0x81 | 0x87)
 }
 
-/// Read PAT `version_number` (5 bits, 0..=31) when PUSI is set, or `None`.
-fn pat_version(pkt: &[u8]) -> Option<u8> {
-    psi_version(pkt, 0x00)
+/// Read the `version_number` (5 bits, 0..=31) of the PAT section starting at
+/// `at` ([`pat_section_offset`]), or `None` when its header is cut short.
+fn pat_version(pkt: &[u8], at: usize) -> Option<u8> {
+    (at + 6 <= TS_PACKET_SIZE).then(|| (pkt[at + 5] >> 1) & 0x1F)
 }
 
-fn psi_version(pkt: &[u8], expect_table_id: u8) -> Option<u8> {
-    if !ts_pusi(pkt) {
-        return None;
-    }
-    let mut offset = 4;
-    if ts_has_adaptation(pkt) {
-        let af_len = pkt[4] as usize;
-        offset = 5 + af_len;
-    }
-    if offset >= TS_PACKET_SIZE {
-        return None;
-    }
-    let pointer = pkt[offset] as usize;
-    offset += 1 + pointer;
-    if offset + 6 > TS_PACKET_SIZE || pkt[offset] != expect_table_id {
-        return None;
-    }
-    Some((pkt[offset + 5] >> 1) & 0x1F)
-}
-
-/// Rewrite PAT in place with new PMT PIDs from the override map.
-/// Returns the rewritten 188-byte packet, or `None` on parse failure.
+/// Rewrite, in one PAT packet, the `program_map_PID` of each program the
+/// override map moves, in every PAT section that starts in the packet — the
+/// PAT in force and one announcing the next (`current_next_indicator` 0)
+/// alike, in whatever order the source packs them — and recompute the CRC
+/// of each section that changed and ends in the packet. A section running
+/// into the next packet is rewritten as far as this one holds it, its CRC
+/// left as it came, as it always was. Returns the rewritten 188-byte
+/// packet, or `None` when the packet starts no PAT section: a packet
+/// starting no section (PUSI 0) goes out as it came, its first bytes the
+/// rest of a section, not a pointer_field.
+///
+/// It rewrote only the section at the pointer target. A source announcing
+/// its next PAT may pack it ahead of the PAT in force, and
+/// [`TsPidOverridesRewriter::observe_pat`] learns the program from the PAT
+/// in force, so that PAT went out naming the source PMT PID while the PMT
+/// went out on the overridden one, and a receiver honouring the indicator
+/// lost the program (edge#212).
 fn rewrite_pat(pkt: &[u8], overrides: &TsPidOverridesMap) -> Option<Vec<u8>> {
-    let mut buf = pkt.to_vec();
-    let mut offset = 4;
-    if ts_has_adaptation(&buf) {
-        let af_len = buf[4] as usize;
-        offset = 5 + af_len;
+    let mut buf: Option<Vec<u8>> = None;
+    for s in sections_in_packet(pkt).filter(|s| s.table_id == 0x00) {
+        let buf = buf.get_or_insert_with(|| pkt.to_vec());
+        rewrite_pat_section(buf, s.start, s.section_length, overrides);
     }
-    if offset >= TS_PACKET_SIZE {
-        return None;
+    buf
+}
+
+/// Rewrite the `program_map_PID` entries of the PAT section starting at
+/// `section_start` in one TS packet, as far as the packet holds them, and
+/// its CRC when an entry changed and the section ends in the packet.
+fn rewrite_pat_section(
+    buf: &mut [u8],
+    section_start: usize,
+    section_length: usize,
+    overrides: &TsPidOverridesMap,
+) {
+    if section_start + 8 > TS_PACKET_SIZE {
+        return;
     }
-    let pointer = buf[offset] as usize;
-    offset += 1 + pointer;
-    if offset + 8 > TS_PACKET_SIZE || buf[offset] != 0x00 {
-        return None;
-    }
-    let section_start = offset;
-    let section_length =
-        (((buf[offset + 1] & 0x0F) as usize) << 8) | (buf[offset + 2] as usize);
-    let data_start = offset + 8;
-    let data_end = (offset + 3 + section_length)
+    let data_start = section_start + 8;
+    let data_end = (section_start + 3 + section_length)
         .min(TS_PACKET_SIZE)
         .saturating_sub(4);
 
@@ -621,9 +635,6 @@ fn rewrite_pat(pkt: &[u8], overrides: &TsPidOverridesMap) -> Option<Vec<u8>> {
         buf[crc_offset + 2] = (crc >> 8) as u8;
         buf[crc_offset + 3] = crc as u8;
     }
-    // Rewrite TS-header PID too if PMT_PID itself was remapped — note that
-    // PAT_PID is fixed at 0x0000 so this only matters in the per-PMT path.
-    Some(buf)
 }
 
 /// Rebuild a complete PMT section with new PCR_PID + ES PIDs from the
@@ -981,6 +992,135 @@ mod tests {
             0x203,
             "ES audio (source 0x104) must remap to 0x203"
         );
+    }
+
+    /// A PMT naming another video PID and a PAT naming another PMT PID,
+    /// each announcing the next table (`current_next_indicator` 0), teach
+    /// the rewriter nothing: the program's video stays renamed, and the
+    /// announced video is not renamed onto it. Learned from, the PMT seeded
+    /// the remaps from the announced streams — two streams on the one
+    /// output PID — and the PAT took the program's PMT PID away, so its PMT
+    /// went out unrewritten.
+    #[test]
+    fn announced_tables_teach_nothing() {
+        use crate::engine::ts_test_fixtures::announced;
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { video_pid: Some(0x300), ..Default::default() });
+        let mut r = TsPidOverridesRewriter::new(&m);
+        let mut out = Vec::new();
+        r.process(&build_pat_packet(&[(1, 0x100)], 0), &mut out);
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+        r.process(&announced(build_pmt_packet(0x100, &[(0x1B, 0x105)], 1)), &mut out);
+        out.clear();
+        r.process(&build_es_packet(0x101), &mut out);
+        assert_eq!(ts_pid(&out), 0x300, "the program's video still renamed");
+        out.clear();
+        r.process(&build_es_packet(0x105), &mut out);
+        assert_eq!(ts_pid(&out), 0x105, "the announced video is not the program's yet");
+        r.process(&announced(build_pat_packet(&[(1, 0x110)], 1)), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+        let secs = sections_on(&out, 0x100);
+        let v = crate::engine::ts_pmt_edit::parse_pmt(&secs[0]).unwrap();
+        assert_eq!(v.es[0].pid, 0x300, "the program's PMT still rewritten");
+        out.clear();
+        r.process(&build_es_packet(0x101), &mut out);
+        assert_eq!(ts_pid(&out), 0x300, "the program's video still renamed");
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The rewriter learns the program from the
+    /// PAT in force behind it, and its version, so the program's PMT is
+    /// rewritten, and again on the PMT PID the next PAT names once the
+    /// source applies it. Passing the whole packet over, a rewriter starting
+    /// during the announcement learned no program, and its PMT went out
+    /// unedited until then (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { video_pid: Some(0x300), ..Default::default() });
+        let mut r = TsPidOverridesRewriter::new(&m);
+        let video_out = |out: &[u8], pmt_pid: u16| {
+            let secs = sections_on(out, pmt_pid);
+            crate::engine::ts_pmt_edit::parse_pmt(&secs[0]).unwrap().es[0].pid
+        };
+        let mut out = Vec::new();
+        r.process(&next_pat_then_pat_in_force(&[(1, 0x110)], &[(1, 0x100)], 0, 0), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+        assert_eq!(video_out(&out, 0x100), 0x300, "the PMT of the PAT in force rewritten");
+        // The source applies the PAT it announced (version 1).
+        r.process(&build_pat_packet(&[(1, 0x110)], 1), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x110, &[(0x1B, 0x105)], 1), &mut out);
+        assert_eq!(video_out(&out, 0x110), 0x300, "the PMT of the PAT applied rewritten");
+    }
+
+    /// A `pmt_pid` override moves the program's PMT, and every PAT section
+    /// in the packet names the PID it goes out on: the PAT in force and the
+    /// next one its source announces beside it, in either order, each with a
+    /// valid CRC. Only the section at the pointer target was rewritten, so
+    /// with the next PAT packed ahead of the PAT in force, the PAT in force
+    /// named the source PMT PID while the PMT went out on the override, and
+    /// a receiver honouring `current_next_indicator` lost the program
+    /// (edge#212).
+    #[test]
+    fn a_pmt_pid_override_is_named_by_every_pat_section_in_the_packet() {
+        use crate::engine::ts_parse::{announces_next, pat_programs_in_force};
+        use crate::engine::ts_test_fixtures::{
+            announced_section, next_pat_then_pat_in_force, packetize_sections, pat_section,
+        };
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { pmt_pid: Some(0x300), ..Default::default() });
+        let (now, next) = ([(1, 0x100), (2, 0x200)], [(1, 0x110), (2, 0x120)]);
+        let next_first = next_pat_then_pat_in_force(&next, &now, 0, 0);
+        let now_first = packetize_sections(
+            PAT_PID,
+            &[&pat_section(&now, 0), &announced_section(pat_section(&next, 1))],
+            0,
+        )[0];
+        for (order, pat) in [("next first", next_first), ("in force first", now_first)] {
+            let mut r = TsPidOverridesRewriter::new(&m);
+            let mut out = Vec::new();
+            r.process(&pat, &mut out);
+            r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+            let (pat_out, pmt_out) = out.split_at(TS_PACKET_SIZE);
+            assert_eq!(ts_pid(pmt_out), 0x300, "{order}: the PMT moved");
+            assert_eq!(
+                pat_programs_in_force(pat_out),
+                Some(vec![(1, 0x300), (2, 0x200)]),
+                "{order}: the PAT in force names the PID the PMT goes out on"
+            );
+            let sections: Vec<_> = sections_in_packet(pat_out).collect();
+            assert_eq!(sections.len(), 2, "{order}");
+            for s in &sections {
+                let end = s.start + 3 + s.section_length;
+                assert_eq!(mpeg2_crc32(&pat_out[s.start..end]), 0, "{order}: CRC");
+            }
+            let announced: Vec<_> = sections
+                .iter()
+                .filter(|s| announces_next(pat_out, s.start))
+                .map(|s| parse_pat_programs_at(pat_out, s.start))
+                .collect();
+            assert_eq!(announced, [vec![(1, 0x300), (2, 0x120)]], "{order}: the next PAT too");
+        }
+    }
+
+    /// A PAT packet starting no section (PUSI 0, the rest of a PAT spanning
+    /// packets) goes out as it came, even where its bytes read like a PAT
+    /// naming an overridden program: they are section data, not a
+    /// pointer_field and a section.
+    #[test]
+    fn a_pat_continuation_packet_goes_out_as_it_came() {
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { pmt_pid: Some(0x300), ..Default::default() });
+        let mut cont = build_pat_packet(&[(1, 0x100)], 0);
+        cont[1] &= !0x40;
+        let mut r = TsPidOverridesRewriter::new(&m);
+        let mut out = Vec::new();
+        r.process(&cont, &mut out);
+        assert_eq!(out, cont);
     }
 
     #[test]

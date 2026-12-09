@@ -382,7 +382,7 @@ fn decode_and_metrics(
 #[cfg(feature = "media-codecs")]
 fn extract_video(ts: &[u8]) -> Option<(Vec<u8>, video_codec::VideoCodec)> {
     use crate::engine::ts_parse::{
-        parse_pat_programs, ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, PAT_PID,
+        pat_programs_in_force, ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, PAT_PID,
     };
     use video_codec::VideoCodec;
 
@@ -396,8 +396,12 @@ fn extract_video(ts: &[u8]) -> Option<(Vec<u8>, video_codec::VideoCodec)> {
     let mut i = 0;
     while i + TS_PACKET_SIZE <= ts.len() {
         let pkt = &ts[i..i + TS_PACKET_SIZE];
-        if pkt[0] == TS_SYNC_BYTE && ts_pid(pkt) == PAT_PID && ts_pusi(pkt) {
-            let progs = parse_pat_programs(pkt);
+        // A PAT announcing the next one is not the PAT in force.
+        if pkt[0] == TS_SYNC_BYTE
+            && ts_pid(pkt) == PAT_PID
+            && ts_pusi(pkt)
+        {
+            let progs = pat_programs_in_force(pkt).unwrap_or_default();
             if let Some((_, pid)) = progs.into_iter().next() {
                 pmt_pid = Some(pid);
                 break;
@@ -475,8 +479,9 @@ fn parse_pmt_first_video(payload: &[u8]) -> Option<(u16, u8)> {
         return None;
     }
     // The PMT need not be the section at the pointer target: a PMT PID may
-    // carry other tables ahead of it (ATSC / DigiCipher 0xC0 sections).
-    let found = crate::engine::ts_parse::find_section_in_payload(payload, 0x02, None)?;
+    // carry other tables ahead of it (ATSC / DigiCipher 0xC0 sections). One
+    // announcing the next PMT is not the program's.
+    let found = crate::engine::ts_parse::find_section_in_force_in_payload(payload, 0x02, None)?;
     if found.start + 12 > payload.len() {
         return None;
     }
@@ -748,6 +753,28 @@ mod pmt_walk_tests {
     fn first_video_found_behind_a_private_section() {
         let pkt = crate::engine::ts_test_fixtures::vh1_pmt_packet();
         assert_eq!(parse_pmt_first_video(&pkt[4..]), Some((0x0E0F, 0x02)));
+    }
+
+    /// A sample opening on a PAT announcing the next one
+    /// (`current_next_indicator` 0), its PMT unit carrying the next PMT
+    /// ahead of the one in force, is read on the program in force. The
+    /// announced PAT used to be the sample's PAT, and the announced PMT the
+    /// program's: their PIDs carrying nothing, the sample had no video.
+    #[test]
+    fn a_sample_is_read_on_the_tables_in_force() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pes_packets, pmt_section,
+        };
+        let pmt = |video: u16, version: u8| pmt_section(1, version, video, &[], &[(0x1B, video, &[])]);
+        let mut ts = announced(pat_packet(&[(1, 0x110)], 1, 0)).to_vec();
+        ts.extend_from_slice(&pat_packet(&[(1, 0x100)], 0, 1));
+        let next = announced_section(pmt(0x105, 1));
+        ts.extend_from_slice(&packetize_sections(0x100, &[&next, &pmt(0x101, 0)], 0)[0]);
+        let au = [0u8, 0, 0, 1, 0x65, 0x88, 0x84];
+        ts.extend(pes_packets(0x101, 0xE0, &au, 900_000, &mut 0));
+        let (es, codec) = extract_video(&ts).expect("the program's video");
+        assert!(es.starts_with(&au));
+        assert!(matches!(codec, video_codec::VideoCodec::H264));
     }
 }
 

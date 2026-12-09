@@ -181,22 +181,17 @@ impl TsPidRemapper {
 
     // ── Internal helpers ────────────────────────────────────────────────
 
-    /// Parse a PAT and update our PMT-PID catalog.
+    /// Parse a PAT and update our PMT-PID catalog. A PAT announcing the next
+    /// one (`current_next_indicator` 0) is remapped on its way out like any
+    /// PAT, but is not the PAT in force: read as it, one naming other PMT
+    /// PIDs took the program's real PMT out of the catalog, so it went out
+    /// with its PIDs unmapped until the next PAT in force.
     fn observe_pat(&mut self, pkt: &[u8]) {
-        let mut sec_off = 4;
-        if ts_has_adaptation(pkt) {
-            let af_len = pkt[4] as usize;
-            sec_off = 5 + af_len;
-        }
-        if sec_off >= TS_PACKET_SIZE {
+        // The PAT in force may sit behind an announced one in the packet.
+        let Some(sec_off) = super::ts_parse::pat_section_offset(pkt) else {
             return;
-        }
-        let pointer = pkt[sec_off] as usize;
-        sec_off += 1 + pointer;
+        };
         if sec_off + 8 > TS_PACKET_SIZE {
-            return;
-        }
-        if pkt[sec_off] != 0x00 {
             return;
         }
         let version = (pkt[sec_off + 5] >> 1) & 0x1F;
@@ -205,7 +200,7 @@ impl TsPidRemapper {
         }
         self.last_pat_version = Some(version);
 
-        let programs = parse_pat_programs(pkt);
+        let programs = super::ts_parse::parse_pat_programs_at(pkt, sec_off);
         self.pmt_pids.clear();
         for (_, pmt_pid) in programs {
             self.pmt_pids.insert(pmt_pid);
@@ -214,17 +209,16 @@ impl TsPidRemapper {
     }
 
     /// Emit a PAT packet, rewriting `program_map_PID` fields for any PMT
-    /// PID that's in the remap set. Recomputes CRC.
+    /// PID that's in the remap set, CRC recomputed when one was. A packet
+    /// starting no section (PUSI 0) goes out as it came: its first bytes
+    /// are the rest of a section, not a header.
     fn emit_pat(&self, pkt: &[u8], out: &mut Vec<u8>) {
-        let mut buf = [0u8; TS_PACKET_SIZE];
-        buf.copy_from_slice(pkt);
-
-        // If no PMT PIDs are remapped at all, we can short-circuit.
-        let has_any_pmt_remap = self.pmt_pids.iter().any(|pid| self.is_mapped(*pid));
-        if !has_any_pmt_remap {
-            out.extend_from_slice(&buf);
+        if !ts_pusi(pkt) {
+            out.extend_from_slice(pkt);
             return;
         }
+        let mut buf = [0u8; TS_PACKET_SIZE];
+        buf.copy_from_slice(pkt);
 
         // Locate the section.
         let mut sec_off = 4;
@@ -252,6 +246,13 @@ impl TsPidRemapper {
         let data_end = (sec_off + 3 + section_length).min(TS_PACKET_SIZE).saturating_sub(4);
 
         // Walk entries: each is 4 bytes (program_number, reserved+pid).
+        //
+        // The PAT's own entries decide, not the catalog of PMT PIDs in force:
+        // a PAT announcing the next one (`current_next_indicator` 0) names
+        // PMT PIDs the catalog does not hold, and goes out remapped as the
+        // PAT it announces will. A PAT naming no mapped PID goes out as it
+        // came.
+        let mut changed = false;
         let mut pos = data_start;
         while pos + 4 <= data_end {
             let program_number = ((buf[pos] as u16) << 8) | buf[pos + 1] as u16;
@@ -261,8 +262,13 @@ impl TsPidRemapper {
                 let new_pid = self.target(pmt_pid);
                 buf[pos + 2] = 0xE0 | (((new_pid >> 8) & 0x1F) as u8);
                 buf[pos + 3] = (new_pid & 0xFF) as u8;
+                changed = true;
             }
             pos += 4;
+        }
+        if !changed {
+            out.extend_from_slice(pkt);
+            return;
         }
 
         // Recompute CRC over section from table_id (sec_off) to just
@@ -476,6 +482,74 @@ mod tests {
         assert_eq!(mpeg2_crc32(&secs[0]), 0);
         let v = crate::engine::ts_pmt_edit::parse_pmt(&secs[0]).unwrap();
         assert!(v.es.iter().any(|e| e.pid == 0x0300));
+    }
+
+    /// A PAT announcing the next one (`current_next_indicator` 0) is
+    /// remapped like any PAT, but names no PMT PID: the program's PMT on the
+    /// PID in force is still remapped. Read as the PAT, it took that PMT out
+    /// of the catalog, so the PMT went out with its PIDs unmapped until the
+    /// next PAT in force of another version.
+    #[test]
+    fn an_announced_pat_is_remapped_and_moves_no_pmt_pid() {
+        use crate::engine::ts_test_fixtures::announced;
+        let map: BTreeMap<u16, u16> = [(0x200, 0x400), (0x101, 0x501)].into_iter().collect();
+        let mut r = TsPidRemapper::new(&map);
+        let mut input = build_pat_packet(&[(1, 0x100)], 0).to_vec();
+        input.extend_from_slice(&announced(build_pat_packet(&[(1, 0x101)], 1)));
+        input.extend_from_slice(&build_pmt_packet(0x100, &[(0x1B, 0x200)], 0x200, 0));
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        let pkts: Vec<&[u8]> = out.chunks(TS_PACKET_SIZE).collect();
+        assert_eq!(parse_pat_programs(pkts[1]), vec![(1, 0x501)], "the next PAT remapped");
+        assert!(verify_psi_crc(pkts[1], 5));
+        let s = find_section_in_packet(pkts[2], 0x02, None).unwrap();
+        let v = crate::engine::ts_pmt_edit::parse_pmt(&pkts[2][s.start..s.end()]).unwrap();
+        assert_eq!((v.pcr_pid, v.es[0].pid), (0x400, 0x400), "the PMT in force remapped");
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The remapper reads the PAT in force behind
+    /// it, and its version, so the program's PMT goes out remapped, and
+    /// again on the PMT PID the next PAT names once the source applies it.
+    /// Passing the whole packet over, a remapper starting during the
+    /// announcement built no catalog of PMT PIDs, and the PMT went out with
+    /// its ES and PCR PIDs unmapped while the ES packets were remapped
+    /// (edge#212).
+    #[test]
+    fn a_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let map: BTreeMap<u16, u16> = [(0x200, 0x400), (0x210, 0x410)].into_iter().collect();
+        let mut r = TsPidRemapper::new(&map);
+        let pmt_es = |out: &[u8]| {
+            let s = find_section_in_packet(out, 0x02, None).unwrap();
+            let v = crate::engine::ts_pmt_edit::parse_pmt(&out[s.start..s.end()]).unwrap();
+            (v.pcr_pid, v.es[0].pid)
+        };
+        let mut out = Vec::new();
+        r.process(&next_pat_then_pat_in_force(&[(1, 0x101)], &[(1, 0x100)], 0, 0), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x200)], 0x200, 0), &mut out);
+        assert_eq!(pmt_es(&out), (0x400, 0x400), "the PMT of the PAT in force remapped");
+        // The source applies the PAT it announced (version 1).
+        r.process(&build_pat_packet(&[(1, 0x101)], 1), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x101, &[(0x1B, 0x210)], 0x210, 0), &mut out);
+        assert_eq!(pmt_es(&out), (0x410, 0x410), "the PMT of the PAT applied remapped");
+    }
+
+    /// A PAT packet starting no section (PUSI 0, the rest of a PAT
+    /// spanning packets) goes out as it came, even where its bytes read
+    /// like a PAT naming a mapped PMT PID: they are section data, not a
+    /// header, and rewritten they were corrupted, a "CRC" written into them.
+    #[test]
+    fn a_pat_continuation_goes_out_as_it_came() {
+        let map: BTreeMap<u16, u16> = [(0x100, 0x500)].into_iter().collect();
+        let mut r = TsPidRemapper::new(&map);
+        let mut cont = build_pat_packet(&[(1, 0x100)], 0);
+        cont[1] &= !0x40;
+        let mut out = Vec::new();
+        r.process(&cont, &mut out);
+        assert_eq!(out, cont.to_vec());
     }
 
     #[test]

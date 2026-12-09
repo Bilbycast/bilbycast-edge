@@ -334,15 +334,23 @@ fn observe_packet(pkt: &RtpPacket, state: &mut ObserverState, store: &PsiCatalog
     }
 }
 
+/// The catalogue shows the tables in force: a PAT announcing the next one
+/// (`current_next_indicator` 0) is passed over here, and a PMT so announced
+/// in [`handle_pmt_packet`]. Read as the table, the catalogue flipped between
+/// the two at every repetition — programs pruned, streams replaced.
 fn handle_pat(pkt: &[u8], state: &mut ObserverState, store: &PsiCatalogStore) {
-    let (version, ts_id) = match read_pat_header(pkt) {
+    // The PAT in force may sit behind an announced one in the packet.
+    let Some(sec_off) = pat_section_offset(pkt) else {
+        return;
+    };
+    let (version, ts_id) = match read_pat_header(pkt, sec_off) {
         Some(v) => v,
         None => return,
     };
     if state.last_pat_version == Some(version) {
         return;
     }
-    let programs = parse_pat_programs(pkt);
+    let programs = parse_pat_programs_at(pkt, sec_off);
     state.last_pat_version = Some(version);
     state._transport_stream_id = ts_id;
     state.pmt_by_program = programs;
@@ -399,6 +407,7 @@ fn handle_pmt_packet(pkt: &[u8], pmt_pid: u16, state: &mut ObserverState, store:
         .push_packet(pkt)
         .with_span()
         .filter(|(s, _)| s.first() == Some(&0x02))
+        .filter(|(s, _)| !crate::engine::ts_parse::announces_next(s, 0))
         .map(|(s, spanned)| (s.to_vec(), spanned))
         .collect();
     for (section, spanned) in completed {
@@ -481,23 +490,11 @@ fn apply_parsed_pmt(
     store.store(state.current.clone());
 }
 
-/// Read PAT header fields (version, transport_stream_id) from a PUSI
-/// PAT packet, or return `None` when the section is truncated.
-fn read_pat_header(pkt: &[u8]) -> Option<(u8, u16)> {
-    let mut sec_off = 4;
-    if ts_has_adaptation(pkt) {
-        let af_len = pkt[4] as usize;
-        sec_off = 5 + af_len;
-    }
-    if sec_off >= TS_PACKET_SIZE {
-        return None;
-    }
-    let pointer = pkt[sec_off] as usize;
-    sec_off += 1 + pointer;
+/// Read PAT header fields (version, transport_stream_id) of the PAT section
+/// starting at `sec_off` in a PUSI packet ([`pat_section_offset`]), or
+/// return `None` when its header is truncated.
+fn read_pat_header(pkt: &[u8], sec_off: usize) -> Option<(u8, u16)> {
     if sec_off + 8 > TS_PACKET_SIZE {
-        return None;
-    }
-    if pkt[sec_off] != 0x00 {
         return None;
     }
     let ts_id = ((pkt[sec_off + 3] as u16) << 8) | pkt[sec_off + 4] as u16;
@@ -840,6 +837,54 @@ mod tests {
         let cat = store.load().expect("catalog present");
         assert_eq!(cat.programs.len(), 1);
         assert_eq!(cat.programs[0].program_number, 1);
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The catalogue reads the PAT in force behind
+    /// it, and its version, and follows the source when it applies the next
+    /// one. Passing the whole packet over, a catalogue starting during the
+    /// announcement showed no program until then (edge#212).
+    #[test]
+    fn the_catalogue_reads_the_pat_in_force_behind_the_next_one() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let mut state = ObserverState::default();
+        let store = PsiCatalogStore::new();
+        let both = next_pat_then_pat_in_force(&[(1, 0x100)], &[(1, 0x100), (2, 0x200)], 0, 0);
+        let mut buf = both.to_vec();
+        buf.extend_from_slice(&build_pmt(0x100, &[(0x1B, 0x101)], 0x101, 0));
+        drive(&mut state, &store, &buf);
+        let cat = store.load().expect("catalog present");
+        let programs: Vec<(u16, u16)> =
+            cat.programs.iter().map(|p| (p.program_number, p.pmt_pid)).collect();
+        assert_eq!(programs, [(1, 0x100), (2, 0x200)], "the PAT in force");
+        // The source applies the PAT it announced (version 1).
+        drive(&mut state, &store, &build_pat(&[(1, 0x100)], 1));
+        let cat = store.load().expect("catalog present");
+        let programs: Vec<u16> = cat.programs.iter().map(|p| p.program_number).collect();
+        assert_eq!(programs, [1], "the PAT applied");
+    }
+
+    /// A PAT dropping a program and a PMT replacing a program's streams,
+    /// each announcing the next table (`current_next_indicator` 0), leave
+    /// the catalogue as it is: it shows the tables in force. Read as the
+    /// tables, the catalogue flipped between the two at every repetition.
+    #[test]
+    fn the_catalogue_shows_the_tables_in_force() {
+        use crate::engine::ts_test_fixtures::announced;
+        let mut state = ObserverState::default();
+        let store = PsiCatalogStore::new();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_pat(&[(1, 0x100), (2, 0x200)], 0));
+        buf.extend_from_slice(&build_pmt(0x100, &[(0x1B, 0x101)], 0x101, 0));
+        buf.extend_from_slice(&build_pmt(0x200, &[(0x24, 0x201)], 0x201, 0));
+        buf.extend_from_slice(&announced(build_pmt(0x100, &[(0x24, 0x105)], 0x105, 1)));
+        buf.extend_from_slice(&announced(build_pat(&[(1, 0x100)], 1)));
+        drive(&mut state, &store, &buf);
+        let cat = store.load().expect("catalog present");
+        let programs: Vec<u16> = cat.programs.iter().map(|p| p.program_number).collect();
+        assert_eq!(programs, [1, 2]);
+        let p1 = cat.programs.iter().find(|p| p.program_number == 1).unwrap();
+        assert_eq!(p1.streams.iter().map(|e| e.pid).collect::<Vec<_>>(), [0x101]);
     }
 
     // ── descriptor-aware 0x06 classification ───────────────────────────

@@ -423,7 +423,12 @@ the stage owns the CC on that PID. The program's PMT is matched on its
 `program_number` (two programs sharing one PMT PID each get their own);
 on a PID the PAT maps to one program only, the first PMT section is
 accepted too, as before — the rule the shared demuxer and the display
-audio meter apply as well.
+audio meter apply as well. Only a PMT in force counts: one announcing the
+table the source will apply next (`current_next_indicator` 0) goes out as
+it came and teaches the replacer nothing, and a PAT so announced moves no
+PMT PID. Read as the program's tables, either reset the decoder, encoder
+and timeline at every repetition, the announced PMT rebuilt as the
+program's.
 
 ### Before the PMT: nothing but PSI
 

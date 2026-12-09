@@ -111,15 +111,19 @@ impl ProcessResult {
 /// on switch we inject the *new* input's PSI, not whatever happened to be
 /// cached last from any input.
 struct InputPsiCache {
-    /// Cached latest PAT packet (188 bytes) from this input, of a PAT in
-    /// force ([`Self::observe_psi`]).
-    cached_pat: Option<[u8; TS_PACKET_SIZE]>,
+    /// Cached latest complete PAT unit (every packet of it — the PAT of a
+    /// big MPTS spans packets) from this input, carrying a PAT in force
+    /// with a valid CRC_32 ([`Self::observe_psi`]).
+    cached_pat: Option<Vec<[u8; TS_PACKET_SIZE]>>,
+    /// Unit being collected on the PAT PID (see [`PsiUnitCollector`]).
+    pat_pending: PsiUnitCollector,
     /// Cached latest complete PMT-PID unit (every packet of it — a PMT may
-    /// span packets) keyed by PMT PID from this input, of PMTs in force.
+    /// span packets) keyed by PMT PID from this input, carrying a PMT in
+    /// force.
     cached_pmts: HashMap<u16, Vec<[u8; TS_PACKET_SIZE]>>,
-    /// Unit being collected per PMT PID (see [`PmtUnitCollector`]).
-    pmt_pending: HashMap<u16, PmtUnitCollector>,
-    /// PMT PIDs discovered from this input's most recent PAT.
+    /// Unit being collected per PMT PID (see [`PsiUnitCollector`]).
+    pmt_pending: HashMap<u16, PsiUnitCollector>,
+    /// PMT PIDs named by the PAT in [`Self::cached_pat`].
     pmt_pids: HashSet<u16>,
     /// The `version_number` this input last sent for each of its PSI
     /// tables, keyed by PID and `table_id_extension` (the PAT's
@@ -154,6 +158,7 @@ impl InputPsiCache {
     fn new() -> Self {
         Self {
             cached_pat: None,
+            pat_pending: PsiUnitCollector::pat(),
             cached_pmts: HashMap::new(),
             pmt_pending: HashMap::new(),
             pmt_pids: HashSet::new(),
@@ -208,43 +213,57 @@ impl InputPsiCache {
     /// for a PUSI packet on this input's PAT or one of its PMT PIDs — the
     /// sections [`Self::note_versions`] reads.
     ///
+    /// The PAT is cached as the PMTs are: the whole payload unit it came in,
+    /// and only a unit in which a PAT in force with a valid CRC_32 completed
+    /// and nothing aborted ([`PsiUnitCollector`]); the PMT PIDs are those of
+    /// that PAT. A damaged PAT — a satellite IRD's bit error, a lost
+    /// continuation — used to be cached and read as it came: the PMT PIDs it
+    /// seemed to name replaced the input's own, so the input's real PMT
+    /// dropped out of the cache and of the restamp, and the next switch to
+    /// the input injected the damaged bytes with a CRC_32 recomputed over
+    /// them, which every receiver then took for the PAT. A PAT spanning
+    /// packets used to be cached as its first packet alone, which no
+    /// receiver could complete, and read for the programs that packet held.
+    ///
     /// Only the tables in force are cached. A PAT announcing the one its
     /// source will apply next (`current_next_indicator` 0) neither replaces
-    /// the cached PAT nor names the PMT PIDs, and a PMT-PID unit carrying a
-    /// PMT so announced does not replace the cached unit. Cached, the
+    /// the cached PAT nor names the PMT PIDs, and a PMT-PID unit carrying
+    /// only a PMT so announced does not replace the cached unit. Cached, the
     /// announced table was what a switch injected about half the time on a
     /// source sending both, stamped as the switch's PMT though no receiver
     /// that honours the indicator — the edge's own TS demuxer among them —
     /// takes it for the table in force, so the switch reached them only at
     /// the input's own PMT; and an announced PAT naming other PMT PIDs moved
     /// the PIDs this cache restamps, so the input's own PMT went out at its
-    /// source's version and back at the stamp at every repetition.
+    /// source's version and back at the stamp at every repetition. A unit
+    /// carrying an announced table beside the one in force is cached whole:
+    /// the switch stamps the table in force and the announced one goes out
+    /// as it came.
     fn observe_psi(&mut self, pkt: &[u8]) -> bool {
         let pid = ts_pid(pkt);
         let psi = ts_pusi(pkt) && (pid == PAT_PID || self.pmt_pids.contains(&pid));
 
-        if pid == PAT_PID && ts_pusi(pkt) {
-            if find_section_in_packet(pkt, 0x00, None).is_some_and(|s| announces_next(pkt, s.start)) {
-                return psi;
+        if pid == PAT_PID {
+            if let Some(unit) = self.pat_pending.push_packet(pkt, |_| {}) {
+                let pmt_pids: HashSet<u16> = tables_in_force(&unit, 0x00)
+                    .iter()
+                    .flat_map(|s| parse_pat_section_programs(s))
+                    .map(|(_, pid)| pid)
+                    .collect();
+                // Remove stale PMT cache entries for PIDs no longer in the
+                // PAT.
+                self.cached_pmts.retain(|k, _| pmt_pids.contains(k));
+                self.pmt_pending.retain(|k, _| pmt_pids.contains(k));
+                self.pmt_pids = pmt_pids;
+                self.cached_pat = Some(unit);
             }
-            let mut cached = [0u8; TS_PACKET_SIZE];
-            cached.copy_from_slice(pkt);
-            self.cached_pat = Some(cached);
-
-            // Extract PMT PIDs from the PAT.
-            let pmt_pids: HashSet<u16> = parse_pat_pmt_pids(pkt).into_iter().collect();
-            // Remove stale PMT cache entries for PIDs no longer in the PAT.
-            self.cached_pmts.retain(|k, _| pmt_pids.contains(k));
-            self.pmt_pending.retain(|k, _| pmt_pids.contains(k));
-            self.pmt_pids = pmt_pids;
         } else if self.pmt_pids.contains(&pid) {
             // Collect the whole unit: a PMT that spans packets is only
             // useful to inject complete. The unit replaces the cached one
-            // only when a PMT section with a valid CRC completed in it and
-            // nothing aborted it (`PmtUnitCollector`).
-            if let Some(unit) = self.pmt_pending.entry(pid).or_default().push_packet(pkt, |_| {})
-                && !unit_announces_next_pmt(&unit)
-            {
+            // only when a PMT in force with a valid CRC completed in it and
+            // nothing aborted it (`PsiUnitCollector`).
+            let pending = self.pmt_pending.entry(pid).or_insert_with(PsiUnitCollector::pmt);
+            if let Some(unit) = pending.push_packet(pkt, |_| {}) {
                 self.cached_pmts.insert(pid, unit);
             }
         }
@@ -252,19 +271,21 @@ impl InputPsiCache {
     }
 }
 
-/// Whether the long-form section at `start` in `buf` announces the table its
-/// source will apply next: `current_next_indicator` 0.
-fn announces_next(buf: &[u8], start: usize) -> bool {
-    buf.get(start + 5).is_some_and(|b| b & 0x01 == 0)
-}
-
-/// Whether a PMT-PID payload unit (every packet of it, as
-/// [`PmtUnitCollector`] hands it out) carries a PMT section announcing the
-/// table its source will apply next.
-fn unit_announces_next_pmt(unit: &[[u8; TS_PACKET_SIZE]]) -> bool {
+/// The sections of `table_id` in force — a valid CRC_32, and
+/// `current_next_indicator` 1 — that complete in a payload unit (every
+/// packet of it, as [`PsiUnitCollector`] hands it out).
+fn tables_in_force(unit: &[[u8; TS_PACKET_SIZE]], table_id: u8) -> Vec<Vec<u8>> {
     let mut asm = SectionAssembler::new();
-    unit.iter()
-        .any(|pkt| asm.push_packet(pkt).any(|s| s.first() == Some(&0x02) && announces_next(s, 0)))
+    let mut out = Vec::new();
+    for pkt in unit {
+        out.extend(
+            asm.push_packet(pkt)
+                .filter(|s| s.first() == Some(&table_id) && mpeg2_crc32(s) == 0)
+                .filter(|s| !announces_next(s, 0))
+                .map(<[u8]>::to_vec),
+        );
+    }
+    out
 }
 
 /// Keeps per-input PSI caches and the pending discontinuity indicators that
@@ -559,7 +580,7 @@ impl TsContinuityFixer {
         // Retrieve the PSI cache for the *incoming* input specifically.
         let (cached_pat, cached_pmts) = match self.input_psi.get(new_input_id) {
             Some(psi) => (
-                psi.cached_pat,
+                psi.cached_pat.clone(),
                 psi.cached_pmts.values().cloned().collect::<Vec<_>>(),
             ),
             None => {
@@ -588,29 +609,15 @@ impl TsContinuityFixer {
             self.arm_pid(pid);
         }
 
-        // Inject PAT from the new input's cache with the monotonic
-        // version stamp.
-        if let Some(mut pat) = cached_pat {
-            set_psi_version(&mut pat, stamp);
+        // Inject the new input's PAT, then its PMTs, from its cache: each
+        // table in force in them with the monotonic version stamp.
+        let units = (cached_pat.iter().map(|unit| (unit, 0x00)))
+            .chain(cached_pmts.iter().map(|unit| (unit, 0x02)));
+        let restamped = units
+            .flat_map(|(unit, table)| super::ts_pmt_edit::restamp_psi_unit(unit, table, stamp));
+        for pkt in restamped {
             injected.push(RtpPacket {
-                data: Bytes::copy_from_slice(&pat),
-                sequence_number: 0,
-                rtp_timestamp: 0,
-                recv_time_us: 0,
-                is_raw_ts: true,
-                upstream_seq: None,
-                upstream_leg_id: None,
-                sender_timestamp_us: None,
-            });
-        }
-
-        // Inject PMTs from the new input's cache with the same stamp.
-        for pmt in cached_pmts
-            .iter()
-            .flat_map(|unit| super::ts_pmt_edit::restamp_pmt_unit(unit, stamp))
-        {
-            injected.push(RtpPacket {
-                data: Bytes::copy_from_slice(&pmt),
+                data: Bytes::copy_from_slice(&pkt),
                 sequence_number: 0,
                 rtp_timestamp: 0,
                 recv_time_us: 0,
@@ -1012,21 +1019,16 @@ impl FlowFraming {
     }
 }
 
-/// The PCR_PID each valid PMT in `units` names (NULL PID — no PCR —
+/// The PCR_PID each valid PMT in force in `units` names (NULL PID — no PCR —
 /// left out): the programs whose clock a switch to the input they were
 /// cached from moves.
 fn pcr_pids(units: &[Vec<[u8; TS_PACKET_SIZE]>]) -> Vec<u16> {
     let mut pids = Vec::new();
-    for unit in units {
-        let mut asm = SectionAssembler::new();
-        for pkt in unit {
-            for sec in asm.push_packet(pkt) {
-                if sec.first() == Some(&0x02) && sec.len() >= 16 && mpeg2_crc32(sec) == 0 {
-                    let pid = u16::from_be_bytes([sec[8], sec[9]]) & 0x1FFF;
-                    if pid != NULL_PID && !pids.contains(&pid) {
-                        pids.push(pid);
-                    }
-                }
+    for sec in units.iter().flat_map(|unit| tables_in_force(unit, 0x02)) {
+        if sec.len() >= 16 {
+            let pid = u16::from_be_bytes([sec[8], sec[9]]) & 0x1FFF;
+            if pid != NULL_PID && !pids.contains(&pid) {
+                pids.push(pid);
             }
         }
     }
@@ -1034,10 +1036,10 @@ fn pcr_pids(units: &[Vec<[u8; TS_PACKET_SIZE]>]) -> Vec<u16> {
 }
 
 /// Back-compat wrapper: bump the `version_number` by 1 modulo 32 and fix
-/// the CRC. Retained for any callers / tests that want the historical
-/// "increment-from-current" behaviour. New production code on the switch
-/// path uses [`set_psi_version`] (re-exported from `ts_parse`) with the
-/// monotonic counter instead.
+/// the CRC. Retained for tests that want the historical
+/// "increment-from-current" behaviour. The switch path stamps its PAT and
+/// PMT units with `ts_pmt_edit::restamp_psi_unit` and the monotonic counter
+/// instead.
 #[cfg(test)]
 fn bump_psi_version(pkt: &mut [u8; TS_PACKET_SIZE]) {
     if !ts_pusi(pkt) {
@@ -2259,6 +2261,89 @@ mod tests {
         assert_eq!(ts_pid(pat_out), PAT_PID);
         assert_eq!(parse_pat_pmt_pids(pat_out), [0x1000], "the PAT in force");
         assert_eq!(pat_out[5 + 5] & 0x01, 1);
+    }
+
+    /// A PAT whose CRC_32 fails — here a bit error in the PMT PID it names —
+    /// is neither cached nor read. It used to be both: the PMT PID it seemed
+    /// to name replaced the input's own, so the input's real PMT dropped out
+    /// of the cache, and the next switch injected the damaged PAT with a
+    /// CRC_32 recomputed over it, pointing every receiver at a PID that
+    /// carries no PMT.
+    #[test]
+    fn a_damaged_pat_is_neither_cached_nor_read() {
+        let mut fixer = TsContinuityFixer::new();
+        let pat = build_pat(&[(1, 0x1100)], 0);
+        let pmt = build_pmt(0x1100, &[(0x1B, 0x200)], 0);
+        let mut psi = pat.to_vec();
+        psi.extend_from_slice(&pmt);
+        fixer.observe_passive("b", &make_rtp_packet(&psi));
+        let mut damaged = build_pat(&[(1, 0x1100)], 1);
+        damaged[16] ^= 0x01; // seems to name 0x1101
+        assert!(!verify_psi_crc(&damaged, 5));
+        fixer.observe_passive("b", &make_rtp_packet(&damaged));
+        let injected = fixer.on_switch("b");
+        let pids: Vec<u16> = injected.iter().map(|p| ts_pid(&p.data)).collect();
+        assert_eq!(pids, [PAT_PID, 0x1100], "the PAT and the PMT it names");
+        assert_eq!(parse_pat_pmt_pids(&injected[0].data), [0x1100]);
+        assert!(verify_psi_crc(&injected[0].data, 5));
+    }
+
+    /// A PAT spanning two packets — a big MPTS — is cached whole, and every
+    /// program's PMT with it, so the switch injects the whole PAT, stamped,
+    /// and the PMTs of programs named in its second packet. It used to cache
+    /// the PAT's first packet alone, which no receiver could complete, and
+    /// to read only the programs that packet held.
+    #[test]
+    fn a_pat_spanning_packets_is_injected_whole() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_section};
+        let programs: Vec<(u16, u16)> = (1..=50).map(|n| (n, 0x1000 + n)).collect();
+        let pat = packetize_sections(PAT_PID, &[&pat_section(&programs, 0)], 0);
+        assert_eq!(pat.len(), 2, "the PAT spans two packets");
+        let mut psi: Vec<u8> = pat.concat();
+        psi.extend_from_slice(&build_pmt(0x1000 + 50, &[(0x1B, 0x200)], 0));
+        let mut fixer = TsContinuityFixer::new();
+        fixer.observe_passive("b", &make_rtp_packet(&psi));
+        let injected = fixer.on_switch("b");
+        let pids: Vec<u16> = injected.iter().map(|p| ts_pid(&p.data)).collect();
+        assert_eq!(pids, [PAT_PID, PAT_PID, 0x1000 + 50], "the whole PAT, and the last program's PMT");
+        let mut asm = SectionAssembler::new();
+        let sections: Vec<Vec<u8>> = injected[..2]
+            .iter()
+            .flat_map(|p| asm.push_packet(&p.data).map(<[u8]>::to_vec).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(mpeg2_crc32(&sections[0]), 0);
+        assert_eq!(parse_pat_section_programs(&sections[0]), programs);
+        let stamp = psi_version_of(&injected[2].data).0;
+        assert_eq!((sections[0][5] >> 1) & 0x1F, stamp, "the PAT takes the switch's stamp");
+    }
+
+    /// A PMT unit carrying the next PMT beside the one in force is cached,
+    /// and the switch stamps only the PMT in force: the announced one goes
+    /// out as it came, and the PCR PID it names takes no DI. Stamped, it
+    /// went out at the switch's version, one version of the table with two
+    /// contents.
+    #[test]
+    fn a_unit_with_the_next_pmt_beside_has_only_the_pmt_in_force_stamped() {
+        use crate::engine::ts_test_fixtures::{announced_section, packetize_sections, pmt_section};
+        let now = pmt_section(1, 0, 0x200, &[], &[(0x1B, 0x200, &[])]);
+        let next = announced_section(pmt_section(1, 20, 0x201, &[], &[(0x1B, 0x201, &[])]));
+        let unit = packetize_sections(0x1000, &[&now, &next], 0);
+        let mut psi = build_pat(&[(1, 0x1000)], 0).to_vec();
+        psi.extend_from_slice(&unit[0]);
+        let mut fixer = TsContinuityFixer::new();
+        fixer.observe_passive("b", &make_rtp_packet(&psi));
+        let injected = fixer.on_switch("b");
+        let pmt_out = injected.iter().find(|p| ts_pid(&p.data) == 0x1000).expect("the PMT unit");
+        let mut asm = SectionAssembler::new();
+        let sections: Vec<Vec<u8>> = asm.push_packet(&pmt_out.data).map(<[u8]>::to_vec).collect();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(mpeg2_crc32(&sections[0]), 0);
+        assert_eq!(sections[0][5] & 0x01, 1);
+        assert_eq!((sections[0][5] >> 1) & 0x1F, psi_version_of(&injected[0].data).0, "stamped");
+        assert_eq!(sections[1], next, "the next PMT as it came");
+        let armed: Vec<u16> = fixer.pending_di_pids.iter().map(|(p, _)| *p).collect();
+        assert_eq!(armed, [0x200], "only the PCR PID of the PMT in force");
     }
 
     // ── DI-on-PCR after switch ────────────────────────────────────────────

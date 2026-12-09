@@ -554,7 +554,8 @@ force ahead of a change, is not a change: the demuxer ignores it, as
 ffmpeg's does, and the change is the source applying it. Read as the
 table's version, the two alternated at every repetition and every one was
 cut, so such a source published next to no passthrough video, switch or
-none.
+none. A PAT so announced is ignored alike: one naming another PMT PID for
+the program moved the demuxer there and back at every repetition.
 
 ### One media timeline, whatever the source does
 

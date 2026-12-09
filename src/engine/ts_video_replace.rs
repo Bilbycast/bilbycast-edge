@@ -59,7 +59,7 @@ use std::sync::Arc;
 use crate::config::models::VideoEncodeConfig;
 
 use super::ts_parse::{
-    extract_pcr, parse_pat_programs, pcr_only_packet, ts_discontinuity_indicator, ts_has_payload,
+    extract_pcr, pat_programs_in_force, pcr_only_packet, ts_discontinuity_indicator, ts_has_payload,
     ts_payload_offset, ts_pid, ts_pusi, PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
 
@@ -1243,8 +1243,15 @@ mod inner {
 
                 let pid = ts_pid(pkt);
 
-                if pid == PAT_PID && ts_pusi(pkt) {
-                    let mut programs = parse_pat_programs(pkt);
+                // The PAT in force: one announcing the next
+                // (`current_next_indicator` 0) is not, nor is a PMT so
+                // announced the program's (`pmt_index`). Read as the table,
+                // one naming another PMT PID, video PID or codec reset the
+                // source state at every repetition.
+                if pid == PAT_PID
+                    && ts_pusi(pkt)
+                {
+                    let mut programs = pat_programs_in_force(pkt).unwrap_or_default();
                     if !programs.is_empty() {
                         programs.sort_by_key(|(num, _)| *num);
                         let (new_program, new_pmt_pid) = programs[0];
@@ -2741,7 +2748,7 @@ mod tests {
     #[test]
     fn synth_pat_round_trips_through_parser() {
         let pkt = synth_pat(0x1000);
-        assert_eq!(parse_pat_programs(&pkt), vec![(1u16, 0x1000u16)]);
+        assert_eq!(crate::engine::ts_parse::parse_pat_programs(&pkt), vec![(1u16, 0x1000u16)]);
     }
 
     /// Seamless input switching between inputs with different video
@@ -2792,6 +2799,27 @@ mod tests {
             force_idr.load(Ordering::Relaxed),
             "PMT PID change must force an IDR on the next encoded frame"
         );
+    }
+
+    /// A PMT naming another codec and a PAT naming another PMT PID, each
+    /// announcing the next table (`current_next_indicator` 0), reset
+    /// nothing, and the announced PMT goes out as it came. Read as the
+    /// tables in force, each reset the decoder and forced an IDR at every
+    /// repetition.
+    #[test]
+    fn announced_tables_raise_no_force_idr() {
+        use crate::engine::ts_test_fixtures::announced;
+        let mut r = TsVideoReplacer::new(&cfg("x264"), None).unwrap();
+        let force_idr = r.force_idr_handle();
+        let mut out = Vec::new();
+        r.process(&synth_pat(0x1000), &mut out);
+        r.process(&synth_pmt(0x1000, 0x0100, 0x1B), &mut out);
+        let next = announced(synth_pmt(0x1000, 0x0100, 0x24));
+        out.clear();
+        r.process(&next, &mut out);
+        assert_eq!(out, next.to_vec(), "the next PMT as it came");
+        r.process(&announced(synth_pat(0x1001)), &mut out);
+        assert!(!force_idr.load(Ordering::Relaxed), "nothing changed in force");
     }
 
     /// Same codec, same PID → no reset. Guards against a regression

@@ -508,17 +508,19 @@ impl AudioFullState {
     }
 
     fn parse_pat(&mut self, payload: &[u8]) {
-        if payload.is_empty() {
+        // A PAT announcing the next one (`current_next_indicator` 0) is not
+        // the PAT in force: read as it, one naming other PMT PIDs moved the
+        // analysis off the program's PMT at every repetition. The PAT in
+        // force may sit behind one in the same packet.
+        let Some(found) =
+            crate::engine::ts_parse::find_section_in_force_in_payload(payload, 0x00, None)
+        else {
+            return;
+        };
+        if found.start + 8 > payload.len() {
             return;
         }
-        let pointer = payload[0] as usize;
-        if 1 + pointer + 8 > payload.len() {
-            return;
-        }
-        let section = &payload[1 + pointer..];
-        if section.is_empty() || section[0] != 0x00 {
-            return;
-        }
+        let section = &payload[found.start..];
         let section_length = (((section[1] as usize) & 0x0F) << 8) | section[2] as usize;
         if 3 + section_length > section.len() || section_length < 9 {
             return;
@@ -542,8 +544,9 @@ impl AudioFullState {
         }
         // The PMT need not be the section at the pointer target: a PMT PID may
         // carry other tables ahead of it (ATSC / DigiCipher 0xC0 sections).
+        // One announcing the next PMT is not the program's.
         let Some(found) =
-            crate::engine::ts_parse::find_section_in_payload(payload, 0x02, None)
+            crate::engine::ts_parse::find_section_in_force_in_payload(payload, 0x02, None)
         else {
             return;
         };
@@ -1055,6 +1058,54 @@ mod pmt_walk_tests {
         st.process_ts_packet(&vh1_pat_packet());
         st.process_ts_packet(&vh1_pmt_packet());
         assert!(st.audio_pids.contains_key(&0x0E10));
+    }
+
+    /// A PMT naming another audio PID and a PAT naming another PMT PID,
+    /// each announcing the next table (`current_next_indicator` 0), leave
+    /// the analysis on the program's audio. Read as the tables in force,
+    /// the PMT added the announced audio PID and the PAT took the analysis
+    /// off the program's PMT, at every repetition.
+    #[test]
+    fn announced_tables_leave_the_audio_pids() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let pmt = |audio: u16, version: u8| {
+            pmt_section(1, version, 0x101, &[], &[(0x1B, 0x101, &[]), (0x0F, audio, &[])])
+        };
+        let mut st = AudioFullState::new(AudioFullMode::Ts);
+        for pkt in [
+            pat_packet(&[(1, 0x100)], 0, 0),
+            packetize_sections(0x100, &[&pmt(0x102, 0)], 0)[0],
+            packetize_sections(0x100, &[&announced_section(pmt(0x103, 1))], 1)[0],
+            announced(pat_packet(&[(1, 0x110)], 1, 1)),
+        ] {
+            st.process_ts_packet(&pkt);
+        }
+        assert_eq!(st.pmt_pids.values().copied().collect::<Vec<_>>(), [0x100]);
+        assert_eq!(st.audio_pids.keys().copied().collect::<Vec<_>>(), [0x102]);
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The meter reads the PAT in force behind
+    /// it: passing the whole packet over, a meter starting during the
+    /// announcement found no PMT, and no audio to meter, until the source
+    /// applied the next PAT (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force, packetize_sections, pmt_section,
+        };
+        let es: &[(u8, u16, &[u8])] = &[(0x1B, 0x101, &[]), (0x0F, 0x102, &[])];
+        let mut st = AudioFullState::new(AudioFullMode::Ts);
+        for pkt in [
+            next_pat_then_pat_in_force(&[(1, 0x110)], &[(1, 0x100)], 0, 0),
+            packetize_sections(0x100, &[&pmt_section(1, 0, 0x101, &[], es)], 0)[0],
+        ] {
+            st.process_ts_packet(&pkt);
+        }
+        assert_eq!(st.pmt_pids.values().copied().collect::<Vec<_>>(), [0x100]);
+        assert_eq!(st.audio_pids.keys().copied().collect::<Vec<_>>(), [0x102]);
     }
 
     /// An ingress AC-3 `audio_encode` on a DVB-flavoured source (`auto`)

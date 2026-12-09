@@ -9,7 +9,7 @@
 //! offset 29. Every PMT parser that assumed "the pointer target is the PMT"
 //! found nothing on this stream.
 
-use super::ts_parse::{mpeg2_crc32, TS_PACKET_SIZE, TS_SYNC_BYTE};
+use super::ts_parse::{mpeg2_crc32, sections_in_packet, TS_PACKET_SIZE, TS_SYNC_BYTE};
 
 fn hex_packet(hex: &str) -> [u8; TS_PACKET_SIZE] {
     let hex: String = hex.split_whitespace().collect();
@@ -158,10 +158,68 @@ pub fn packetize_sections(pid: u16, sections: &[&[u8]], cc_start: u8) -> Vec<[u8
     out
 }
 
+/// A complete long-form section (table_id .. CRC_32) made to announce the
+/// table its source will apply next (`current_next_indicator` 0), its
+/// CRC_32 recomputed.
+pub fn announced_section(mut sec: Vec<u8>) -> Vec<u8> {
+    announce(&mut sec);
+    sec
+}
+
+/// `pkt` (PUSI=1) with every long-form section that starts and ends in it
+/// made to announce the next table, as [`announced_section`].
+pub fn announced(mut pkt: [u8; TS_PACKET_SIZE]) -> [u8; TS_PACKET_SIZE] {
+    let spans: Vec<(usize, usize)> = sections_in_packet(&pkt)
+        .filter(|s| s.ssi && s.complete)
+        .map(|s| (s.start, s.start + 3 + s.section_length))
+        .collect();
+    for (start, end) in spans {
+        announce(&mut pkt[start..end]);
+    }
+    pkt
+}
+
+fn announce(sec: &mut [u8]) {
+    sec[5] &= !0x01;
+    let n = sec.len();
+    let crc = mpeg2_crc32(&sec[..n - 4]);
+    sec[n - 4..].copy_from_slice(&crc.to_be_bytes());
+}
+
 /// One-packet PAT for `programs` on PID 0 with CC `cc`.
 pub fn pat_packet(programs: &[(u16, u16)], version: u8, cc: u8) -> [u8; TS_PACKET_SIZE] {
     let sec = pat_section(programs, version);
     packetize_sections(0, &[&sec], cc)[0]
+}
+
+/// One PAT packet carrying the PAT its source will apply next
+/// (`current_next_indicator` 0, version `version + 1`, naming `next`) ahead
+/// of the PAT in force (version `version`, naming `now`): ISO/IEC 13818-1
+/// lets one payload unit carry several sections, and a source announcing
+/// its next PAT may send both in every PAT packet.
+pub fn next_pat_then_pat_in_force(
+    next: &[(u16, u16)],
+    now: &[(u16, u16)],
+    version: u8,
+    cc: u8,
+) -> [u8; TS_PACKET_SIZE] {
+    let unit = next_pat_then_pat_in_force_unit(next, now, version, cc);
+    assert_eq!(unit.len(), 1, "both PATs fit one packet");
+    unit[0]
+}
+
+/// [`next_pat_then_pat_in_force`] as the whole payload unit, however many
+/// packets it takes: with enough programs the PAT in force runs past the
+/// first packet.
+pub fn next_pat_then_pat_in_force_unit(
+    next: &[(u16, u16)],
+    now: &[(u16, u16)],
+    version: u8,
+    cc: u8,
+) -> Vec<[u8; TS_PACKET_SIZE]> {
+    let next = announced_section(pat_section(next, (version + 1) & 0x1F));
+    let now = pat_section(now, version);
+    packetize_sections(0, &[&next, &now], cc)
 }
 
 /// A PMT that spans two packets: 12 audio ES, each carrying an ISO 639

@@ -184,15 +184,21 @@ impl AvInterleaveSampler {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        // PAT (PID 0) — learn PMT PID
+        // PAT (PID 0) — learn PMT PID. A PAT announcing the next one
+        // (`current_next_indicator` 0) is not the PAT in force, nor is a PMT
+        // so announced (`pmt_section_offset` finds the PMT in force): read
+        // as the table, either reset the tracked PIDs at every repetition.
         if pid == ts_parse::PAT_PID && ts_parse::ts_pusi(pkt) {
-            if let Some(version) = psi_version(pkt) {
+            let Some(at) = ts_parse::pat_section_offset(pkt) else {
+                return;
+            };
+            if let Some(version) = psi_version(pkt, at) {
                 if state.last_pat_version == Some(version) {
                     return;
                 }
                 state.last_pat_version = Some(version);
             }
-            let programs = ts_parse::parse_pat_programs(pkt);
+            let programs = ts_parse::parse_pat_programs_at(pkt, at);
             if let Some(&(_, pmt_pid)) = programs.first()
                 && state.pmt_pid != Some(pmt_pid) {
                     state.pmt_pid = Some(pmt_pid);
@@ -441,22 +447,12 @@ fn abs_percentile(sorted: &[i64], q: f64) -> i64 {
     (a + (b - a) * frac).round() as i64
 }
 
-/// Read PSI `version_number` (5 bits, 0..=31) from the section header
-/// of a PUSI-marked TS packet. Works for PAT (table_id 0x00) and PMT
-/// (table_id 0x02).
-fn psi_version(pkt: &[u8]) -> Option<u8> {
-    let mut offset = 4usize;
-    if ts_parse::ts_has_adaptation(pkt) {
-        let af_len = *pkt.get(4)? as usize;
-        offset = 5 + af_len;
-    }
-    if offset >= ts_parse::TS_PACKET_SIZE {
-        return None;
-    }
-    let pointer = *pkt.get(offset)? as usize;
-    offset += 1 + pointer;
+/// Read PSI `version_number` (5 bits, 0..=31) from the header of the
+/// section starting at `at` in a TS packet (the PAT in force,
+/// [`ts_parse::pat_section_offset`]).
+fn psi_version(pkt: &[u8], at: usize) -> Option<u8> {
     // version_number is at byte 5 of the section header (bits 5..1)
-    let b = *pkt.get(offset + 5)?;
+    let b = *pkt.get(at + 5)?;
     Some((b >> 1) & 0x1F)
 }
 
@@ -653,6 +649,48 @@ mod tests {
         s.observe_packet(&build_pes_with_pts(0x0E10, 90_000));
         let snap = s.snapshot().expect("A/V PIDs learned");
         assert_eq!((snap.video_pid, snap.audio_pid), (0x0E0F, 0x0E10));
+    }
+
+    /// A PAT naming another PMT PID and a PMT naming other A/V PIDs, each
+    /// announcing the next table (`current_next_indicator` 0), leave the
+    /// sampler on the program's PIDs. Read as the tables in force, either
+    /// reset them at every repetition, and no pair was ever sampled.
+    #[test]
+    fn announced_tables_leave_the_tracked_pids() {
+        use crate::engine::ts_test_fixtures::announced;
+        let s = AvInterleaveSampler::new();
+        s.observe_packet(&build_pat(0x1000, 0));
+        s.observe_packet(&build_pmt(0x1000, 0, 0x100, 0x1B, 0x101, 0x0F));
+        s.observe_packet(&announced(build_pmt(0x1000, 1, 0x200, 0x1B, 0x201, 0x0F)));
+        s.observe_packet(&announced(build_pat(0x1001, 1)));
+        s.observe_packet(&build_pes_with_pts(0x100, 90_000));
+        s.observe_packet(&build_pes_with_pts(0x101, 90_000));
+        let snap = s.snapshot().expect("the program's pair sampled");
+        assert_eq!((snap.video_pid, snap.audio_pid), (0x100, 0x101));
+    }
+
+    /// A source announcing its next PAT may send it ahead of the PAT in
+    /// force in every PAT packet. The sampler reads the PAT in force behind
+    /// it, and its version, and follows the source to the next PAT's program
+    /// when it is applied. Passing the whole packet over, a sampler starting
+    /// during the announcement sampled nothing until then (edge#212).
+    #[test]
+    fn the_pat_in_force_behind_the_next_one_is_read() {
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force;
+        let s = AvInterleaveSampler::new();
+        s.observe_packet(&next_pat_then_pat_in_force(&[(1, 0x1001)], &[(1, 0x1000)], 0, 0));
+        s.observe_packet(&build_pmt(0x1000, 0, 0x100, 0x1B, 0x101, 0x0F));
+        s.observe_packet(&build_pes_with_pts(0x100, 90_000));
+        s.observe_packet(&build_pes_with_pts(0x101, 90_000));
+        let snap = s.snapshot().expect("the program's pair sampled");
+        assert_eq!((snap.video_pid, snap.audio_pid), (0x100, 0x101));
+        // The source applies the PAT it announced (version 1).
+        s.observe_packet(&build_pat(0x1001, 1));
+        s.observe_packet(&build_pmt(0x1001, 0, 0x200, 0x1B, 0x201, 0x0F));
+        s.observe_packet(&build_pes_with_pts(0x200, 180_000));
+        s.observe_packet(&build_pes_with_pts(0x201, 180_000));
+        let snap = s.snapshot().expect("the next program's pair sampled");
+        assert_eq!((snap.video_pid, snap.audio_pid), (0x200, 0x201));
     }
 
     #[test]

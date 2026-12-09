@@ -412,9 +412,15 @@ fn process_ts_packet(pkt: &[u8], state: &mut MediaAnalysisState) {
     // Count bytes per PID for bitrate estimation
     *state.pid_bytes.entry(pid).or_insert(0) += TS_PACKET_SIZE as u64;
 
-    // PAT handling — reconcile programs list with the PAT contents.
-    if pid == PAT_PID && ts_pusi(pkt) {
-        let found = parse_pat_programs(pkt);
+    // PAT handling — reconcile programs list with the PAT contents. A PAT
+    // announcing the next one (`current_next_indicator` 0) is not the PAT in
+    // force: read as it, one leaving out a program dropped what was learned
+    // of its streams at every repetition. (Nor is a PMT so announced the
+    // program's: `pmt_section_offset_for` finds the PMT in force.)
+    if pid == PAT_PID
+        && ts_pusi(pkt)
+        && let Some(found) = crate::engine::ts_parse::pat_programs_in_force(pkt)
+    {
         // Drop programs no longer in the PAT
         state
             .programs
@@ -2363,6 +2369,66 @@ mod tests {
         assert_eq!(p.program_number, 2010);
         assert_eq!(p.video_streams.iter().map(|v| v.pid).collect::<Vec<_>>(), vec![0x0E0F]);
         assert_eq!(p.audio_streams.iter().map(|a| a.pid).collect::<Vec<_>>(), vec![0x0E10]);
+    }
+
+    /// A PAT leaving a program out and a PMT naming other streams for it,
+    /// each announcing the next table (`current_next_indicator` 0), change
+    /// nothing the analyser reports. Read as the PAT, it dropped the
+    /// program and what was learned of its streams at every repetition; as
+    /// the PMT, it replaced the program's streams.
+    #[test]
+    fn announced_tables_change_nothing_reported() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let acc = MediaAnalysisAccumulator::new("udp".into(), "raw_ts".into(), false, None, false, None);
+        let mut state = acc.state.lock().unwrap();
+        let pmt = pmt_section(1, 0, 0x100, &[], &[(0x1B, 0x100, &[]), (0x0F, 0x101, &[])]);
+        let next_pmt = announced_section(pmt_section(1, 1, 0x200, &[], &[(0x24, 0x200, &[])]));
+        for pkt in [
+            pat_packet(&[(1, 0x1000), (2, 0x1100)], 0, 0),
+            packetize_sections(0x1000, &[&pmt], 0)[0],
+            announced(pat_packet(&[(2, 0x1100)], 1, 1)),
+            packetize_sections(0x1000, &[&next_pmt], 1)[0],
+        ] {
+            process_ts_packet(&pkt, &mut state);
+        }
+        let programs: Vec<u16> = state.programs.iter().map(|p| p.program_number).collect();
+        assert_eq!(programs, [1, 2]);
+        let p = &state.programs[0];
+        assert_eq!(p.video_streams.iter().map(|v| v.pid).collect::<Vec<_>>(), [0x100]);
+        assert_eq!(p.audio_streams.iter().map(|a| a.pid).collect::<Vec<_>>(), [0x101]);
+    }
+
+    /// A PAT in force behind the next one that runs past the packet leaves
+    /// the programs the analyser holds as they are. Read clipped to the
+    /// packet it dropped 9 of 24 programs and what was learned of their
+    /// streams, and with its header cut (41 programs) every program, at
+    /// every repetition (edge#212).
+    #[test]
+    fn a_pat_in_force_running_past_the_packet_drops_no_program() {
+        use crate::engine::ts_test_fixtures::{
+            next_pat_then_pat_in_force_unit, packetize_sections, pat_section, pmt_section,
+        };
+        for n in [24u16, 41] {
+            let now: Vec<(u16, u16)> = (1..=n).map(|p| (p, 0x1000 + p)).collect();
+            let next: Vec<(u16, u16)> = (1..=n).map(|p| (p, 0x1100 + p)).collect();
+            let acc =
+                MediaAnalysisAccumulator::new("udp".into(), "raw_ts".into(), false, None, false, None);
+            let mut state = acc.state.lock().unwrap();
+            let pmt = pmt_section(n, 0, 0x200, &[], &[(0x1B, 0x200, &[])]);
+            let mut packets = packetize_sections(PAT_PID, &[&pat_section(&now, 0)], 0);
+            packets.extend(packetize_sections(0x1000 + n, &[&pmt], 0));
+            packets.extend(next_pat_then_pat_in_force_unit(&next, &now, 0, 2));
+            for pkt in &packets {
+                process_ts_packet(pkt, &mut state);
+            }
+            assert_eq!(state.programs.len(), n as usize, "{n} programs");
+            let last = state.programs.last().unwrap();
+            assert_eq!(last.program_number, n);
+            let video: Vec<u16> = last.video_streams.iter().map(|v| v.pid).collect();
+            assert_eq!(video, [0x200], "{n} programs: the last program's streams kept");
+        }
     }
 
     /// The frame rate an analyser reports, frame by frame, for an H.264

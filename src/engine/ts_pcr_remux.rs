@@ -119,8 +119,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::ts_parse::{
-    extract_pcr, extract_pes_dts, extract_pes_pts, mpeg2_crc32, parse_pat_programs, pcr_diff_27mhz,
-    pcr_only_packet, set_discontinuity_indicator, strip_to_af_only, ts_cc,
+    extract_pcr, extract_pes_dts, extract_pes_pts, mpeg2_crc32, pat_programs_in_force,
+    pcr_diff_27mhz, pcr_only_packet, set_discontinuity_indicator, strip_to_af_only, ts_cc,
     ts_discontinuity_indicator, ts_has_payload, ts_payload_offset, ts_pid, ts_pusi, write_pcr,
     CcRenumber, SectionAssembler, PAT_PID, PCR_MODULUS_27MHZ, TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
@@ -649,11 +649,14 @@ impl TsPcrRemux {
         }
     }
 
+    /// The program and its PMT PID, from the PAT in force: one announcing
+    /// the next PAT (`current_next_indicator` 0) is passed over, as an
+    /// announced PMT is in [`Self::observe_pmt`]. Read as the table, either
+    /// moved the PCR PID this stage follows, and back, at every repetition.
     fn observe_pat(&mut self, pkt: &[u8]) {
-        let mut programs = parse_pat_programs(pkt);
-        if programs.is_empty() {
+        let Some(mut programs) = pat_programs_in_force(pkt).filter(|p| !p.is_empty()) else {
             return;
-        }
+        };
         programs.sort_by_key(|(n, _)| *n);
         let (program, pmt_pid) = programs[0];
         self.pmt_pid_shared = programs.iter().filter(|(_, p)| *p == pmt_pid).count() > 1;
@@ -675,6 +678,7 @@ impl TsPcrRemux {
             let ours = is_pmt_for(sec, program) || (!shared && long_pmt);
             if ours
                 && mpeg2_crc32(sec) == 0
+                && !super::ts_parse::announces_next(sec, 0)
                 && let Some(v) = parse_pmt(sec)
             {
                 found = Some((v.pcr_pid, v.es.iter().map(|e| e.pid).collect::<Vec<_>>()));
@@ -1332,6 +1336,24 @@ mod tests {
         stage.set_replaced_pids(None, Some(V));
         stage.process(input, &mut out);
         out
+    }
+
+    /// A PAT naming another PMT PID and a PMT naming another PCR PID, each
+    /// announcing the next table (`current_next_indicator` 0), leave the
+    /// stage on the program's PCR PID and streams. Read as the tables in
+    /// force, the PMT moved the PCR the stage shifts to its PID and back at
+    /// every repetition.
+    #[test]
+    fn announced_tables_leave_the_pcr_pid() {
+        use crate::engine::ts_test_fixtures::{announced, announced_section};
+        let next = announced_section(pmt_section(1, 1, A, &[], &[(0x0F, A, &[])]));
+        let mut input = psi(V);
+        input.extend_from_slice(&packetize_sections(PMT, &[&next], 1)[0]);
+        input.extend_from_slice(&announced(pat_packet(&[(1, 0x1001)], 1, 1)));
+        let mut s = TsPcrRemux::new();
+        s.process(&input, &mut Vec::new());
+        assert_eq!((s.pmt_pid, s.pcr_pid), (Some(PMT), Some(V)));
+        assert_eq!(s.program_es, [V, A]);
     }
 
     #[test]
