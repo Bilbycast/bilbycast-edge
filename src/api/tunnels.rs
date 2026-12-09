@@ -41,10 +41,15 @@ pub async fn get_tunnel(
 ///
 /// **Auth:** admin. An upsert by id re-points a running tunnel, so a `monitor`
 /// token is refused 403 before the body is parsed.
+///
+/// A `tunnel_psk` the body leaves out (or `null`, as `GET /api/v1/config`
+/// returns it) keeps the one the tunnel of that id holds, and a direct tunnel
+/// with none to keep is refused 400 before the running tunnel is touched
+/// ([`TunnelConfig::keep_held_psk`]).
 pub async fn create_tunnel(
     State(state): State<AppState>,
     _admin: RequireAdmin,
-    Json(config): Json<TunnelConfig>,
+    Json(mut config): Json<TunnelConfig>,
 ) -> impl IntoResponse {
     if let Err(e) = crate::config::validation::validate_tunnel(&config) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
@@ -55,6 +60,14 @@ pub async fn create_tunnel(
     // previous tunnel back.
     let replaced_tunnel = {
         let cfg = state.config.read().await;
+        let held = cfg.tunnels.iter().find(|t| t.id == config.id).cloned();
+        if let Err(e) = config.keep_held_psk(held.as_ref()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
         if let Err(e) =
             crate::config::validation::validate_port_conflicts_with_tunnel(&cfg, &config)
         {
@@ -64,7 +77,7 @@ pub async fn create_tunnel(
             )
                 .into_response();
         }
-        cfg.tunnels.iter().find(|t| t.id == config.id).cloned()
+        held
     };
     let persisted = config.clone();
     match state.tunnel_manager.create_tunnel(config).await {
@@ -176,4 +189,118 @@ pub async fn delete_tunnel(
         "removed_from_config": removed_from_config
     }))
     .into_response()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! `POST /api/v1/tunnels` upserting a tunnel that is running. The
+    //! fixtures serve the manager's `create_tunnel` tests too.
+
+    use super::*;
+    use crate::api::server::browser_origin_tests::test_state;
+
+    /// A loopback address no tunnel peer or relay answers on.
+    const NOBODY: &str = "127.0.0.1:9";
+
+    /// A loopback address no other test is using.
+    pub(crate) fn free_addr() -> String {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        socket.local_addr().expect("local_addr").to_string()
+    }
+
+    /// A direct egress tunnel (QUIC) from `local_addr` towards [`NOBODY`],
+    /// with `psk`.
+    pub(crate) fn direct(id: &str, local_addr: &str, name: &str, psk: Option<&str>) -> TunnelConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "protocol": "udp", "mode": "direct",
+            "direction": "egress", "local_addr": local_addr,
+            "peer_addr": NOBODY, "tunnel_psk": psk,
+        }))
+        .expect("tunnel fixture")
+    }
+
+    /// A relay ingress tunnel (QUIC) to `local_addr` from the relay [`NOBODY`].
+    pub(crate) fn relay(id: &str, local_addr: &str) -> TunnelConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "relayed", "protocol": "udp", "mode": "relay",
+            "direction": "ingress", "local_addr": local_addr,
+            "relay_addrs": [NOBODY], "tunnel_encryption_key": "ab".repeat(32),
+        }))
+        .expect("tunnel fixture")
+    }
+
+    /// `tunnel` running, and held in the node's config.
+    async fn running(state: &AppState, tunnel: TunnelConfig) {
+        state.config.write().await.tunnels.push(tunnel.clone());
+        state.tunnel_manager.create_tunnel(tunnel).await.expect("the tunnel starts");
+    }
+
+    async fn post(state: &AppState, tunnel: TunnelConfig) -> (StatusCode, String) {
+        let resp = create_tunnel(State(state.clone()), RequireAdmin, Json(tunnel)).await.into_response();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// An upsert of a running direct tunnel that leaves the PSK out — as
+    /// `GET /api/v1/config` returns the tunnel, with it `null` — keeps the
+    /// PSK, and the tunnel runs on the edit. The upsert used to tear the
+    /// tunnel down, then fail to start it for want of a PSK.
+    #[tokio::test]
+    async fn an_upsert_without_the_psk_keeps_it() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let id = uuid::Uuid::new_v4().to_string();
+        let local = free_addr();
+        running(&state, direct(&id, &local, "before", Some("held-psk"))).await;
+
+        let mut shown = crate::config::models::AppConfig {
+            tunnels: vec![direct(&id, &local, "after", Some("held-psk"))],
+            ..Default::default()
+        };
+        shown.mask_secrets();
+        let edit = shown.tunnels.remove(0);
+        assert_eq!(edit.tunnel_psk, None, "GET returns the PSK as null");
+
+        let (status, body) = post(&state, edit).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let status = state.tunnel_manager.tunnel_status(&id).expect("the tunnel runs");
+        assert_eq!(status.name, "after");
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.tunnels.len(), 1);
+        assert_eq!(cfg.tunnels[0].name, "after");
+        assert_eq!(cfg.tunnels[0].tunnel_psk.as_deref(), Some("held-psk"));
+        drop(cfg);
+        state.tunnel_manager.stop_all().await;
+    }
+
+    /// An upsert that makes a running tunnel direct with no PSK to keep is
+    /// refused 400 with the tunnel still running as it was. It used to be
+    /// refused only once the tunnel was down.
+    #[tokio::test]
+    async fn a_direct_upsert_with_no_psk_to_keep_leaves_the_tunnel_running() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let id = uuid::Uuid::new_v4().to_string();
+        let local = free_addr();
+        running(&state, relay(&id, &local)).await;
+
+        let (status, body) = post(&state, direct(&id, &local, "after", None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("tunnel_psk is required for direct mode"), "{body}");
+        let status = state.tunnel_manager.tunnel_status(&id).expect("the tunnel still runs");
+        assert_eq!((status.mode.as_str(), status.name.as_str()), ("relay", "relayed"));
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.tunnels, vec![relay(&id, &local)]);
+        drop(cfg);
+
+        // A new tunnel with no PSK is refused before anything starts, too.
+        let other = uuid::Uuid::new_v4().to_string();
+        let (status, _) = post(&state, direct(&other, &free_addr(), "new", None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(state.tunnel_manager.tunnel_status(&other).is_none());
+        state.tunnel_manager.stop_all().await;
+    }
 }

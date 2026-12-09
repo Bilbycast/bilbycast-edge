@@ -738,7 +738,7 @@ pub fn build_router(state: AppState, nmos_browser_control: &[String]) -> Router 
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod browser_origin_tests {
+pub(crate) mod browser_origin_tests {
     //! The edge API shipped `CorsLayer::permissive()` on every route while
     //! auth is off by default, which made `GET /api/v1/config` (SRT
     //! passphrases, RTMP stream keys) readable by any web page the operator
@@ -765,7 +765,9 @@ mod browser_origin_tests {
     /// Stands in for a browser-hosted NMOS controller (sony/nmos-js).
     const CONTROLLER: &str = "https://nmos-js.example.tv";
 
-    fn test_state(dir: &std::path::Path) -> AppState {
+    /// An auth-off [`AppState`] over `dir`, running nothing. Other modules'
+    /// handler tests build on it too.
+    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         let stats = std::sync::Arc::new(crate::stats::collector::StatsCollector::new());
         let (event_sender, rx) = crate::manager::events::event_channel();
         // Keep the receiver alive so best-effort emits aren't send errors.

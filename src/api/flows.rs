@@ -902,9 +902,9 @@ pub async fn replace_config(
 /// tunnel's `tunnel_encryption_key` (`forget_nulled`) used to be saved, and
 /// the next start forwarded its media in the clear.
 ///
-/// The route refuses a direct tunnel without its `tunnel_psk` when it starts
-/// it, not in `validate_tunnel`; a `PUT` starts no tunnel, so that is checked
-/// here as well. A tunnel the body leaves as it runs is not checked:
+/// A direct tunnel without its `tunnel_psk` is refused here as on the route
+/// (`TunnelConfig::require_direct_psk`), not in `validate_tunnel`. A tunnel
+/// the body leaves as it runs is not checked:
 /// `validate_config` does not run these rules either, since it is also the
 /// boot gate, so a node may hold a tunnel they refuse, and refusing it here
 /// would refuse every edit put back around it.
@@ -914,12 +914,7 @@ fn validate_changed_tunnels(
 ) -> Result<(), ApiError> {
     for tunnel in new.iter().filter(|t| !running.contains(t)) {
         crate::config::validation::validate_tunnel(tunnel).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        if tunnel.mode == crate::tunnel::config::TunnelMode::Direct && tunnel.tunnel_psk.is_none() {
-            return Err(ApiError::BadRequest(format!(
-                "Tunnel '{}': tunnel_psk is required for direct mode",
-                tunnel.id
-            )));
-        }
+        tunnel.require_direct_psk().map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
     Ok(())
 }

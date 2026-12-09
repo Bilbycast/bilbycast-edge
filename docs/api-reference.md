@@ -1242,7 +1242,7 @@ A secret the body **names** is set, validated like any field — `server.auth` a
 
 `server.auth` and `server.tls` take effect at the next restart, since the router reads them once. A body that names `setup_token` — a value or `null` — is refused: the node mints that token itself (set `setup_enabled: true` to re-open the setup wizard).
 
-A tunnel the body adds or changes is validated as [`POST /api/v1/tunnels`](#post-apiv1tunnels) validates it, and a direct tunnel must hold its `tunnel_psk` (that route refuses one without it when it starts the tunnel; a `PUT` starts none). A tunnel the body leaves as it runs is not checked again.
+A tunnel the body adds or changes is validated as [`POST /api/v1/tunnels`](#post-apiv1tunnels) validates it, a direct tunnel without its `tunnel_psk` included. A tunnel the body leaves as it runs is not checked again.
 
 **Response (200):**
 
@@ -1541,6 +1541,8 @@ Create a new IP tunnel. The tunnel configuration is validated before creation.
 `relay_addrs` is an ordered list (primary first, optional backup second). A single-relay tunnel uses a one-element list. The legacy single-field `"relay_addr": "host:port"` form is still accepted and migrated automatically.
 
 For a native SRT/RIST stream that should avoid QUIC, add `"transport": "udp"` (requires `"protocol": "udp"`) for a plain-UDP carrier, and optionally pin the tunnel's uplink with `"interface"` / `"source"` / `"gateway"` (UDP carrier only). See [Native SRT/RIST over relay](configuration-guide.md#native-srtrist-over-relay) and [Per-tunnel uplink pinning](configuration-guide.md#per-tunnel-uplink-pinning).
+
+**Replacing a tunnel.** A body whose `id` names a tunnel the node holds replaces it (the running tunnel is torn down and the new definition started). A `tunnel_psk` the body leaves out, or sends `null` as `GET /api/v1/config` shows it, keeps the PSK that tunnel holds. A direct tunnel left with no PSK — a new one, or one replacing a tunnel that holds none, such as a relay tunnel — is refused 400 (`Tunnel '<id>': tunnel_psk is required for direct mode`) before the running tunnel is touched. The manager's `create_tunnel` command does the same, acking the refusal with `error_code: "validation_error"`. Releases up to 0.118.0 checked the PSK only when they started the tunnel, after tearing the running one down, so such a request left the tunnel down (and `config.json` naming the old definition) until the next restart.
 
 **Response (201 Created):**
 

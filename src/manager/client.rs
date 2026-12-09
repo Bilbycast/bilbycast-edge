@@ -3957,11 +3957,19 @@ async fn execute_command(
             // runtime at all (NOT authoritative — see the re-check below), plus
             // a snapshot of the definition this upsert may be replacing, so a
             // losing race can put the previous tunnel back.
+            //
+            // A PSK the command leaves out keeps the one the tunnel holds, and
+            // a direct tunnel with none to keep is refused here, before the
+            // upsert tears the running tunnel down (`keep_held_psk`).
             let replaced_tunnel = {
                 let cfg = app_config.read().await;
+                let held = cfg.tunnels.iter().find(|t| t.id == tunnel.id).cloned();
+                tunnel
+                    .keep_held_psk(held.as_ref())
+                    .map_err(|e| CommandError::from_validation("Invalid tunnel config", e))?;
                 validate_port_conflicts_with_tunnel(&cfg, &tunnel)
                     .map_err(|e| CommandError::with_code(e.to_string(), "port_conflict"))?;
-                cfg.tunnels.iter().find(|t| t.id == tunnel.id).cloned()
+                held
             };
             tracing::info!("Manager command: create tunnel '{}'", tunnel.id);
             tunnel_manager
@@ -11032,6 +11040,102 @@ async fn persist_config(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod create_tunnel_psk_tests {
+    //! The manager's `create_tunnel` upserting a tunnel that is running.
+    use super::*;
+    use crate::api::tunnels::tests::{direct, free_addr, relay};
+    use crate::stats::collector::StatsCollector;
+
+    struct Node {
+        fm: Arc<FlowManager>,
+        tm: Arc<TunnelManager>,
+        cfg: Arc<RwLock<AppConfig>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Node {
+        /// A node holding and running `tunnel`.
+        async fn running(tunnel: TunnelConfig) -> Self {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let (event_sender, rx) = crate::manager::events::event_channel();
+            Box::leak(Box::new(rx));
+            let fm = Arc::new(FlowManager::new(
+                Arc::new(StatsCollector::new()),
+                false,
+                event_sender.clone(),
+                Arc::new(SystemResourceState::new()),
+                None,
+                None,
+                #[cfg(all(feature = "display", target_os = "linux"))]
+                crate::display::claim_registry::DisplayClaimRegistry::new(),
+                #[cfg(feature = "webrtc")]
+                None,
+            ));
+            let tm = Arc::new(TunnelManager::new(event_sender));
+            tm.create_tunnel(tunnel.clone()).await.expect("the tunnel starts");
+            let cfg = Arc::new(RwLock::new(AppConfig { tunnels: vec![tunnel], ..Default::default() }));
+            let dir = tempfile::tempdir().expect("tempdir");
+            Node { fm, tm, cfg, dir }
+        }
+
+        async fn create_tunnel(&self, tunnel: &TunnelConfig) -> Result<Option<serde_json::Value>, CommandError> {
+            execute_command(
+                "create_tunnel",
+                &serde_json::json!({ "tunnel": tunnel }),
+                &self.fm,
+                &self.tm,
+                &self.cfg,
+                &self.dir.path().join("config.json"),
+                &self.dir.path().join("secrets.json"),
+                &WebrtcRegistry::default(),
+            )
+            .await
+        }
+    }
+
+    /// A push that leaves a running direct tunnel's PSK out keeps it, and the
+    /// tunnel runs on the edit. The upsert used to tear the tunnel down, then
+    /// fail to start it for want of a PSK.
+    #[tokio::test]
+    async fn create_tunnel_without_the_psk_keeps_it() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let local = free_addr();
+        let node = Node::running(direct(&id, &local, "before", Some("held-psk"))).await;
+
+        node.create_tunnel(&direct(&id, &local, "after", None))
+            .await
+            .expect("the PSK the tunnel holds is kept");
+        assert_eq!(node.tm.tunnel_status(&id).expect("the tunnel runs").name, "after");
+        let cfg = node.cfg.read().await;
+        assert_eq!(cfg.tunnels[0].name, "after");
+        assert_eq!(cfg.tunnels[0].tunnel_psk.as_deref(), Some("held-psk"));
+        drop(cfg);
+        node.tm.stop_all().await;
+    }
+
+    /// A push that makes a running tunnel direct with no PSK to keep is
+    /// refused with a validation error and the tunnel still running as it
+    /// was. It used to be refused only once the tunnel was down.
+    #[tokio::test]
+    async fn create_tunnel_direct_with_no_psk_to_keep_leaves_the_tunnel_running() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let local = free_addr();
+        let node = Node::running(relay(&id, &local)).await;
+
+        let err = node
+            .create_tunnel(&direct(&id, &local, "after", None))
+            .await
+            .expect_err("no PSK to keep");
+        assert_eq!(err.code.as_deref(), Some("validation_error"));
+        assert!(err.message.contains("tunnel_psk is required for direct mode"), "{}", err.message);
+        let status = node.tm.tunnel_status(&id).expect("the tunnel still runs");
+        assert_eq!((status.mode.as_str(), status.name.as_str()), ("relay", "relayed"));
+        assert_eq!(node.cfg.read().await.tunnels, vec![relay(&id, &local)]);
+        node.tm.stop_all().await;
+    }
 }
 
 #[cfg(test)]
