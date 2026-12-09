@@ -415,6 +415,10 @@ async fn thumbnail_loop(
     // first slate right after a restart then ends before any preview exists.
     #[cfg(feature = "media-codecs")]
     let mut has_captured_any = false;
+    // The capture whose picture a stream discontinuity's wait has left up
+    // and that has been reported as such (`flag_stale_after_discontinuity`).
+    #[cfg(feature = "media-codecs")]
+    let mut stale_flagged: Option<std::time::Instant> = None;
 
     loop {
         // Hot-apply a live cadence change. Checked every iteration — the loop
@@ -571,8 +575,18 @@ async fn thumbnail_loop(
                 }
                 // `Skip`: packets are still arriving but there is neither a warm
                 // frame nor a buffered AU this tick. Deliberately NOT an alarm
-                // and NOT a warm-decoder teardown — see `capture_gate`.
+                // and NOT a warm-decoder teardown — see `capture_gate` — save a
+                // thumbnail a stream discontinuity's wait has left up for the
+                // freeze window, which is flagged as the frozen picture it is.
                 if gate == CaptureGate::Skip {
+                    #[cfg(feature = "media-codecs")]
+                    flag_stale_after_discontinuity(
+                        &stats,
+                        state.awaits_anchor(),
+                        last_capture,
+                        std::time::Instant::now(),
+                        &mut stale_flagged,
+                    );
                     // Cold-start warm escalation: we have never published a
                     // thumbnail this session and the ring is empty while packets
                     // ARE flowing (Skip implies not silent) — so no decodable AU
@@ -706,7 +720,9 @@ enum CaptureGate {
     /// The feed itself has stopped: raise `no_signal`, drop the warm decoder.
     NoSignal,
     /// Data is still arriving but there is nothing to publish this tick.
-    /// Not an alarm, and the warm decoder must survive.
+    /// Not an alarm, and the warm decoder must survive — save the last
+    /// thumbnail left up by a stream discontinuity's wait for the freeze
+    /// window ([`flag_stale_after_discontinuity`]).
     Skip,
     /// Publish (warm frame if present, else a cold snapshot).
     Capture,
@@ -726,18 +742,22 @@ enum CaptureGate {
 /// byte-budget `pop_front` in `push_frame`. Earlier comments here (and the
 /// `CLAUDE.md` row copied from them) blamed a low-frame-rate source whose AUs
 /// "drain between ticks"; that cannot happen. An empty ring means exactly one
-/// of three things:
+/// of four things:
 ///
 ///  * no AU has arrived yet (cold start, or a source that has not begun);
 ///  * a single AU exceeded `MAX_AU_BUFFER_BYTES` (8 MB) and evicted every
 ///    predecessor on push — which is precisely what the 1.84 Gbps still-image
 ///    encoder bug produced, and what declaring 90 kHz PTS on that encoder
 ///    fixed;
-///  * the flow carries no decodable video PID at all.
+///  * the flow carries no decodable video PID at all;
+///  * a stream discontinuity cleared it, and the new source's first anchor
+///    has not come ([`takes_after_discontinuity`]).
 ///
 /// None of those is a lost signal, and none of them should cost the warm
 /// decoder — which is why `Skip` exists and why it is neither an alarm nor a
-/// teardown.
+/// teardown. The last thumbnail a discontinuity's wait leaves up for the
+/// freeze window is flagged, as an unchanging picture is
+/// ([`flag_stale_after_discontinuity`]).
 ///
 /// A warm frame is publishable even with an empty ring: it was decoded from the
 /// live edge, not from the ring.
@@ -750,6 +770,59 @@ fn capture_gate(stream_silent: bool, has_data: bool, has_warm_frame: bool) -> Ca
     }
     CaptureGate::Skip
 }
+
+/// What a tick with nothing to publish ([`CaptureGate::Skip`]) does while a
+/// stream discontinuity's wait runs ([`takes_after_discontinuity`]): the
+/// last thumbnail stays up, a picture from before the discontinuity. Once it
+/// has stayed up [`FREEZE_WINDOW_SECS`], the alarm an unchanging picture
+/// raises is raised — `frozen`, or `black` kept, as a black picture's
+/// captures keep it — and `last_error` says why, once a picture left up.
+///
+/// Without it a switch to an input whose video the demuxer yields nothing
+/// of (audio only, JPEG 2000 or JPEG XS video, a PMT with no video), or to
+/// a source sending no point to start on, left the previous input's
+/// picture up as the flow's live thumbnail with no alarm and no error for
+/// as long as that input stayed on air: the ring, cleared at the
+/// discontinuity, and the warm decoder, dropped there, had nothing to
+/// publish, and such a tick skips. Before the wait the ring kept the old
+/// source's pictures, their captures came out identical and `frozen` was
+/// raised after the freeze window (edge#212).
+///
+/// `flagged`: the capture already reported, so `capture_errors` counts one
+/// a picture left up, not one a tick.
+#[cfg(feature = "media-codecs")]
+fn flag_stale_after_discontinuity(
+    stats: &ThumbnailAccumulator,
+    awaits_anchor: bool,
+    last_capture: Option<std::time::Instant>,
+    now: std::time::Instant,
+    flagged: &mut Option<std::time::Instant>,
+) {
+    let Some(at) = last_capture else {
+        return;
+    };
+    let up_for = now.saturating_duration_since(at);
+    if !awaits_anchor || up_for < Duration::from_secs(FREEZE_WINDOW_SECS) {
+        return;
+    }
+    if stats.current_alarm().as_deref() != Some("black") {
+        stats.set_alarm(Some("frozen".to_string()));
+    }
+    if *flagged != Some(at) {
+        *flagged = Some(at);
+        tracing::info!(
+            "Thumbnail: {STALE_AFTER_DISCONTINUITY}; flagged frozen, {} s up",
+            up_for.as_secs()
+        );
+        stats.record_error(STALE_AFTER_DISCONTINUITY);
+    }
+}
+
+/// The `last_error` of a thumbnail left up by a stream discontinuity's wait
+/// ([`flag_stale_after_discontinuity`]).
+#[cfg(feature = "media-codecs")]
+const STALE_AFTER_DISCONTINUITY: &str = "no picture since a stream discontinuity (an input switch or a PMT \
+     change): the thumbnail is the last one from before it";
 
 /// Whether a media-player source boundary just occurred in the warm decoder's
 /// input, meaning its persistent decoder must be re-opened.
@@ -1287,6 +1360,12 @@ impl LiveState {
 
     fn has_data(&self) -> bool {
         !self.frames.is_empty()
+    }
+
+    /// Whether a stream discontinuity's wait for the new source's first
+    /// anchor runs, the ring cleared at it.
+    fn awaits_anchor(&self) -> bool {
+        self.awaiting_anchor.is_some()
     }
 
     /// The resolved video codec, once the demuxer has classified the stream.
@@ -2725,6 +2804,98 @@ mod tests {
             let pts: Vec<i64> = packets.iter().map(|p| p.1).collect();
             assert_eq!(pts, [5_021_600, 5_025_200], "0x{stream_type:02X}: from the sets past the limit");
         }
+    }
+
+    /// A switch to an input whose video the demuxer yields nothing of (here
+    /// audio alone; JPEG 2000 or JPEG XS video alike): the ring, cleared at
+    /// the discontinuity, waits for good and every tick skips, so the last
+    /// thumbnail, the previous input's, stays up. Once it has stayed up the
+    /// freeze window it is flagged `frozen`, its reason in `last_error`,
+    /// counted once, and the next picture clears both. It stayed up with no
+    /// alarm and no error for as long as that input was on air (edge#212);
+    /// before the wait the ring kept the old pictures, and their identical
+    /// captures raised `frozen`.
+    #[test]
+    fn a_thumbnail_a_switch_leaves_up_is_flagged_frozen_after_the_freeze_window() {
+        use crate::engine::ts_test_fixtures::{
+            packetize_sections, pat_packet, pes_packets, pmt_section, sine_aac_lc_frames,
+        };
+        let mut idr = vec![0, 0, 0, 1, 0x65];
+        idr.resize(300, 0xA1);
+        let mut state = LiveState::new(None);
+        let mut cc = 0;
+        let mut ts = pat_packet(&[(1, 0x100)], 0, 0).to_vec();
+        let video = pmt_section(1, 0, 0x200, &[], &[(0x1B, 0x200, &[])]);
+        ts.extend(packetize_sections(0x100, &[&video], 0)[0]);
+        ts.extend(pes_packets(0x200, 0xE0, &idr, 900_000, &mut cc));
+        ts.extend(pes_packets(0x200, 0xE0, &idr, 903_600, &mut cc));
+        state.ingest(&ts);
+        assert!(state.has_data() && !state.awaits_anchor(), "the old input's pictures");
+
+        // The switch: the new input's PMT names its audio alone.
+        let audio = pmt_section(1, 1, 0x201, &[], &[(0x0F, 0x201, &[])]);
+        let mut ts = packetize_sections(0x100, &[&audio], 1)[0].to_vec();
+        let mut audio_cc = 0;
+        for (i, frame) in sine_aac_lc_frames().iter().take(8).enumerate() {
+            ts.extend(pes_packets(0x201, 0xC0, frame, 5_000_000 + i as u64 * 1_920, &mut audio_cc));
+        }
+        state.ingest(&ts);
+        assert!(state.awaits_anchor(), "the wait runs");
+        assert_eq!(capture_gate(false, state.has_data(), false), CaptureGate::Skip);
+
+        let stats = ThumbnailAccumulator::new();
+        stats.store(Bytes::from_static(b"the old input's picture"));
+        let captured = std::time::Instant::now();
+        let window = Duration::from_secs(FREEZE_WINDOW_SECS);
+        let mut flagged = None;
+        let mut tick = |up_for: Duration| {
+            flag_stale_after_discontinuity(&stats, state.awaits_anchor(), Some(captured), captured + up_for, &mut flagged)
+        };
+        tick(window - Duration::from_secs(1));
+        assert_eq!(stats.current_alarm(), None, "within the freeze window");
+        assert_eq!(stats.snapshot().capture_errors, 0);
+        tick(window);
+        assert_eq!(stats.current_alarm().as_deref(), Some("frozen"), "up for the freeze window");
+        assert_eq!(stats.snapshot().last_error.as_deref(), Some(STALE_AFTER_DISCONTINUITY));
+        tick(window * 2);
+        assert_eq!(stats.current_alarm().as_deref(), Some("frozen"));
+        assert_eq!(stats.snapshot().capture_errors, 1, "once a picture left up");
+
+        let timing = resolve_thumbnail_timing(None);
+        let (mut last_sample, mut last_frozen) = (Some(captured), false);
+        let next = InternalThumbnailResult {
+            jpeg: Bytes::from_static(b"the new input's picture"),
+            luminance: 100.0,
+        };
+        process_capture(&stats, &timing, &next, captured + window * 2, &mut last_sample, &mut last_frozen);
+        assert_eq!(stats.current_alarm(), None, "the next picture clears the alarm");
+        assert_eq!(stats.snapshot().last_error, None, "and the reason");
+    }
+
+    /// What the flag leaves alone: a tick that skips with no discontinuity's
+    /// wait running, and a generator that has published no thumbnail; and a
+    /// black picture's alarm, which is kept, as a black picture's captures
+    /// keep it, though the reason is given. A picture captured later is
+    /// reported again once it too is left up.
+    #[test]
+    fn the_stale_thumbnail_flag_keeps_to_a_discontinuitys_wait() {
+        let window = Duration::from_secs(FREEZE_WINDOW_SECS);
+        let captured = std::time::Instant::now();
+        let stats = ThumbnailAccumulator::new();
+        let mut flagged = None;
+        flag_stale_after_discontinuity(&stats, false, Some(captured), captured + window * 2, &mut flagged);
+        flag_stale_after_discontinuity(&stats, true, None, captured + window * 2, &mut flagged);
+        assert_eq!(stats.current_alarm(), None);
+        assert_eq!(stats.snapshot().capture_errors, 0);
+
+        stats.set_alarm(Some("black".to_string()));
+        flag_stale_after_discontinuity(&stats, true, Some(captured), captured + window, &mut flagged);
+        assert_eq!(stats.current_alarm().as_deref(), Some("black"), "a black picture stays black");
+        assert_eq!(stats.snapshot().last_error.as_deref(), Some(STALE_AFTER_DISCONTINUITY));
+
+        let later = captured + window;
+        flag_stale_after_discontinuity(&stats, true, Some(later), later + window, &mut flagged);
+        assert_eq!(stats.snapshot().capture_errors, 2, "a later picture left up is reported");
     }
 
     #[test]

@@ -2734,12 +2734,16 @@ pub struct ThumbnailStats {
     pub has_thumbnail: bool,
     /// Active thumbnail alarm: `"black"` if the frame is all-dark,
     /// `"frozen"` if the same frame has been captured for 3+ consecutive
-    /// intervals (30 s+). Absent when no alarm is active.
+    /// intervals (30 s+), or the last thumbnail has stayed up 30 s with no
+    /// picture since a stream discontinuity (an input switch to a source
+    /// with no video, say). Absent when no alarm is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alarm: Option<String>,
     /// Most recent capture-failure reason — verbatim error string from
     /// the decode path (`"no video frames buffered"`, `"in-process
-    /// thumbnail decode failed: ..."`, `"thumbnail task panicked: ..."`).
+    /// thumbnail decode failed: ..."`, `"thumbnail task panicked: ..."`),
+    /// or `"no picture since a stream discontinuity ..."` beside a
+    /// `"frozen"` raised for a thumbnail such a wait has left up.
     /// Replaced on every error and cleared on the next successful capture
     /// so the snapshot reflects the *current* failure state, not the
     /// historical one. Lets operators distinguish "decoder rejecting the

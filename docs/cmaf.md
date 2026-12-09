@@ -455,11 +455,17 @@ or an SCTE-35 PID, or bumps its PMT for any reason, is cut there too. Every
 output reading the flow through the TS demuxer — CMAF, RTMP, WebRTC, the
 display and SDI outputs, the thumbnails — loses what each PID had in flight
 at the PMT unless it was provably whole, usually one picture and one audio
-frame, and passthrough video here then waits for the source's next
-random-access point, up to a GOP of it frozen. A WebRTC passthrough, which
-does not wait, decodes with artefacts until the next random-access point,
-the lost picture having been a reference. A source that changes its PMT more
-often than it sends random-access points publishes no passthrough video at
+frame. Passthrough video here then waits for the source's next
+random-access point, up to a GOP of it frozen, as the display and SDI
+outputs wait for its next keyframe and the thumbnails for its next anchor
+(or, once that wait has run 10 s, an access unit carrying parameter sets):
+the thumbnail ring is cleared and the warm decoder dropped, to open afresh
+there (`takes_after_discontinuity`), and the last thumbnail stays up
+meanwhile, flagged `frozen` once it has stayed up 30 s. A WebRTC
+passthrough, which does not wait, decodes with artefacts until the next
+random-access point, the lost picture having been a reference. A source
+that changes its PMT more often than it sends random-access points
+publishes no passthrough video at
 all. Before edge#212 the demuxer carried on across such a change and lost
 nothing, which is also how, at a switch, it completed the old source's last
 picture with the new source's bytes. Such changes are rare on contribution
