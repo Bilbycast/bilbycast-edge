@@ -1076,8 +1076,10 @@ struct FlatSlot {
     stream_type: u8,
     /// `true` for the fan-in of a PCR feed ([`pcr_feeds_wanted`]): `source`
     /// is the PID an input has the program's PCR on, `out_pid` the PCR slot's.
-    /// Only its PCRs go out, as adaptation-field-only packets, and only while
-    /// that input is on air on the slot.
+    /// Its fan-in hands over the packets that carry a PCR alone, and those go
+    /// out as adaptation-field-only packets, only while that input is on air
+    /// on the slot and its packets on the slot carry no PCR of their own
+    /// ([`PCR_FEED_YIELDS`]).
     pcr_feed: bool,
 }
 
@@ -1998,11 +2000,32 @@ async fn run_assembler(
                         .get(slot.program_idx)
                         .and_then(|prog| prog.slots.iter().find(|s| s.out_pid == slot.out_pid))
                         .is_some_and(|s| slot_on_air(s, &active_leg_input) == slot.source.0);
-                    if !on_air {
+                    // Nor while the input's packets on the slot carry PCRs of
+                    // their own, which go out as they are.
+                    let yields = pcr_watch
+                        .get(&slot.out_pid)
+                        .and_then(|watch| watch.own_pcr.get(&slot.source.0))
+                        .is_some_and(|at| at.elapsed() < PCR_FEED_YIELDS);
+                    if !on_air || yields {
                         continue;
                     }
                     EsPacket { payload: Bytes::copy_from_slice(&pcr), ..es }
                 } else {
+                    // Whether the input carries its PCR on the slot itself:
+                    // read here, ahead of the leg gating, so a Take to a leg
+                    // that does finds its feed yielding already.
+                    if es.has_pcr
+                        && pcr_out_pid_by_program.get(slot.program_idx) == Some(&slot.out_pid)
+                        && let Some(watch) = pcr_watch.get_mut(&slot.out_pid)
+                    {
+                        let now = Instant::now();
+                        match watch.own_pcr.get_mut(&slot.source.0) {
+                            Some(at) => *at = now,
+                            None => {
+                                watch.own_pcr.insert(slot.source.0.clone(), now);
+                            }
+                        }
+                    }
                     es
                 };
                 // Switch-slot leg gating: drop packets from non-active
@@ -2976,7 +2999,8 @@ fn spawn_fanin(
 ) {
     let slot_cancel = cancel.child_token();
     let rx = bus.subscribe(&slot.source.0, slot.source.1);
-    slot_tasks.push(tokio::spawn(slot_fanin(flat.len(), rx, fanin_tx.clone(), slot_cancel.clone())));
+    let fanin = slot_fanin(flat.len(), rx, fanin_tx.clone(), slot_cancel.clone(), slot.pcr_feed);
+    slot_tasks.push(tokio::spawn(fanin));
     slot_cancels.push(slot_cancel);
     flat.push(Some(slot));
 }
@@ -3117,17 +3141,23 @@ fn legs_after_swap(
     (legs, spliced)
 }
 
+/// Hand the assembler what `rx` carries, as slot `slot_idx`'s. A PCR feed's
+/// (`pcr_only`) hands it the packets that carry a PCR and no others: the PID
+/// it reads may be a video the program does not carry, which would otherwise
+/// cross the queue the slots share, only to be dropped.
 async fn slot_fanin(
     slot_idx: usize,
     mut rx: broadcast::Receiver<EsPacket>,
     tx: mpsc::Sender<FromFanin>,
     cancel: CancellationToken,
+    pcr_only: bool,
 ) {
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             res = rx.recv() => match res {
+                Ok(es) if pcr_only && !es.has_pcr => {}
                 Ok(es) => {
                     // `send` returns Err only when receiver is closed; that
                     // only happens during shutdown, so exit cleanly.
@@ -3830,6 +3860,15 @@ fn pcr_only_packet(src: &[u8]) -> Option<[u8; TS_PACKET_SIZE]> {
 /// allows between PCRs.
 const PCR_SILENCE_ALARM: Duration = Duration::from_secs(1);
 
+/// How long after a PCR in the packets an input sends on the slot that
+/// carries a program's PCR that input's PCR feed is not forwarded: a source
+/// may have the PCR on the slot's PID as well as on the PID its PMT names, and
+/// the slot's own then go out as they always did. The two, read by fan-ins of
+/// their own, reach the assembler in no set order, so forwarding both would
+/// put PCRs out of order on the `PCR_PID`. Twice the 100 ms ISO/IEC 13818-1
+/// allows between PCRs: a feed takes over that long after the slot's own stop.
+const PCR_FEED_YIELDS: Duration = Duration::from_millis(200);
+
 /// What the assembler knows of the PCRs that go out on a program's `PCR_PID`,
 /// kept by that `out_pid`.
 struct PcrWatch {
@@ -3837,6 +3876,10 @@ struct PcrWatch {
     last: Instant,
     /// Whether `pid_bus_program_no_pcr` has been raised since the last PCR.
     reported: bool,
+    /// When the packets of each input on the slot, its own and not a PCR
+    /// feed's, last carried a PCR, read whether that input was on air or not:
+    /// that input's PCR feed yields to them ([`PCR_FEED_YIELDS`]).
+    own_pcr: HashMap<String, Instant>,
 }
 
 /// Watch the `PCR_PID` of each program of the running plan: one that goes on
@@ -3844,7 +3887,12 @@ struct PcrWatch {
 fn sync_pcr_watch(pcr_out_pid_by_program: &[u16], watch: &mut HashMap<u16, PcrWatch>, now: Instant) {
     watch.retain(|out_pid, _| pcr_out_pid_by_program.contains(out_pid));
     for out_pid in pcr_out_pid_by_program {
-        watch.entry(*out_pid).or_insert(PcrWatch { last: now, reported: false });
+        let watch = watch.entry(*out_pid).or_insert_with(|| PcrWatch {
+            last: now,
+            reported: false,
+            own_pcr: HashMap::new(),
+        });
+        watch.own_pcr.retain(|_, at| now.duration_since(*at) < PCR_FEED_YIELDS);
     }
 }
 
@@ -8294,6 +8342,98 @@ mod tests {
                 assert!(rig.raised(no_pcr).is_empty());
             }
         }
+    }
+
+    /// A slot whose packets carry the PCR keeps it, whatever PID its input's
+    /// PMT names: its PCRs go out on the slot's out_pid as they did, and those
+    /// of the PID the PMT names only once the slot's own have stopped
+    /// ([`PCR_FEED_YIELDS`]) — never both, which reach the assembler in no set
+    /// order. A Take to a leg whose packets carry their own goes out with them.
+    #[tokio::test]
+    async fn a_pcr_feed_yields_to_the_slots_own_pcr() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x1FE), es)])),
+            ("b".to_string(), pcr_catalogue(&[(Some(0x1FD), es)])),
+        ]);
+        let mut rig = Rig::start_with(switched_program(), None, catalogs).await;
+        let feeds = |rig: &Rig| {
+            rig.bus.sender_for("a", 0x1FE, 0).receiver_count()
+                + rig.bus.sender_for("b", 0x1FD, 0).receiver_count()
+        };
+        until("the feeds", || feeds(&rig) == 2).await;
+        // 20 ms of each input's PCRs, on the slot's PID (`own`) and on the
+        // PID its PMT names (`fed`), 2 s on, to tell the two apart;
+        // the PCRs that go out, 90 kHz, and whether each is marked.
+        async fn round(rig: &mut Rig, i: u32, own: bool, fed: bool) -> Vec<(u32, bool)> {
+            for (input, pcr_pid, base) in [("a", 0x1FE, 1_000_000), ("b", 0x1FD, 2_000_000)] {
+                if own {
+                    let _ = rig.bus.sender_for(input, 0x100, 0).send(es_pcr_at(0x100, 0x1B, base + i * 1_800));
+                }
+                if fed {
+                    let fed = es_pcr_at(pcr_pid, 0, base + 180_000 + i * 1_800);
+                    let _ = rig.bus.sender_for(input, pcr_pid, 0).send(fed);
+                }
+            }
+            let wire = rig.wire(Duration::from_millis(20)).await;
+            wire.into_iter()
+                .filter(|(pid, _)| *pid == 0x200)
+                .filter_map(|(_, p)| Some(((extract_pcr(&p)? / 300) as u32, marked(&p))))
+                .collect()
+        }
+        let from = |base: u32| move |(pcr, _): &(u32, bool)| (base..base + 90_000).contains(pcr);
+        let rising = |pcrs: &[(u32, bool)]| pcrs.windows(2).all(|w| w[0].0 < w[1].0);
+        round(&mut rig, 0, true, false).await;
+
+        let mut out = Vec::new();
+        for i in 1..=10 {
+            out.extend(round(&mut rig, i, true, true).await);
+        }
+        assert!(out.len() >= 5 && out.iter().all(from(1_000_000)), "a's own alone: {out:?}");
+        assert!(rising(&out));
+
+        rig.take("b", None).await;
+        until("the cut", || rig.plays(&["b"])).await;
+        let mut out = Vec::new();
+        for i in 11..=20 {
+            out.extend(round(&mut rig, i, true, true).await);
+        }
+        assert!(out.len() >= 5 && out.iter().all(from(2_000_000)), "b's own alone: {out:?}");
+        assert!(out[0].1 && !out[1..].iter().any(|p| p.1), "a new clock");
+        assert!(rising(&out));
+
+        // The slot's own stop: the PID the PMT names takes over.
+        let mut out = Vec::new();
+        for i in 21..=40 {
+            out.extend(round(&mut rig, i, false, true).await);
+        }
+        assert!(out.len() >= 5 && out.iter().all(from(2_180_000)), "b's PCR PID: {out:?}");
+        assert!(rising(&out));
+    }
+
+    /// A PCR feed's fan-in hands the assembler the packets that carry a PCR
+    /// and no others: where the input has its PCR on a video the program does
+    /// not carry, the video does not cross the queue the slots share. On a
+    /// stalled assembler the fan-in takes all of it, where a queue's depth
+    /// stopped it, and the PCR goes out once the assembler runs again.
+    #[tokio::test]
+    async fn a_pcr_feed_queues_its_pcrs_alone() {
+        let catalogs =
+            HashMap::from([("a".to_string(), pcr_catalogue(&[(Some(0x100), &[0x100, 0x101])]))]);
+        let plan = one_program(vec![slot("a", 0x101, 0x201, 0x0F)]);
+        let mut rig = Rig::start_with(plan, None, catalogs).await;
+        until("the feed", || rig.bus.sender_for("a", 0x100, 0).receiver_count() == 1).await;
+        let stall = rig.stall().await;
+        for pts in 0..2 * FANIN_DEPTH as u64 {
+            rig.send("a", es_pes(0x100, 0x1B, 90_000 + pts));
+        }
+        rig.send("a", es_pcr_at(0x100, 0x1B, 900_000));
+        until("the feed's fan-in to take it all", || rig.untaken("a", 0x100) == 0).await;
+        while rig.out.try_recv().is_ok() {}
+        drop(stall);
+        let wire = rig.wire(Duration::from_millis(300)).await;
+        let pcrs: Vec<_> = wire.iter().filter_map(|(pid, p)| extract_pcr(p).map(|pcr| (*pid, pcr))).collect();
+        assert_eq!(pcrs, [(0x201, 900_000 * 300)]);
     }
 
     /// The clock rewriter of the assembled output says it has fallen back to
