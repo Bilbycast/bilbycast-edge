@@ -30,16 +30,27 @@
 //! - (b) An access unit carrying an SPS or VPS the table does not hold with
 //!   exactly those bytes — a new id, or other bytes under a held one — starts
 //!   a new coded sequence, random-access or not. From that access unit on the
-//!   collector records which ids of each kind arrive.
+//!   collector records which ids of each kind arrive. While a sequence waits
+//!   for its random-access point, another such SPS or VPS starts it again
+//!   only if it replaces one the sequence itself sent, or comes after a
+//!   picture; otherwise it joins it, so a source that sends each parameter
+//!   set in an access unit of its own ahead of its IDR — two SPS ids among
+//!   them — is one sequence, not a run of them each dropping the last.
 //! - (c) At the first random-access point at or after a sequence start, each
 //!   kind that has recorded ids is cut down to exactly those ids, and the
 //!   recording ends. Kinds with nothing recorded are left as they were. When
 //!   the new SPS rides the random-access point itself — the normal case —
-//!   that kind holds exactly the sets the access unit carried.
+//!   that kind holds exactly the sets the access unit carried. The cut is
+//!   made before that access unit's own sets go in: they are among the ids
+//!   recorded, so it never drops them, and the room it frees in a full
+//!   `avcC` list is theirs.
 //! - (d) A reset (a new collector: an output's start, a stream
 //!   discontinuity; or a change of codec) empties the table.
 //!
-//! So an id leaves the table only at a new sequence or a reset. A decoder
+//! So an id leaves the table only at a new sequence or a reset — or, in an
+//! H.264 list as full as an `avcC` can describe (31 SPS, 255 PPS), when a
+//! new id takes the place of the one sent longest ago, so the newest set
+//! always goes in. A decoder
 //! keeps every set it was sent until it is replaced, so a random-access point
 //! that leaves an id out is no evidence it is dead, and neither is an id that
 //! goes unused: an id first sent between random-access points — `BTS204.ts`
@@ -49,8 +60,10 @@
 //! VPS is where an encoder changed, and the old PPSs may no longer parse
 //! against it, so that is where its predecessor's extra ids are dropped —
 //! whether its sets ride its first random-access point or come in an access
-//! unit ahead of it. The table always holds the last set seen of every kind,
-//! a superset of what the single-slot cache held, and a source that sends the
+//! unit ahead of it. The table always holds the last set seen of every kind
+//! (unless one access unit carries more of a kind than an `avcC` can hold:
+//! it keeps the first that fit), a superset of what the single-slot cache
+//! held, and a source that sends the
 //! same sets at every random-access point holds one stable table. It used to
 //! be that a random-access point defined each kind it carried, which dropped
 //! an id sent only between random-access points at the next one, before the
@@ -75,8 +88,8 @@
 use super::codecs::{BitReader, read_profile_tier_level};
 use super::fmp4::VideoCodec;
 use super::nalu::{
-    H264_NAL_PPS, H264_NAL_SPS, H265_NAL_PPS, H265_NAL_SPS, H265_NAL_VPS, h264_nal_type,
-    h265_nal_type,
+    H264_NAL_PPS, H264_NAL_SLICE, H264_NAL_SLICE_IDR, H264_NAL_SPS, H265_NAL_PPS, H265_NAL_SPS,
+    H265_NAL_VPS, h264_nal_type, h265_nal_type,
 };
 
 /// `numOfSequenceParameterSets` in an `avcC` is five bits.
@@ -211,6 +224,38 @@ impl IdMarks {
     fn any(&self, kind: Kind) -> bool {
         self.0[kind as usize] != [0; 4]
     }
+
+    fn merge(&mut self, other: &IdMarks) {
+        for (mine, theirs) in self.0.iter_mut().zip(&other.0) {
+            for (m, t) in mine.iter_mut().zip(theirs) {
+                *m |= t;
+            }
+        }
+    }
+}
+
+/// A coded sequence that has started and not yet met its first
+/// random-access point.
+#[derive(Debug, Clone, Copy)]
+struct OpenSequence {
+    /// The ids of each kind sent since it started.
+    sent: IdMarks,
+    /// Whether a picture has been taken in since it started, the access unit
+    /// that started it included.
+    pictured: bool,
+}
+
+/// When each id was last sent, per kind (indexed by `Kind as usize`), on the
+/// collector's own count of access units carrying parameter sets: which set
+/// gives way when an `avcC` list is full. Boxed, so the collector stays small
+/// where it is held by value.
+#[derive(Debug)]
+struct LastSent(Box<[[u64; 256]; 3]>);
+
+impl Default for LastSent {
+    fn default() -> Self {
+        Self(Box::new([[0; 256]; 3]))
+    }
 }
 
 /// The parameter sets a passthrough source has sent, by id, under the
@@ -222,10 +267,15 @@ pub struct ParamSetCollector {
     /// table again: an H.264 SPS read as HEVC is nonsense.
     codec: Option<VideoCodec>,
     sets: ParamSets,
-    /// The ids sent since a new coded sequence started (a new or changed SPS
-    /// or VPS), until the first random-access point at or after its start
-    /// cuts each kind they name down to them. `None` outside that span.
-    sequence: Option<IdMarks>,
+    /// The coded sequence started by a new or changed SPS or VPS, until the
+    /// first random-access point at or after its start cuts each kind it
+    /// sent down to the ids it sent. `None` outside that span.
+    sequence: Option<OpenSequence>,
+    /// When each id held was last sent, for a full `avcC` list.
+    last_sent: LastSent,
+    /// Access units carrying parameter sets taken in so far: the clock
+    /// `last_sent` reads.
+    clock: u64,
 }
 
 impl ParamSetCollector {
@@ -239,46 +289,96 @@ impl ParamSetCollector {
     /// The access unit's sets are merged in by id (rule (a)); one carrying an
     /// SPS or VPS the table does not hold byte for byte starts a new coded
     /// sequence, judged against the table before this access unit's own sets
-    /// go in (rule (b)); and the first random-access point at or after that
-    /// start cuts each kind the sequence has sent down to the ids it sent
+    /// go in, and joins one already open unless it replaces an id that one
+    /// sent or a picture has gone by in it (rule (b)); and the first
+    /// random-access point at or after that start cuts each kind the
+    /// sequence has sent down to the ids it sent, before its own sets go in
     /// (rule (c)) — see the module docs for why an id leaves only there.
     ///
     /// On an access unit that carries no parameter set — almost all of them —
     /// this is one length check and one header byte per NAL, and on a
-    /// random-access point one look at whether a sequence is open. Taking in
-    /// the same access unit twice leaves the table as once does.
+    /// random-access point one look at whether a sequence is open. An access
+    /// unit carrying more ids of a kind than an `avcC` list holds has the ids
+    /// past the first that fit left out, as if never sent, so every id it is
+    /// taken for finds room. Taking in the same access unit twice leaves the
+    /// table as once does: the second time every set taken from it is held,
+    /// so it starts nothing, cuts nothing and makes no room — unless it
+    /// carries one SPS or VPS id twice with different bytes, a broken stream,
+    /// whose first copy is not held after either time.
     pub fn observe(&mut self, codec: VideoCodec, nalus: &[Vec<u8>], is_rap: bool) {
         if self.codec != Some(codec) {
             self.codec = Some(codec);
             self.sets = ParamSets::default();
             self.sequence = None;
         }
-        let mut carried = false;
-        let mut new_sequence = false;
+        // The ids taken from this access unit, and whether an SPS or VPS of
+        // it starts a sequence, or starts an open one again.
+        let mut carried: Option<IdMarks> = None;
+        let mut taken = [0usize; 3];
+        let mut starts = false;
+        let mut restarts = false;
         for nal in nalus {
-            if let Some((kind, id)) = classify(codec, nal) {
-                carried = true;
-                new_sequence |= kind != Kind::Pps && !holds(self.sets.list(kind), id, nal);
+            let Some((kind, id)) = classify(codec, nal) else {
+                continue;
+            };
+            let marks = carried.get_or_insert_default();
+            if !marks.has(kind, id) {
+                if taken[kind as usize] == cap(codec, kind) {
+                    continue;
+                }
+                taken[kind as usize] += 1;
+                marks.mark(kind, id);
             }
-        }
-        if new_sequence {
-            self.sequence = Some(IdMarks::default());
-        }
-        if carried {
-            for nal in nalus {
-                if let Some((kind, id)) = classify(codec, nal) {
-                    upsert(self.sets.list_mut(kind), id, nal, cap(codec, kind));
-                    if let Some(marks) = self.sequence.as_mut() {
-                        marks.mark(kind, id);
-                    }
+            if kind == Kind::Pps {
+                continue;
+            }
+            let list = self.sets.list(kind);
+            match list.binary_search_by_key(&id, |e| e.id) {
+                Ok(i) if list[i].nal == *nal => {}
+                held => {
+                    starts = true;
+                    let replaces = held.is_ok();
+                    restarts |= self
+                        .sequence
+                        .is_some_and(|s| s.pictured || (replaces && s.sent.has(kind, id)));
                 }
             }
         }
-        if is_rap && let Some(marks) = self.sequence.take() {
+        if let Some(carried) = &carried {
+            if restarts || (starts && self.sequence.is_none()) {
+                self.sequence = Some(OpenSequence { sent: *carried, pictured: false });
+            } else if let Some(open) = self.sequence.as_mut() {
+                open.sent.merge(carried);
+            }
+        }
+        if is_rap && let Some(open) = self.sequence.take() {
             for kind in [Kind::Vps, Kind::Sps, Kind::Pps] {
-                if marks.any(kind) {
-                    self.sets.list_mut(kind).retain(|e| marks.has(kind, e.id));
+                if open.sent.any(kind) {
+                    self.sets.list_mut(kind).retain(|e| open.sent.has(kind, e.id));
                 }
+            }
+        } else if let Some(open) = self.sequence.as_mut()
+            && !open.pictured
+        {
+            open.pictured = nalus.iter().any(|nal| is_picture(codec, nal));
+        }
+        let Some(carried) = carried else {
+            return;
+        };
+        self.clock += 1;
+        for nal in nalus {
+            if let Some((kind, id)) = classify(codec, nal)
+                && carried.has(kind, id)
+            {
+                upsert(
+                    self.sets.list_mut(kind),
+                    id,
+                    nal,
+                    cap(codec, kind),
+                    &mut self.last_sent.0[kind as usize],
+                    self.clock,
+                    |held| carried.has(kind, held),
+                );
             }
         }
     }
@@ -294,14 +394,32 @@ impl ParamSetCollector {
     }
 }
 
-/// Whether `list` holds `nal` under `id`, byte for byte.
-fn holds(list: &[ParamSet], id: u32, nal: &[u8]) -> bool {
-    list.binary_search_by_key(&id, |e| e.id).is_ok_and(|i| list[i].nal == nal)
+/// Whether `nal` is a coded slice: a picture, not a parameter set, SEI or
+/// delimiter.
+fn is_picture(codec: VideoCodec, nal: &[u8]) -> bool {
+    !nal.is_empty()
+        && match codec {
+            VideoCodec::H264 => (H264_NAL_SLICE..=H264_NAL_SLICE_IDR).contains(&h264_nal_type(nal)),
+            VideoCodec::H265 => h265_nal_type(nal) < H265_NAL_VPS,
+        }
 }
 
-/// Insert or replace one set by id. The bytes are copied only when they
-/// differ, and a new id is taken only while the list is under `cap`.
-fn upsert(list: &mut Vec<ParamSet>, id: u32, nal: &[u8], cap: usize) {
+/// Insert or replace one set by id, noting it sent at `now` in `sent`. The
+/// bytes are copied only when they differ. A new id in a list already at
+/// `cap` takes the place of the set sent longest ago (of those sent
+/// together, the lowest id), so the newest set always goes in — but never of
+/// one `keep` names, the access unit's own. `observe` takes no more of an
+/// access unit's ids than `cap`, so one is always there to give way; were
+/// none, the new id would be refused rather than the list grown past `cap`.
+fn upsert(
+    list: &mut Vec<ParamSet>,
+    id: u32,
+    nal: &[u8],
+    cap: usize,
+    sent: &mut [u64; 256],
+    now: u64,
+    keep: impl Fn(u32) -> bool,
+) {
     match list.binary_search_by_key(&id, |e| e.id) {
         Ok(i) => {
             if list[i].nal != nal {
@@ -309,11 +427,24 @@ fn upsert(list: &mut Vec<ParamSet>, id: u32, nal: &[u8], cap: usize) {
                 list[i].nal.extend_from_slice(nal);
             }
         }
-        Err(i) => {
-            if list.len() < cap {
-                list.insert(i, ParamSet { id, nal: nal.to_vec() });
+        Err(mut i) => {
+            if list.len() >= cap {
+                let oldest = (0..list.len())
+                    .filter(|&j| !keep(list[j].id))
+                    .min_by_key(|&j| sent.get(list[j].id as usize).copied().unwrap_or(0));
+                let Some(oldest) = oldest else {
+                    return;
+                };
+                list.remove(oldest);
+                if oldest < i {
+                    i -= 1;
+                }
             }
+            list.insert(i, ParamSet { id, nal: nal.to_vec() });
         }
+    }
+    if let Some(at) = sent.get_mut(id as usize) {
+        *at = now;
     }
 }
 
@@ -1101,11 +1232,14 @@ pub(crate) mod tests {
         assert_eq!((ids(&t.sps), ids(&t.pps)), (vec![5], vec![5]));
     }
 
-    /// A seeded run of random access units against a reference model of the
-    /// rule kept as plainly as it can be written — a map by (kind, id) and
-    /// the set of ids the open sequence has sent — and against what the rule
-    /// promises outright: every id sent since the sequence began is held,
-    /// with its last bytes, and the lists stay sorted with no id twice.
+    /// A seeded run of random access units — some carrying parameter sets
+    /// and no picture — against a reference model of the rule kept as plainly
+    /// as it can be written — a map by (kind, id), the set of ids the open
+    /// sequence has sent and whether a picture has gone by in it — and
+    /// against what the rule promises outright: every id sent since the
+    /// sequence began is held, with its last bytes, the lists stay sorted
+    /// with no id twice, and an access unit taken in twice leaves the table
+    /// as once does.
     #[test]
     fn every_id_sent_since_the_sequence_began_is_held() {
         use std::collections::{BTreeMap, BTreeSet};
@@ -1124,10 +1258,13 @@ pub(crate) mod tests {
         };
         let mut col = ParamSetCollector::default();
         let mut model: BTreeMap<(u8, u32), Vec<u8>> = BTreeMap::new();
-        let mut sequence: Option<BTreeSet<(u8, u32)>> = None;
+        // The open sequence's ids, and whether a picture has gone by in it.
+        let mut sequence: Option<(BTreeSet<(u8, u32)>, bool)> = None;
         let mut since_start: BTreeMap<(u8, u32), Vec<u8>> = BTreeMap::new();
+        let (mut joined, mut restarted) = (0, 0);
         for step in 0..4000 {
             let rap = next(8) == 0;
+            let picture = rap || next(3) != 0;
             // Mostly PPS, now and then an SPS or VPS — re-sent as held, or
             // with other bytes — and a few ids each, so they recur.
             let sets: Vec<(u8, u32, u8)> = (0..next(4))
@@ -1143,29 +1280,50 @@ pub(crate) mod tests {
                 })
                 .collect();
             let mut nals: Vec<Vec<u8>> = sets.iter().map(|&(k, id, tag)| make(k, id, tag)).collect();
-            nals.push(if rap { HEVC_IDR.to_vec() } else { HEVC_TRAIL.to_vec() });
-            col.observe(c, &nals, rap);
-
-            let new_sequence = sets
-                .iter()
-                .any(|&(k, id, tag)| k != 2 && model.get(&(k, id)) != Some(&make(k, id, tag)));
-            if new_sequence {
-                sequence = Some(BTreeSet::new());
-                since_start.clear();
+            if picture {
+                nals.push(if rap { HEVC_IDR.to_vec() } else { HEVC_TRAIL.to_vec() });
             }
-            for &(k, id, tag) in &sets {
-                model.insert((k, id), make(k, id, tag));
-                since_start.insert((k, id), make(k, id, tag));
-                if let Some(seq) = sequence.as_mut() {
-                    seq.insert((k, id));
+            col.observe(c, &nals, rap);
+            let once = table(&col, c);
+            if next(4) == 0 {
+                col.observe(c, &nals, rap);
+                assert_eq!(table(&col, c), once, "step {step}: taken in twice");
+            }
+
+            // An SPS / VPS the table does not hold, judged before this access
+            // unit's sets go in.
+            let new_ps: Vec<(u8, u32)> = sets
+                .iter()
+                .filter(|&&(k, id, tag)| k != 2 && model.get(&(k, id)) != Some(&make(k, id, tag)))
+                .map(|&(k, id, _)| (k, id))
+                .collect();
+            if !sets.is_empty() {
+                let restarts = sequence.as_ref().is_some_and(|(seq, pictured)| {
+                    new_ps.iter().any(|key| *pictured || seq.contains(key))
+                });
+                if restarts || (!new_ps.is_empty() && sequence.is_none()) {
+                    restarted += usize::from(restarts);
+                    sequence = Some((BTreeSet::new(), false));
+                    since_start.clear();
+                } else if !new_ps.is_empty() {
+                    joined += 1;
+                }
+                if let Some((seq, _)) = sequence.as_mut() {
+                    seq.extend(sets.iter().map(|&(k, id, _)| (k, id)));
                 }
             }
-            if rap && let Some(seq) = sequence.take() {
+            if rap && let Some((seq, _)) = sequence.take() {
                 for kind in 0..3u8 {
                     if seq.iter().any(|&(k, _)| k == kind) {
                         model.retain(|&(k, id), _| k != kind || seq.contains(&(k, id)));
                     }
                 }
+            } else if let Some((_, pictured)) = sequence.as_mut() {
+                *pictured |= picture;
+            }
+            for &(k, id, tag) in &sets {
+                model.insert((k, id), make(k, id, tag));
+                since_start.insert((k, id), make(k, id, tag));
             }
 
             let t = table(&col, c);
@@ -1182,6 +1340,167 @@ pub(crate) mod tests {
                 assert!(list.windows(2).all(|w| w[0].id < w[1].id), "step {step}: sorted, unique");
             }
         }
+        // The script reaches both ways an open sequence meets a new SPS / VPS.
+        assert!(joined > 20 && restarted > 20, "joined {joined}, restarted {restarted}");
+    }
+
+    /// A source that sends each parameter set in an access unit of its own
+    /// ahead of its IDR, and uses two SPS ids (PPS0 naming SPS0, PPS1 naming
+    /// SPS1): its sets are one sequence, so its IDR keeps both SPS — at the
+    /// output's start, when the table is empty, and when the encoder changes
+    /// underneath. The second new SPS used to start the sequence again, and
+    /// the IDR dropped the first although the new sequence had sent it.
+    ///
+    /// A new SPS or VPS does start an open sequence again where it replaces
+    /// one that sequence sent, or comes after a picture: the old source's
+    /// last picture, which can reach a fresh table after a switch carrying
+    /// its sets, keeps none of them beside a new source that numbers its
+    /// SPS otherwise.
+    #[test]
+    fn a_sequence_sent_set_by_set_ahead_of_its_point_is_one_sequence() {
+        let c = VideoCodec::H264;
+        let mut col = ParamSetCollector::default();
+        for tag in [1u8, 1, 2] {
+            for nal in [h264_sps(0, tag), h264_sps(1, tag), h264_pps(0, tag), h264_pps(1, tag)] {
+                col.observe(c, &[nal], false);
+            }
+            col.observe(c, &au(&[&H264_IDR]), true);
+            for _ in 0..5 {
+                col.observe(c, &au(&[&H264_P]), false);
+            }
+            let t = table(&col, c);
+            assert_eq!(t.sps, vec![
+                ParamSet { id: 0, nal: h264_sps(0, tag) },
+                ParamSet { id: 1, nal: h264_sps(1, tag) },
+            ]);
+            assert_eq!(t.pps, vec![
+                ParamSet { id: 0, nal: h264_pps(0, tag) },
+                ParamSet { id: 1, nal: h264_pps(1, tag) },
+            ]);
+        }
+
+        // After a picture: the old source's last picture, with its sets, in
+        // a fresh table; the new source's SPS5 on its IDR, or ahead of it.
+        for sets_at_the_idr in [true, false] {
+            let mut col = ParamSetCollector::default();
+            let old = au(&[&h264_sps(0, 0xA1), &h264_pps(0, 0xA1), &h264_pps(1, 0xA1), &H264_P]);
+            col.observe(c, &old, false);
+            if sets_at_the_idr {
+                col.observe(c, &au(&[&h264_sps(5, 0xB2), &h264_pps(5, 0xB2), &H264_IDR]), true);
+            } else {
+                col.observe(c, &au(&[&h264_sps(5, 0xB2), &h264_pps(5, 0xB2)]), false);
+                col.observe(c, &au(&[&H264_IDR]), true);
+            }
+            let t = table(&col, c);
+            assert_eq!((ids(&t.sps), ids(&t.pps)), (vec![5], vec![5]), "at the IDR: {sets_at_the_idr}");
+        }
+
+        // Replacing an SPS the open sequence sent, no picture between: the
+        // first encoder's PPS1 goes.
+        let mut col = ParamSetCollector::default();
+        col.observe(c, &au(&[&h264_sps(0, 0xB2), &h264_pps(0, 0xB2), &h264_pps(1, 0xB2)]), false);
+        col.observe(c, &au(&[&h264_sps(0, 0xC3), &h264_pps(0, 0xC3)]), false);
+        col.observe(c, &au(&[&H264_IDR]), true);
+        assert_eq!(table(&col, c).pps, vec![ParamSet { id: 0, nal: h264_pps(0, 0xC3) }]);
+    }
+
+    /// An H.264 list as full as an `avcC` can describe — 255 PPS, 31 SPS —
+    /// makes room for a new id by letting the set sent longest ago go, so the
+    /// newest set is always held. The table keeps an id until a new sequence,
+    /// so a source can fill a list: one whose IDRs each carry SPS0 and one
+    /// PPS, its id stepping by one each GOP, used to have its 256th refused —
+    /// the PPS its IDR carried and its slices named.
+    #[test]
+    fn a_full_avcc_list_makes_room_for_the_newest_set() {
+        let c = VideoCodec::H264;
+        let mut col = ParamSetCollector::default();
+        for g in 0..600u32 {
+            let id = g % 256;
+            let tag = (g / 256) as u8;
+            col.observe(c, &au(&[&h264_sps(0, 1), &h264_pps(id, tag), &H264_IDR]), true);
+            let t = table(&col, c);
+            assert!(t.pps.contains(&ParamSet { id, nal: h264_pps(id, tag) }), "GOP {g}: its own PPS");
+            assert!(t.pps.windows(2).all(|w| w[0].id < w[1].id), "GOP {g}: sorted, unique");
+            if g >= 255 {
+                assert_eq!(t.pps.len(), AVCC_MAX_PPS, "GOP {g}");
+                assert!(!ids(&t.pps).contains(&((g + 1) % 256)), "GOP {g}: the one sent longest ago went");
+            }
+        }
+
+        // A PPS every IDR carries is never the one to go, whatever the ids
+        // sent between them.
+        let mut col = ParamSetCollector::default();
+        for g in 0..600u32 {
+            col.observe(c, &au(&[&h264_sps(0, 1), &h264_pps(0, 1), &H264_IDR]), true);
+            let id = 1 + g % 255;
+            col.observe(c, &au(&[&h264_pps(id, 1), &H264_P]), false);
+            let t = table(&col, c);
+            assert!(t.pps.len() <= AVCC_MAX_PPS);
+            assert!(ids(&t.pps).contains(&0), "GOP {g}: PPS0");
+            assert!(ids(&t.pps).contains(&id), "GOP {g}: PPS{id}, just sent");
+        }
+
+        // SPS, sent one to an access unit ahead of the IDR: one sequence of
+        // 32 ids, in a list of 31.
+        let mut col = ParamSetCollector::default();
+        for id in 0..=31 {
+            col.observe(c, &[h264_sps(id, 1)], false);
+            assert!(ids(&table(&col, c).sps).contains(&id), "SPS{id}");
+        }
+        col.observe(c, &au(&[&h264_pps(0, 1), &H264_IDR]), true);
+        assert_eq!(ids(&table(&col, c).sps), (1..=31).collect::<Vec<u32>>());
+
+        // SPS0, which gave way, sent again before the IDR: it replaces
+        // nothing the table holds, so it joins the sequence rather than
+        // starting it again, and makes room in turn.
+        let mut col = ParamSetCollector::default();
+        for id in 0..=31 {
+            col.observe(c, &[h264_sps(id, 1)], false);
+        }
+        col.observe(c, &[h264_sps(0, 1)], false);
+        col.observe(c, &au(&[&h264_pps(0, 1), &H264_IDR]), true);
+        let want: Vec<u32> = [0].into_iter().chain(2..=31).collect();
+        assert_eq!(ids(&table(&col, c).sps), want);
+    }
+
+    /// A random-access point starting a new sequence at a full list: the cut
+    /// to what the sequence sent comes before the point's own sets go in, so
+    /// they find the room it frees. The cut used to come after: the point's
+    /// new id was refused at the full list, then the cut kept only that id,
+    /// leaving the kind empty and the track on the old sets — and taken in a
+    /// second time, the point found the room and left another table.
+    #[test]
+    fn a_new_sequence_at_a_full_list_keeps_its_own_sets() {
+        let c = VideoCodec::H264;
+        let pps_ids = |c: VideoCodec, col: &ParamSetCollector| ids(&table(col, c).pps);
+
+        let mut first: Vec<Vec<u8>> = vec![h264_sps(0, 1)];
+        first.extend((0..255).map(|id| h264_pps(id, 1)));
+        first.push(H264_IDR.to_vec());
+        let mut col = ParamSetCollector::default();
+        col.observe(c, &first, true);
+        assert_eq!(pps_ids(c, &col).len(), AVCC_MAX_PPS);
+        let rap = au(&[&h264_sps(0, 2), &h264_pps(255, 2), &H264_IDR]);
+        col.observe(c, &rap, true);
+        let once = table(&col, c);
+        assert_eq!(once.sps, vec![ParamSet { id: 0, nal: h264_sps(0, 2) }]);
+        assert_eq!(once.pps, vec![ParamSet { id: 255, nal: h264_pps(255, 2) }]);
+        assert!(col.complete_sets(c).is_some());
+        col.observe(c, &rap, true);
+        assert_eq!(table(&col, c), once, "taken in twice");
+
+        let mut first: Vec<Vec<u8>> = (0..31).map(|id| h264_sps(id, 1)).collect();
+        first.extend([h264_pps(0, 1), H264_IDR.to_vec()]);
+        let mut col = ParamSetCollector::default();
+        col.observe(c, &first, true);
+        assert_eq!(table(&col, c).sps.len(), AVCC_MAX_SPS);
+        let rap = au(&[&h264_sps(31, 2), &h264_pps(0, 2), &H264_IDR]);
+        col.observe(c, &rap, true);
+        let once = table(&col, c);
+        assert_eq!((ids(&once.sps), pps_ids(c, &col)), (vec![31], vec![0]));
+        assert!(col.complete_sets(c).is_some());
+        col.observe(c, &rap, true);
+        assert_eq!(table(&col, c), once, "taken in twice");
     }
 
     /// Whatever the access units, after each one the table holds the last
@@ -1262,9 +1581,11 @@ pub(crate) mod tests {
         assert!(col.complete_sets(VideoCodec::H265).is_none(), "no VPS or SPS yet");
     }
 
-    /// `avcC` counts SPS in five bits and PPS in eight; a source past either
-    /// keeps the first ids it sent that fit rather than writing a count that
-    /// wraps — the lowest ones, for a source sending them in id order.
+    /// `avcC` counts SPS in five bits and PPS in eight; one access unit
+    /// carrying more than either keeps the first ids it sent that fit rather
+    /// than writing a count that wraps — the lowest ones, for a source sending
+    /// them in id order. (Across access units a new id makes room:
+    /// `a_full_avcc_list_makes_room_for_the_newest_set`.)
     #[test]
     fn the_avcc_caps_hold() {
         let c = VideoCodec::H264;
@@ -1277,6 +1598,21 @@ pub(crate) mod tests {
         assert_eq!(t.sps.len(), AVCC_MAX_SPS);
         assert_eq!(t.pps.len(), AVCC_MAX_PPS);
         assert_eq!(ids(&t.pps), (0..255).collect::<Vec<u32>>());
+
+        // The id past the first that fit is left out as if never sent, so
+        // the access unit taken in twice leaves the table as once does: the
+        // second time it is not taken for a new SPS that would start a
+        // sequence and cut PPS5, which the open sequence sent, away.
+        let mut col = ParamSetCollector::default();
+        col.observe(c, &au(&[&h264_sps(0, 1), &h264_pps(0, 1), &h264_pps(5, 1), &H264_IDR]), true);
+        col.observe(c, &au(&[&h264_sps(0, 2), &h264_pps(5, 2)]), false);
+        let mut rap: Vec<Vec<u8>> = (0..=31).map(|id| h264_sps(id, 2)).collect();
+        rap.extend([h264_pps(0, 2), H264_IDR.to_vec()]);
+        col.observe(c, &rap, true);
+        let once = table(&col, c);
+        assert_eq!((ids(&once.sps), ids(&once.pps)), ((0..31).collect::<Vec<u32>>(), vec![0, 5]));
+        col.observe(c, &rap, true);
+        assert_eq!(table(&col, c), once, "taken in twice");
     }
 
     #[test]
