@@ -20,12 +20,16 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
+/// The client's own deadline for a whole PUT, body included, and how long a
+/// PUT whose body has gone waits for its response: 30 s.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Process-wide HTTP client shared across all CMAF outputs.
 pub(super) fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(RESPONSE_DEADLINE)
             .connect_timeout(Duration::from_secs(5))
             .build()
             .expect("build reqwest client")
@@ -49,7 +53,9 @@ pub async fn http_put(
 /// to 256 MiB, and reqwest's timeout covers the whole exchange, body included,
 /// so the same deadline failed every clip larger than thirty seconds of
 /// uplink — on a cellular or Starlink contribution link, most of them — and
-/// each failure was retried through a full decode and all-intra encode.
+/// each failure was retried through a full decode and all-intra encode. A
+/// finished segment longer than the target is the same case
+/// ([`segment_put_deadline`]).
 pub async fn http_put_within(
     url: &str,
     body: Vec<u8>,
@@ -136,14 +142,36 @@ impl ChunkedPutHandle {
         }
     }
 
-    /// Close the body stream and await the PUT's final response.
-    pub async fn finish(mut self) -> Result<()> {
+    /// Close the body stream and await the PUT's final response, for at most
+    /// [`RESPONSE_DEADLINE`] from here: what the body has still to send, and
+    /// the origin's answer.
+    ///
+    /// The request's own deadline ([`CHUNKED_PUT_DEADLINE`]) runs from the
+    /// segment's open and is sized for the longest segment, so it is no
+    /// bound on this wait, which the output loop sits in: under it alone an
+    /// origin that took a two-second segment's body and never answered held
+    /// the loop for 90 s at every close, where the client's 30 s from the
+    /// open had held it 28 s.
+    pub async fn finish(self) -> Result<()> {
+        self.finish_within(RESPONSE_DEADLINE).await
+    }
+
+    /// [`Self::finish`], waiting at most `wait` for the response: on expiry
+    /// the request is aborted and the PUT failed.
+    async fn finish_within(mut self, wait: Duration) -> Result<()> {
         // Drop the tx side — this signals the ReceiverStream to close,
         // which lets reqwest finish the request body.
         self.tx = None;
-        match self.task.await {
-            Ok(r) => r,
-            Err(e) => bail!("chunked PUT task panicked: {e}"),
+        match tokio::time::timeout(wait, &mut self.task).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => bail!("chunked PUT task panicked: {e}"),
+            Err(_) => {
+                self.task.abort();
+                bail!(
+                    "no response within {} s of the body's end",
+                    wait.as_secs_f64()
+                )
+            }
         }
     }
 
@@ -157,7 +185,9 @@ impl ChunkedPutHandle {
 /// How long a low-latency segment's chunked PUT may run, first byte to
 /// response: the longest a passthrough segment runs before the open-segment
 /// cap closes it ([`super::segmenter::OPEN_SEGMENT_MAX_RUN_90K`]), and the
-/// client's own 30 s for the response after it.
+/// client's own 30 s for the response after it — the backstop for the whole
+/// request. The wait for the response once the body has gone is bounded on
+/// its own, by [`RESPONSE_DEADLINE`] from the close ([`ChunkedPutHandle::finish`]).
 ///
 /// The PUT is open for as long as its segment is, and the client's 30 s
 /// covers the whole exchange, body included — so under it every segment
@@ -168,6 +198,20 @@ impl ChunkedPutHandle {
 /// whatever its operator set, and one longer than this is still cut.
 const CHUNKED_PUT_DEADLINE: Duration =
     Duration::from_secs(super::segmenter::OPEN_SEGMENT_MAX_RUN_90K / 90_000 + 30);
+
+/// How long the PUT of a finished segment `duration_90k` long may take, body
+/// included: as long as the segment ran, and the client's 30 s more — the
+/// body at the rate the source made it, then the response.
+///
+/// Under the client's 30 s alone, a segment longer than the target needed an
+/// uplink that many times its bitrate: a minute the open-segment cap closes
+/// needed twice the source's (a 5 Mb/s source over a 7 Mb/s cellular or
+/// Starlink link: 43 s against 30 s), and the segment was never published —
+/// on an intra-refresh source, the only one it would publish (edge#212). A
+/// two-second segment gets 32 s.
+pub(super) fn segment_put_deadline(duration_90k: u64) -> Duration {
+    RESPONSE_DEADLINE + Duration::from_millis(duration_90k.div_ceil(90))
+}
 
 /// Open a chunked PUT request. Returns immediately; the caller feeds
 /// bytes via [`ChunkedPutHandle::send_chunk`] and finalises with
@@ -217,5 +261,71 @@ pub fn chunked_put(
         dropped_chunks: 0,
         sent_bytes: 0,
         url: url_owned,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// A finished segment's PUT is given as long as the segment ran, and the
+    /// client's 30 s more: a two-second segment 32 s, and the longest a
+    /// capped segment runs what its low-latency PUT is given.
+    #[test]
+    fn a_segment_put_is_given_its_length_and_30_s_more() {
+        assert_eq!(segment_put_deadline(2 * 90_000), Duration::from_secs(32));
+        assert_eq!(segment_put_deadline(3_600), Duration::from_millis(30_040));
+        assert_eq!(
+            segment_put_deadline(super::super::segmenter::OPEN_SEGMENT_MAX_RUN_90K),
+            CHUNKED_PUT_DEADLINE
+        );
+    }
+
+    /// The close of a chunked PUT waits 30 s for the response, counted from
+    /// the close, then aborts the request: here after a segment that ran
+    /// 50 s, to an origin that never answers. The request's own deadline,
+    /// 92 s from its open, bounded the wait alone, which held the output
+    /// loop up to 90 s at a two-second segment's close.
+    #[tokio::test(start_paused = true)]
+    async fn a_chunked_put_waits_30_s_for_its_response_from_its_close() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let aborted = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(aborted.clone());
+        let (tx, _rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        let handle = ChunkedPutHandle {
+            tx: Some(tx),
+            task,
+            dropped_chunks: 0,
+            sent_bytes: 0,
+            url: String::new(),
+        };
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        let closed = tokio::time::Instant::now();
+        let finished = tokio::time::timeout(Duration::from_secs(300), handle.finish()).await;
+        let waited = closed.elapsed();
+        assert!(
+            finished
+                .expect("the close does not wait on the origin for ever")
+                .is_err()
+        );
+        assert!(
+            (RESPONSE_DEADLINE..RESPONSE_DEADLINE + Duration::from_secs(1)).contains(&waited),
+            "{waited:?}"
+        );
+        tokio::task::yield_now().await;
+        assert!(aborted.load(Ordering::SeqCst), "the request is aborted");
     }
 }

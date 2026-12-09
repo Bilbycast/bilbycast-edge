@@ -116,6 +116,8 @@ struct Origin {
     puts: Mutex<Vec<(String, Bytes)>>,
     /// How long it takes to answer a PUT of `init.mp4`.
     init_stall: Duration,
+    /// How long it takes to answer a PUT of a segment.
+    segment_stall: Duration,
 }
 
 async fn serve(State(origin): State<Arc<Origin>>, method: Method, uri: Uri, body: Bytes) -> StatusCode {
@@ -124,6 +126,9 @@ async fn serve(State(origin): State<Arc<Origin>>, method: Method, uri: Uri, body
     }
     if uri.path().ends_with("/init.mp4") {
         tokio::time::sleep(origin.init_stall).await;
+    }
+    if uri.path().ends_with(".m4s") {
+        tokio::time::sleep(origin.segment_stall).await;
     }
     origin.puts.lock().unwrap().push((uri.path().to_string(), body));
     StatusCode::OK
@@ -139,9 +144,14 @@ async fn origin() -> Running {
 
 /// A running origin that takes `init_stall` to answer a PUT of `init.mp4`.
 async fn stalling_origin(init_stall: Duration) -> Running {
+    serving(Origin { init_stall, ..Origin::default() }).await
+}
+
+/// `origin`, running.
+async fn serving(origin: Origin) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let origin = Arc::new(Origin { init_stall, ..Origin::default() });
+    let origin = Arc::new(origin);
     let app = axum::Router::new().fallback(serve).with_state(origin.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (origin, format!("http://{addr}/live"), server)
@@ -537,7 +547,8 @@ async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
 
     // An input switch to a source of P pictures alone: nothing it sends is
     // published (edge#212), and the segment open at the switch, holding the
-    // old source's pictures, waits for a random-access point to close.
+    // old source's pictures, waits for a random-access point to close, or
+    // for the cap, 60 s from its start.
     out.frame_in(DemuxedFrame::Discontinuity).await;
     out.run(PAST, |_| p()).await;
     assert!(out.segment_open());
@@ -550,6 +561,7 @@ async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
     assert_eq!(counted(details).1, 0);
     assert_eq!(details["segment_open"], true);
     assert!(message.contains("the open segment cannot close"), "{message}");
+    assert!(message.contains("it is closed 60 s from its start"), "{message}");
     assert!(!message.contains("nothing is published"), "{message}");
 }
 
@@ -697,6 +709,35 @@ async fn an_intra_refresh_source_publishes_its_segment_at_the_cap() {
     assert_eq!(raised.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["cmaf_random_access_found"]);
 }
 
+/// The minute the cap closes is uploaded under a deadline sized to it
+/// (`upload::segment_put_deadline`): here the origin takes 45 s to answer
+/// it, as an uplink carrying a 5 Mb/s source at 7 Mb/s would, and it is
+/// published. Under the client's 30 s, which a two-second segment was
+/// sized for, its PUT failed and it was never advertised — on an
+/// intra-refresh source, the one segment it would publish. On tokio's
+/// paused clock, so the 45 s takes none.
+#[tokio::test(start_paused = true)]
+async fn a_capped_segment_slow_to_upload_is_published() {
+    let stall = Duration::from_secs(45);
+    let mut out = Direct::on(serving(Origin { segment_stall: stall, ..Origin::default() }).await);
+    out.flow = "edge212-cap-slow";
+    out.epoch = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(300))
+        .expect("a host up that long");
+    out.state.audio_muxing = Some(false);
+    let began = tokio::time::Instant::now();
+    out.idr(cap_idr()).await;
+    out.run(25 * 61, |_| intra_refresh()).await;
+    assert!(began.elapsed() >= stall, "the origin took {stall:?} to answer");
+    let lists = playlists(&out.origin);
+    let (listed, _) = rows(lists.last().expect("a playlist"));
+    assert_eq!(
+        listed,
+        [("seg-00000.m4s".to_string(), 60.0, false)],
+        "the capped segment advertised"
+    );
+}
+
 /// The same through a low-latency output, whose PUT and parts are those of
 /// the segment while it is open. The cap closes and publishes it — listed
 /// at its 60 s with no open row after it, where its parts were listed
@@ -763,6 +804,72 @@ async fn a_low_latency_intra_refresh_source_publishes_its_segment_at_the_cap() {
     );
 }
 
+/// An input switch to a source that sends no random-access point for a
+/// minute: the old source's segment, held open while the output drops what
+/// the new source sends, is closed and published at the cap, 60 s from its
+/// start — its last picture held to there — and the new source's
+/// random-access point opens the next segment after the gap, behind an
+/// `#EXT-X-DISCONTINUITY`; a low-latency output lists no part of the held
+/// segment past its start's minute. The cap was judged only as a picture
+/// was added to the segment, which the wait adds none to: the segment
+/// stayed open, unpublished, for as long as the wait ran, and was published
+/// as long as that, raising `#EXT-X-TARGETDURATION` for the output's life.
+#[tokio::test]
+async fn a_switch_to_a_source_with_no_random_access_point_closes_the_held_segment_at_the_cap() {
+    for low_latency in [false, true] {
+        let flow = if low_latency { "edge212-cap-wait-ll" } else { "edge212-cap-wait" };
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        out.config.low_latency = low_latency;
+        out.config.chunk_duration_ms = 500;
+        out.state.audio_muxing = Some(false);
+        out.idr(cap_idr()).await;
+        out.run(24, |_| p()).await;
+        out.frame_in(DemuxedFrame::Discontinuity).await;
+        out.run(25 * 61, |_| p()).await;
+        assert!(!out.segment_open(), "low latency {low_latency}: closed at the cap");
+        let gap_end = out.frame;
+        out.idr(cap_idr()).await;
+        out.run(24, |_| p()).await;
+        out.idr(cap_idr()).await;
+        out.run(24, |_| p()).await;
+
+        let lists = playlists(&out.origin);
+        let (listed, _) = rows(lists.last().unwrap());
+        assert_eq!(
+            listed[..2],
+            [("seg-00000.m4s".to_string(), 60.0, false), ("seg-00001.m4s".to_string(), 1.0, true)],
+            "low latency {low_latency}",
+        );
+        let most = (OPEN_SEGMENT_MAX_RUN_SECS * 1_000.0 / 500.0).ceil() as usize;
+        for list in &lists {
+            assert!(rows(list).1.len() <= most, "{list}");
+            assert!(target_duration(list) <= OPEN_SEGMENT_MAX_RUN_SECS as u64, "{list}");
+        }
+        let raised = random_access_events(&mut out.rx);
+        let (_, details, message) = raised
+            .iter()
+            .find(|r| r.0 == "cmaf_no_random_access")
+            .expect("reported");
+        assert_eq!(details["segment_open"], true);
+        assert!(message.contains("it is closed 60 s from its start"), "{message}");
+        if !low_latency {
+            let segs = published(&out.origin);
+            assert_eq!(
+                (segs[0].base_dts, segs[0].samples.len()),
+                (BASE, 25),
+                "the old source's pictures alone"
+            );
+            assert_eq!(duration(&segs[0]), 60 * 90_000);
+            assert_eq!(
+                segs[1].base_dts,
+                BASE + gap_end * 3_600,
+                "the new source's random-access point"
+            );
+            assert_eq!(segs[1].first_flags, 0x0200_0000);
+        }
+    }
+}
+
 /// Every video sample of a low-latency segment's PUT, part by part: each
 /// one's duration and whether it is a sync sample.
 fn ll_samples(body: &[u8]) -> Vec<(u32, bool)> {
@@ -786,38 +893,89 @@ fn ll_samples(body: &[u8]) -> Vec<(u32, bool)> {
 const OPEN_SEGMENT_MAX_RUN_SECS: f64 = segmenter::OPEN_SEGMENT_MAX_RUN_90K as f64 / 90_000.0;
 
 /// A muxed output's audio through the cap: the capped segment carries its
-/// audio up to where its video ends, the audio of the stretch whose video
-/// was dropped is dropped with it, and the segment after the gap carries
-/// audio from its first picture on. Kept, that stretch's ten seconds went
-/// into the fragment after the gap, ahead of its first picture.
+/// audio up to where its video ends — as much of it as has arrived — the
+/// audio of the stretch whose video was dropped is dropped with it, and the
+/// segment after the gap carries audio from its first picture on. Kept,
+/// that stretch's ten seconds went into the fragment after the gap, ahead
+/// of its first picture. So too where each picture arrives ahead of the
+/// audio presenting with it, by 450 ms here, as a broadcast multiplexer
+/// sends them: the stretch's last 450 ms of audio arrives after the
+/// random-access point that ends the gap, and went into that fragment all
+/// the same, ahead of its picture, until it was dropped as it came.
 #[tokio::test]
 async fn the_first_fragment_after_a_gap_carries_no_audio_before_its_video() {
-    let mut out = Direct::on_flow("edge212-cap-audio", Duration::from_secs(300)).await;
+    for lag in [0, 40_500] {
+        let flow = if lag == 0 { "edge212-cap-audio" } else { "edge212-cap-audio-lag" };
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        let mut n = 0;
+        for i in 0..1_800u64 {
+            while n * AAC_90K + lag <= i * PIC_90K {
+                out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+                n += 1;
+            }
+            let key = i == 0 || i == 1_750 || i == 1_775;
+            let au = if key { cap_idr() } else if i < 1_750 { intra_refresh() } else { p() };
+            out.at(false, au, key, BASE + i * PIC_90K, None).await;
+        }
+        let segs = published_runs(&out.origin);
+        assert_eq!(segs.len(), 2, "lag {lag}: the capped segment and the one after the gap");
+        let capped = audio_frames(&segs[0]);
+        let cap_end = ts_48k(BASE + 1_500 * PIC_90K);
+        let arrived = ts_48k(BASE + 1_500 * PIC_90K - lag);
+        let last = capped.last().expect("the capped segment carries its audio");
+        assert!(
+            last.0 < cap_end && last.0 + 1_024 >= arrived,
+            "lag {lag}: up to its video's end: {last:?}"
+        );
+        let video_base = segs[1][&fmp4::VIDEO_TRACK_ID].base;
+        assert_eq!(video_base, BASE + 1_750 * PIC_90K);
+        let after = audio_frames(&segs[1]);
+        let first = after.first().expect("the segment after the gap carries audio");
+        assert!(
+            first.0 >= ts_48k(video_base) && first.0 < ts_48k(video_base) + 1_024,
+            "lag {lag}: its audio starts with its video: {first:?} against {}",
+            ts_48k(video_base),
+        );
+    }
+}
+
+/// The output's first segment starts its audio with its first picture: the
+/// twenty seconds of audio that came before any video are not in its
+/// fragment, nor the audio presenting before that picture which arrives
+/// after it (each picture 450 ms ahead of its audio, as a broadcast
+/// multiplexer sends them). It carried all of it, up to the shed bound —
+/// four segments until edge#212, a minute since — ahead of its video.
+#[tokio::test]
+async fn the_outputs_first_fragment_carries_no_audio_before_its_first_picture() {
+    let mut out = Direct::on_flow("edge212-first-audio", Duration::from_secs(300)).await;
+    const LAG: u64 = 40_500;
+    const VIDEO_FROM: u64 = 500;
     let mut n = 0;
-    for i in 0..1_800u64 {
-        while n * AAC_90K <= i * PIC_90K {
+    for i in 0..VIDEO_FROM + 75 {
+        while n * AAC_90K + LAG <= i * PIC_90K {
             out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
             n += 1;
         }
-        let key = i == 0 || i == 1_750 || i == 1_775;
-        let au = if key { cap_idr() } else if i < 1_750 { intra_refresh() } else { p() };
-        out.at(false, au, key, BASE + i * PIC_90K, None).await;
+        if i >= VIDEO_FROM {
+            let key = (i - VIDEO_FROM).is_multiple_of(25);
+            out.at(false, if key { cap_idr() } else { p() }, key, BASE + i * PIC_90K, None).await;
+        }
     }
     let segs = published_runs(&out.origin);
-    assert_eq!(segs.len(), 2, "the capped segment and the one after the gap");
-    let capped = audio_frames(&segs[0]);
-    let cap_end = ts_48k(BASE + 1_500 * PIC_90K);
-    let last = capped.last().expect("the capped segment carries its audio");
-    assert!(last.0 < cap_end && last.0 + 1_024 >= cap_end, "up to where its video ends: {last:?}");
-    let video_base = segs[1][&fmp4::VIDEO_TRACK_ID].base;
-    assert_eq!(video_base, BASE + 1_750 * PIC_90K);
-    let after = audio_frames(&segs[1]);
-    let first = after.first().expect("the segment after the gap carries audio");
+    assert_eq!(segs.len(), 2);
+    let video_base = segs[0][&fmp4::VIDEO_TRACK_ID].base;
+    assert_eq!(video_base, BASE + VIDEO_FROM * PIC_90K);
+    let first = audio_frames(&segs[0]);
+    let head = first.first().expect("the first segment carries audio");
     assert!(
-        first.0 >= ts_48k(video_base) && first.0 < ts_48k(video_base) + 1_024,
-        "its audio starts with its video: {first:?} against {}",
+        head.0 >= ts_48k(video_base) && head.0 < ts_48k(video_base) + 1_024,
+        "its audio starts with its video: {head:?} against {}",
         ts_48k(video_base),
     );
+    let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
+    for w in track.windows(2) {
+        assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "no gap and no overlap");
+    }
 }
 
 /// A video-only output — low latency, here — buffers no audio: no fragment
@@ -1450,6 +1608,12 @@ const PIC_90K: u64 = 3_600;
 /// How far behind its arrival source A stamps its audio: 300 ms more than
 /// its picture, as a broadcast mux's audio leads by less than its video.
 const A_AUDIO_BEHIND: u64 = 27_000;
+/// A's first audio frame the output publishes: the first presenting at or
+/// past its first picture, where the output's first segment starts its
+/// audio (`AudioFloor`). The frames before it — the first buffered ahead
+/// of that picture, the rest arriving after it — went into the first
+/// fragment ahead of its video.
+const A_FIRST_HEARD: u32 = A_AUDIO_BEHIND.div_ceil(AAC_90K) as u32;
 
 /// An AAC frame of `source`'s, numbered `n`, presenting at `pts`; its body
 /// names it, so a published track can be read back frame by frame.
@@ -1670,8 +1834,10 @@ async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
 
         let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
         let kept_a = (0..).take_while(|&n| BASE + n * AAC_90K - A_AUDIO_BEHIND < join_at).count() as u32;
-        let want: Vec<(u8, u32)> =
-            (0..kept_a).map(|n| (A, n)).chain((joined as u32..sent as u32).map(|k| (B, k))).collect();
+        let want: Vec<(u8, u32)> = (A_FIRST_HEARD..kept_a)
+            .map(|n| (A, n))
+            .chain((joined as u32..sent as u32).map(|k| (B, k)))
+            .collect();
         let got: Vec<(u8, u32)> = track.iter().map(|f| (f.2, f.3)).collect();
         assert_eq!(got, want, "{case}: A's audio up to B's, then B's from where it joins, each once");
         for f in track.iter().filter(|f| f.2 == B) {
@@ -1680,7 +1846,7 @@ async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
         for w in track.windows(2) {
             assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "{case}: no gap and no overlap");
         }
-        let junction = track[kept_a as usize - 1];
+        let junction = track[(kept_a - A_FIRST_HEARD) as usize - 1];
         assert!(junction.1 > 0 && junction.1 <= 1_024, "{case}: A's last frame stated up to B's: {junction:?}");
         // Settled, a fragment carries all the audio buffered for it: B's
         // segment ends on the last of B's frames to arrive before it closed.
@@ -1753,7 +1919,11 @@ async fn a_switch_to_a_source_without_audio_holds_the_old_tail_for_a_second_of_i
         let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
         let got: Vec<u32> = track.iter().map(|f| f.3).collect();
         let sent = (at + A_AUDIO_BEHIND - BASE) / AAC_90K + 1;
-        assert_eq!(got, (0..sent as u32).collect::<Vec<_>>(), "{case}: all of A's audio, each frame once");
+        assert_eq!(
+            got,
+            (A_FIRST_HEARD..sent as u32).collect::<Vec<_>>(),
+            "{case}: all of A's audio from its first picture, each frame once",
+        );
         for w in track.windows(2) {
             assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "{case}: no gap and no overlap");
         }
@@ -1813,6 +1983,10 @@ async fn a_switch_opening_a_generation_keeps_the_old_audio_in_the_old_one() {
     }
     let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
     let a_sent = (at + A_AUDIO_BEHIND - BASE) / AAC_90K + 1;
-    assert_eq!(track.iter().filter(|f| f.2 == A).count() as u64, a_sent, "all of A's audio, each frame once");
+    assert_eq!(
+        track.iter().filter(|f| f.2 == A).map(|f| f.3).collect::<Vec<_>>(),
+        (A_FIRST_HEARD..a_sent as u32).collect::<Vec<_>>(),
+        "all of A's audio from its first picture, each frame once",
+    );
     assert!(track.windows(2).all(|w| w[1].0 > w[0].0), "decode times move forward");
 }

@@ -151,7 +151,15 @@ project-wide "never block the data path" invariant.
   ordering with the other outputs while the runtime pre-empts other
   tasks onto free workers.
 - HTTP uploads use `reqwest` with a process-wide shared `Client` behind
-  a `OnceLock` so TLS handshakes are amortised across segments.
+  a `OnceLock` so TLS handshakes are amortised across segments. Its
+  deadline, 30 s for the whole exchange, body included, is every upload's
+  but a clip's ([replay.md](replay.md)), a low-latency segment's (see
+  [LL-CMAF](#ll-cmaf)) and a finished segment's, which has as long as the
+  segment ran and 30 s more (`upload::segment_put_deadline`; 32 s at a
+  two-second segment). Under 30 s a minute the [open-segment
+  cap](#a-segment-no-random-access-point-closes) closes needed an uplink of
+  twice the source's bitrate to be published at all; it needs two thirds of
+  it now, and a long GOP's segment likewise.
 - LL-CMAF uses `reqwest::Body::wrap_stream` over a bounded
   `tokio::sync::mpsc` channel per segment, sized at two segments' worth of
   chunks and never fewer than eight (`ll_chunk_queue_depth`). Chunks are
@@ -325,8 +333,9 @@ faster than the threshold is still reported. Past **max(10 s, 3 ×
 whose `segment_open` whether a segment is open that no random-access point
 has closed (the source's own after its last random-access point, which the
 cap below closes, or the old source's after an input switch, which waits
-for the new source's) or none has started; the random-access point that
-ends a reported wait raises Info `cmaf_random_access_found`. Both are in
+for the new source's, or for the cap) or none has started; the
+random-access point that ends a reported wait raises Info
+`cmaf_random_access_found`. Both are in
 [`events-and-alarms.md`](events-and-alarms.md#cmaf). After a reported wait
 has ended, no other is reported until a discontinuity, or until the source
 has shown five minutes of video in waits that each ended within the
@@ -360,10 +369,12 @@ to close on is closed regardless, the **open-segment cap**
   leading pictures dropped, as after a switch; the segment's row carries
   `#EXT-X-DISCONTINUITY` (open and closed, on a low-latency output, whose
   first part is still `INDEPENDENT=YES`), and a muxed output's audio from
-  the dropped stretch is dropped with it, so the fragment's audio starts
-  with its first picture. A parameter-set change waiting for that point is
-  applied there, under the same tag. Every published segment still starts
-  on a sync sample.
+  the dropped stretch is dropped with it — what was buffered when the point
+  came, and what arrives after it stamped before it, as a multiplexer sends
+  a picture ahead of the audio presenting with it — so the fragment's audio
+  starts with its first picture. A parameter-set change waiting for that
+  point is applied there, under the same tag. Every published segment still
+  starts on a sync sample.
 - The wait gives way to nothing else: not an H.264 gradual-refresh recovery
   point, nor a limit, as a [seam](#decode-order)'s does. So an intra-refresh
   encoder caught at its one IDR publishes that segment, a minute of it, and
@@ -373,6 +384,16 @@ to close on is closed regardless, the **open-segment cap**
   low-latency output listed every part of it in a playlist growing without
   end, until the origin's object limit or the PUT's deadline cut it and
   nothing more was published. A source like that needs `video_encode`.
+- A segment held open while the output drops what the source sends — the
+  old source's after an [input switch](#after-an-input-switch), waiting for
+  the new source's first random-access point, or one a
+  [seam](#decode-order) holds, waiting for one past the old source's newest
+  picture — is closed the same way once what is dropped has run 60 s past
+  the segment's start, its last picture held to there (nothing is added to
+  it meanwhile, so bytes do not count); the wait goes on as the cap's, and
+  the segment its random-access point opens carries the tag. It stayed
+  open, unpublished, for as long as the wait ran, and was published as long
+  as that.
 - A random-access point the next GOP would take past 48 MiB, if it is as big
   as the last, cuts the segment there, short of the target, so a source with
   random-access points reaches the byte cap only with a GOP bigger than
@@ -390,8 +411,12 @@ video closes; it sheds that audio only past the longest a capped segment
 runs and a segment more (64 s at a 2 s target), so a long GOP's segment
 carries all of its audio, where until edge#212 the buffer was shed at four
 segments (8 s at a 2 s target) and a 10 s GOP's segment lost most of its
-audio. A video-only output — low latency, encryption, or audio found after
-the init — buffers none at all.
+audio. The output's first segment starts its audio with its first picture,
+as the segment after the cap's gap does: the audio buffered before it, up to
+that bound since the source's first audio, and the audio arriving after it
+stamped before it are dropped, where the first fragment carried them ahead
+of its video. A video-only output — low latency, encryption, or audio found
+after the init — buffers none at all.
 
 What it costs is under [Known limitations](#known-limitations).
 
@@ -465,11 +490,12 @@ published until a decoder could start on it:
   the [wait for a random-access point](#random-access-points), which the
   discontinuity may start again, so a new source with none is reported as
   before, with `segment_open: true`: the old source's segment stays open,
-  and nothing more is added to it. A random-access point that a seam's wait
-  drops, only because it does not yet lie past the old source's newest
-  picture, ends the watch's wait as one taken, when that wait has not been
-  reported: the source sent it. A reported wait runs on to a random-access
-  point taken.
+  and nothing more is added to it, until the [open-segment
+  cap](#a-segment-no-random-access-point-closes) closes it 60 s from its
+  start. A random-access point that a seam's wait drops, only because it
+  does not yet lie past the old source's newest picture, ends the watch's
+  wait as one taken, when that wait has not been reported: the source sent
+  it. A reported wait runs on to a random-access point taken.
 - **`video_encode`** (the re-encode, the DVR proxy rendition included): the
   re-encoder decodes and encodes the old source's pictures its decoder still
   holds, closes the decoder, and drops access units until the new source's
@@ -2060,7 +2086,10 @@ every other upload has the client's 30 s. Under that 30 s, as before
 edge#212, every segment longer than 30 s — a GOP past it, or one the cap
 closes — was cut part-way (57 parts of 500 ms) and never listed. A
 `video_encode` output's GOP is the operator's, and one longer than 62 s is
-still cut.
+still cut. The close waits for the origin's response at most 30 s from the
+close, whatever the segment ran (`ChunkedPutHandle::finish`), and the
+output loop waits with it; under the 92 s alone an origin that took a
+two-second segment and never answered held the loop 90 s at every close.
 
 **Ingest requirements.** The ingest endpoint must support HTTP/1.1
 chunked transfer encoding on PUT requests with indefinite body length.
@@ -2536,13 +2565,12 @@ backward decode steps to none.
   back after the gap, within 3 s of the closed segment's last picture (a
   source looping back), opens the next segment at its own time, behind the
   end of the one published, the tag between them. An input switch to a
-  source with no random-access point leaves the old source's segment open,
-  unpublished, though it no longer grows: what the new source sends is
-  dropped while the output waits for its random-access point, and the cap,
-  which closes a segment only as a picture is added to it, does not close
-  it. Both are reported, as Warning `cmaf_no_random_access` with
-  `segment_open: true` after max(10 s, three segments) (see
-  [Random-access points](#random-access-points)).
+  source with no random-access point holds the old source's segment open,
+  unpublished, though it no longer grows, until the cap closes it 60 s from
+  its start, its last picture held over the rest of the minute, and
+  publishes nothing of the new source until its first random-access point. Both are reported, as Warning
+  `cmaf_no_random_access` with `segment_open: true` after max(10 s, three
+  segments) (see [Random-access points](#random-access-points)).
 - **A seam costs one source's pictures in the overlap.** Where a
   random-access point steps back (see [Decode order](#decode-order)),
   passthrough drops the outgoing source's pictures from the point on, up to

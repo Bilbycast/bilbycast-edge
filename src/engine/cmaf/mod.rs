@@ -81,7 +81,7 @@ use segmenter::{
     AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, Seam,
     SeamResolved, SegmentKind, Trim, VideoSegmenter, WaitEnd, Waited,
 };
-use upload::{ChunkedPutHandle, chunked_put, http_put};
+use upload::{ChunkedPutHandle, chunked_put, http_put, http_put_within};
 
 /// Minimum RTP header size (no CSRC / no extensions).
 const RTP_HEADER_MIN: usize = 12;
@@ -932,6 +932,10 @@ struct CmafState {
     /// input switch has just come: then the new source's audio replaces what
     /// is buffered from it on (`buffer_audio_frames`).
     last_audio_buffered_90k: Option<u64>,
+    /// Where the audio track starts again: the first picture of the
+    /// output's first segment, or of one a random-access point opened after
+    /// the open-segment cap's gap ([`AudioFloor`]).
+    audio_floor: Option<AudioFloor>,
     /// An input switch the audio has yet to settle after
     /// ([`arm_audio_switch`]), what switches have done to the audio, and when
     /// that was last logged.
@@ -1024,6 +1028,29 @@ struct AudioSwitchCounts {
     /// Audio dropped for landing at or behind what was buffered with no
     /// switch to account for it — a stray stamp, a loop's overlap.
     overlap_dropped_90k: u64,
+}
+
+/// Where a muxed output's audio starts again (`CmafState::audio_floor`):
+/// the decode time of a segment's first picture, where nothing came before
+/// it to carry the audio buffered — the output's first segment, or one a
+/// random-access point opened after the open-segment cap's gap
+/// (`VideoSegmenter::cap_open_segments`). The audio buffered before it is
+/// discarded when the segment opens ([`AudioSegmenter::discard_before`]),
+/// and a frame stamped before it that arrives later is dropped as it comes:
+/// a multiplexer sends a picture's PES ahead of the audio it presents with,
+/// typically by half a second, so much of that audio is still to come when
+/// the picture arrives. Kept, it went into the segment's fragment ahead of
+/// its first picture — at the output's start by as much as the audio
+/// buffered before its first random-access point, up to the shed bound, a
+/// minute since edge#212. Lifted by the first frame at or past it: the
+/// audio moves on as it arrives, so that is as soon as it has caught up
+/// with the picture it lagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioFloor {
+    /// The first picture's decode time: source 90 kHz, 33 bits.
+    at_90k: u64,
+    /// The audio dropped behind it as it came, 90 kHz.
+    dropped_90k: u64,
 }
 
 /// At most one switch log line this often; the counts carry the rest.
@@ -1491,6 +1518,7 @@ impl CmafState {
             ff_audio_decoder: None,
             timeline: timeline::CmafTimeline::default(),
             last_audio_buffered_90k: None,
+            audio_floor: None,
             audio_switch: None,
             audio_switch_counts: AudioSwitchCounts::default(),
             audio_switch_logged: None,
@@ -2721,8 +2749,9 @@ fn watch_random_access(
             // it (`VideoSegmenter::cap_open_segments`; the threshold is at
             // most 30 s, so this comes first). The old source's is held,
             // nothing added to it, until a wait for the new source's
-            // random-access point ends; nor does a low-latency output publish
-            // a part of it meanwhile.
+            // random-access point ends or the cap closes it, 60 s from its
+            // start; nor does a low-latency output publish a part of it
+            // meanwhile.
             let open = state.video_seg.as_ref().filter(|s| s.open_segment_base_dts_90k().is_some());
             let segment_open = open.is_some();
             let msg = if open.is_some_and(|s| !s.awaiting_random_access()) {
@@ -2738,10 +2767,11 @@ fn watch_random_access(
             } else if segment_open {
                 format!(
                     "CMAF output '{}': the open segment cannot close after {:.0} s of video \
-                     ({access_units} access units) with no random-access point: {why}; no \
-                     segment closes until one arrives",
+                     ({access_units} access units) with no random-access point: {why}; it is \
+                     closed {} s from its start, and no segment opens until one arrives",
                     config.id,
                     waited.as_secs_f64(),
+                    segmenter::OPEN_SEGMENT_CAP_90K / 90_000,
                 )
             } else {
                 format!(
@@ -2931,25 +2961,34 @@ async fn push_video_sample(
     {
         state.log_cap_close(segment, &config.id);
     }
-    // The segment the cap left a gap ahead of has opened: the audio
-    // buffered meanwhile is the dropped stretch's, and kept, it would go
-    // into this segment's fragment ahead of its first picture by as much as
-    // the gap — up to the shed bound.
+    // A segment with nothing before it to carry the audio buffered has
+    // opened: the output's first, whose audio from before its first
+    // random-access point would go into its fragment ahead of its first
+    // picture, or the one the cap left a gap ahead of, the audio buffered
+    // meanwhile the dropped stretch's — up to the shed bound either way.
+    // The audio starts with the picture ([`AudioFloor`]).
     if outcome.new_segment_started
         && let Some(vs) = state.video_seg.as_ref()
-        && vs.open_segment_after_gap()
+        && (vs.open_segment_after_gap() || vs.closed_segment_end_dts_90k().is_none())
         && let Some(base) = vs.open_segment_base_dts_90k()
-        && let Some(audio) = state.audio_seg.as_mut()
     {
-        let boundary = base * u64::from(audio.track.sample_rate) / 90_000;
-        let removed_90k = audio.discard_before(boundary);
-        if removed_90k > 0 {
-            tracing::debug!(
-                "CMAF output '{}': dropped {} ms of audio buffered while video was dropped after \
-                 the open-segment cap",
-                config.id,
-                removed_90k / 90,
-            );
+        let gap = vs.open_segment_after_gap();
+        state.audio_floor = Some(AudioFloor { at_90k: base & ((1 << 33) - 1), dropped_90k: 0 });
+        if let Some(audio) = state.audio_seg.as_mut() {
+            let boundary = base * u64::from(audio.track.sample_rate) / 90_000;
+            let removed_90k = audio.discard_before(boundary);
+            if removed_90k > 0 {
+                tracing::debug!(
+                    "CMAF output '{}': dropped {} ms of audio buffered before {}",
+                    config.id,
+                    removed_90k / 90,
+                    if gap {
+                        "the first picture after the open-segment cap's gap"
+                    } else {
+                        "the output's first picture"
+                    },
+                );
+            }
         }
     }
     match outcome.waited {
@@ -3103,7 +3142,13 @@ async fn push_video_sample(
         let seg_url = format!("{base_url}/{uri}");
         let seg_bytes_len = segment_bytes.len() as u64;
 
-        match http_put(&seg_url, segment_bytes, "video/mp4", config.auth_token.as_deref()).await {
+        // Under a deadline of its own, sized to the segment
+        // (`upload::segment_put_deadline`): one the open-segment cap closes
+        // runs a minute, and under the client's 30 s it needed twice its
+        // bitrate in uplink to be published at all.
+        let deadline = upload::segment_put_deadline(duration_90k);
+        let auth = config.auth_token.as_deref();
+        match http_put_within(&seg_url, segment_bytes, "video/mp4", auth, Some(deadline)).await {
             Ok(_) => {
                 stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                 stats.bytes_sent.fetch_add(seg_bytes_len, Ordering::Relaxed);
@@ -3366,6 +3411,27 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     let mut landed_any = false;
     let mut forward_past = false;
     for (data, pts) in frames {
+        // Audio stamped before the first picture of a segment with nothing
+        // before it to carry it — the output's first, or the first after the
+        // cap's gap — arriving after that picture ([`AudioFloor`]).
+        if let Some(floor) = state.audio_floor.as_mut() {
+            if timeline::circ(pts, floor.at_90k) < 0 {
+                floor.dropped_90k += seg.frame_90k();
+                continue;
+            }
+            // At or past it: lifted.
+            if let Some(lifted) = state.audio_floor.take()
+                && lifted.dropped_90k > 0
+            {
+                tracing::debug!(
+                    "CMAF output '{}': dropped {} ms of audio that arrived stamped before the \
+                     first picture of the output, or of the segment after the open-segment \
+                     cap's gap",
+                    config.id,
+                    lifted.dropped_90k / 90,
+                );
+            }
+        }
         // Audio at or before what is already buffered — a source coming
         // back over audio it sent from an excursion (`timeline`) — would
         // be a zero-duration sample: dropped, and the track stays monotonic.

@@ -617,7 +617,10 @@ impl VideoSegmenter {
     /// segment and nothing after it, and holds nothing meanwhile. Before
     /// the cap, such a source's segment grew at the source's bitrate for as
     /// long as it ran, unpublished; a low-latency one's parts were listed
-    /// without end.
+    /// without end. A segment held open while a wait for a random-access
+    /// point drops access units — after an input switch, or a seam's while a
+    /// parameter-set change waits — is closed at [`OPEN_SEGMENT_CAP_90K`]
+    /// past its start too, and the segment after that wait follows a gap.
     ///
     /// For passthrough only: a `video_encode` output's encoder sends a
     /// random-access point every `gop_size` frames, which the operator set.
@@ -728,8 +731,10 @@ impl VideoSegmenter {
     /// A dropped access unit leaves the segmenter as it was: nothing is
     /// queued, and the decode and presentation times, the learned frame step
     /// and a pending track rotation wait for the access unit that ends the
-    /// wait. The segment open meanwhile stays open; on the low-latency path
-    /// it publishes no part until the wait ends. A rotation waiting can be
+    /// wait. The segment open meanwhile stays open, until the wait ends or,
+    /// on a capped segmenter, the access units dropped run
+    /// [`OPEN_SEGMENT_CAP_90K`] past its start ([`Self::cap_open_segments`]);
+    /// on the low-latency path it publishes no part until then. A rotation waiting can be
     /// the old source's — asked for at a random-access point the segmenter
     /// dropped before the switch — until the caller compares the sets of the
     /// next random-access point and replaces or withdraws it
@@ -834,7 +839,11 @@ impl VideoSegmenter {
     /// random-access point opens the next segment, after the gap. It is
     /// judged after the hold above, on the decode time held, and after the
     /// cut at a random-access point, which a point past the cap always
-    /// makes.
+    /// makes. A segment open while a wait drops access units is closed the
+    /// same way once they run [`OPEN_SEGMENT_CAP_90K`] past its start
+    /// (nothing is added to it meanwhile, so on the time alone), at the
+    /// first of them, and the wait goes on as the cap's: the segment its
+    /// random-access point opens follows a gap.
     pub fn push(
         &mut self,
         nalus: &[Vec<u8>],
@@ -886,6 +895,22 @@ impl VideoSegmenter {
             };
             let Some(ended_on) = ended_on else {
                 wait.dropped = wait.dropped.saturating_add(1);
+                // The cap holds across a wait as well: a segment open when it
+                // began — the old source's, across an input switch to one that
+                // sends no random-access point — is closed once the access units
+                // dropped have run the cap's time past its start, its last
+                // picture running to them, and the wait goes on as the cap's.
+                if pts90k.is_some() && self.wait_reaches_cap(dts) {
+                    let (segment, samples) = self.close_open_segment(dts);
+                    if let Some(wait) = self.awaiting.as_mut() {
+                        wait.after_cap = true;
+                    }
+                    return PushOutcome {
+                        completed_video: Some(segment),
+                        completed_video_samples: Some(samples),
+                        ..PushOutcome::default()
+                    };
+                }
                 return PushOutcome::default();
             };
             waited = self.awaiting.take().map(|w| (w, ended_on));
@@ -1072,6 +1097,23 @@ impl VideoSegmenter {
         let forced = elapsed >= OPEN_SEGMENT_MAX_RUN_90K
             || bytes > OPEN_SEGMENT_CAP_BYTES + OPEN_SEGMENT_CUT_SLACK_BYTES;
         over && (forced || newest.is_none_or(|n| pts > n))
+    }
+
+    /// Whether the segment open while a wait drops access units closes at
+    /// the cap ahead of one decoding at `dts`: [`OPEN_SEGMENT_CAP_90K`] past
+    /// its start, and past its last picture. Nothing is added to it while the
+    /// wait runs, so neither its bytes nor a clean picture count: what is in
+    /// it already passed [`Self::reaches_cap`]. Judged only as a picture was
+    /// added, the cap left it open for as long as the wait ran: an input
+    /// switch to a source whose first random-access point was minutes away
+    /// held the old source's segment unpublished, its low-latency PUT cut at
+    /// its deadline, then published it as long as the wait, its last picture
+    /// held all that time and `#EXT-X-TARGETDURATION` raised to it for the
+    /// output's life.
+    fn wait_reaches_cap(&self, dts: u64) -> bool {
+        self.cap
+            && self.segment_base_dts.is_some_and(|base| dts >= base + OPEN_SEGMENT_CAP_90K)
+            && self.samples.last().is_some_and(|last| dts > last.dts)
     }
 
     /// Close the open segment, its last sample running to `end_dts`, and
@@ -1508,7 +1550,8 @@ impl AudioSegmenter {
     /// track's ticks, on the clock [`Self::take_pending_samples`] takes its
     /// boundary on): the audio of a stretch whose video was dropped — after
     /// the open-segment cap, up to the random-access point that opens the
-    /// next segment at `boundary_ts` ([`VideoSegmenter::cap_open_segments`]).
+    /// next segment at `boundary_ts` ([`VideoSegmenter::cap_open_segments`])
+    /// — or that came before the output's first picture, at `boundary_ts`.
     /// Kept, it went into that segment's fragment, ahead of its first
     /// picture by as much as the gap. How much was removed, 90 kHz.
     pub fn discard_before(&mut self, boundary_ts: u64) -> u64 {
@@ -3327,6 +3370,92 @@ mod tests {
                 assert_eq!((refresh, at_limit), (Some(WaitEnd::GradualRefresh), Some(WaitEnd::Limit)));
             }
         }
+    }
+
+    /// A segment open when an input switch's wait begins, the new source
+    /// sending no random-access point, is closed at the cap all the same:
+    /// at the first access unit the wait drops 60 s or more past the
+    /// segment's start, holding the old source's pictures alone, its last
+    /// running to there; nothing closes before. The wait goes on as the
+    /// cap's, and the new source's random-access point opens a segment after
+    /// the gap. Judged only as a picture was added, the cap left the segment
+    /// open for as long as the wait ran.
+    #[test]
+    fn a_segment_held_open_by_a_wait_is_closed_at_the_cap() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        for i in 1..125u64 {
+            s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+        }
+        s.await_random_access();
+        let mut closed = Vec::new();
+        for i in 125..5_000u64 {
+            let out = s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+            assert!(!out.new_segment_started && out.waited.is_none(), "frame {i}");
+            let at_cap = out.closed_at_cap();
+            if let Some(seg) = out.completed_video {
+                assert!(at_cap, "frame {i}");
+                closed.push((i, seg, out.completed_video_samples.expect("its samples").2));
+            }
+        }
+        assert_eq!(closed.len(), 1);
+        let (at, seg, samples) = &closed[0];
+        assert_eq!(*at, 1_500, "the first access unit dropped 60 s from the segment's start");
+        assert_eq!((seg.base_dts_90k, seg.duration_90k), (CAP_BASE, OPEN_SEGMENT_CAP_90K));
+        assert!(!seg.after_gap);
+        assert_eq!(samples.len(), 125, "the old source's pictures alone");
+        assert_eq!(
+            u64::from(samples[124].duration),
+            OPEN_SEGMENT_CAP_90K - 124 * CAP_F,
+            "held to there"
+        );
+        assert_eq!(s.closed_segment_end_dts_90k(), Some(CAP_BASE + OPEN_SEGMENT_CAP_90K));
+        assert_eq!(s.open_segment_base_dts_90k(), None);
+        assert!(s.awaiting_random_access());
+
+        let out = s.push(&idr, Some(CAP_BASE + 5_000 * CAP_F), 0, true);
+        let ended = Waited {
+            access_units: 4_875,
+            discontinuity: true,
+            after_cap: true,
+            ended_on: WaitEnd::RandomAccess,
+        };
+        assert_eq!(out.waited, Some(ended));
+        assert!(out.new_segment_started && out.completed_video.is_none());
+        assert!(s.open_segment_after_gap());
+        assert_eq!(s.open_segment_base_dts_90k(), Some(CAP_BASE + 5_000 * CAP_F));
+    }
+
+    /// A wait closes a capped segment only at an access unit past its last
+    /// picture, which the segment may hold beyond the cap while it looks for
+    /// a clean one to close at: one before that would end the last picture
+    /// before it starts.
+    #[test]
+    fn a_wait_closes_a_capped_segment_only_past_its_last_picture() {
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = capped();
+        s.push(&idr, Some(CAP_BASE), 0, true);
+        for i in 1..1_499u64 {
+            s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+        }
+        // A picture presenting 2 s after it decodes, so none decoding after
+        // it in the next 2 s presents after every picture in the segment.
+        let late = MAX_COMPOSITION_OFFSET_90K;
+        s.push(&p, Some(CAP_BASE + 1_499 * CAP_F + late), late, false);
+        for i in 1_500..1_513u64 {
+            let out = s.push(&p, Some(CAP_BASE + i * CAP_F), 0, false);
+            assert!(out.completed_video.is_none(), "frame {i}: still looking for a clean picture");
+        }
+        s.await_random_access();
+        let out = s.push(&p, Some(CAP_BASE + 1_505 * CAP_F), 0, false);
+        assert!(out.completed_video.is_none(), "behind the segment's last picture");
+        let out = s.push(&p, Some(CAP_BASE + 1_513 * CAP_F), 0, false);
+        let seg = out.completed_video.expect("closed past its last picture");
+        assert_eq!(seg.duration_90k, 1_513 * CAP_F);
+        let samples = out.completed_video_samples.expect("its samples").2;
+        assert_eq!(samples.len(), 1_513);
+        assert!(samples.iter().all(|x| x.duration > 0), "no sample ends before it starts");
     }
 
     /// Audio is shed only when it has run past the longest a capped video
