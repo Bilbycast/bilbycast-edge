@@ -476,9 +476,10 @@ impl Direct {
 
     /// An H.264 access unit presenting at `pts` straight into the video
     /// segmenter, past the output's timeline, which takes a step back of
-    /// seconds as a jump and carries the timeline on across it: a restart
-    /// reaches the segmenter chiefly through pictures placed without a
-    /// timestamp, which this stands in for.
+    /// seconds behind the pictures before it as a jump and carries the
+    /// timeline on across it: a restart reaches the segmenter only where
+    /// the two placed pictures without a timestamp seconds apart, which
+    /// this stands in for.
     async fn pushed(&mut self, nalus: Vec<Vec<u8>>, is_keyframe: bool, pts: u64) {
         let arrived = self.epoch + self.clock;
         self.state.intake_wait = std::time::Instant::now().saturating_duration_since(arrived);
@@ -1227,6 +1228,254 @@ async fn a_restart_before_the_first_segment_leaves_the_old_audio_behind() {
     let base = segs[0][&fmp4::VIDEO_TRACK_ID].base;
     assert_eq!(base, BACK + 5 * PIC_90K);
     audio_from(&audio_frames(&segs[0]), base, B, "the first segment");
+}
+
+/// A restart of the source's video alone keeps the audio that carries on:
+/// the old timeline's audio arrives 300 ms ahead of its pictures and runs on
+/// on its own clock across the restart, as the output's timeline keeps
+/// audio continuous across a step its video meets past its pictures. The
+/// segment after the restart carries it on from where the closed segment's
+/// ends, not a frame lost, in the segments whose pictures reach it; a
+/// second of it on, a stray frame behind it is an overlap again. The old
+/// timeline's audio was dropped whole at the restart: the 300 ms buffered
+/// past the closed segment, a hole in the track.
+#[tokio::test]
+async fn a_restart_of_the_video_alone_keeps_the_audio_that_carries_on() {
+    const GOP: u64 = 100;
+    const LEAD: u64 = 27_000;
+    const BACK: u64 = BASE + GOP * PIC_90K + 45_000;
+    let mut out = Direct::on_flow("edge212-restart-audio-carries-on", Duration::from_secs(300)).await;
+    let mut n = 0;
+    // Six one-second segments after the restart, its pictures running past
+    // the audio buffered at the restart.
+    for i in 0..2 * GOP + 151 {
+        // Once the audio has run on a second past the restart, a frame
+        // 1.5 s behind it — a stray, not a restarted timeline — is dropped
+        // behind what is buffered, as before the restart.
+        if i == 2 * GOP + 60 {
+            out.aac_pushed(B, 9_999, BASE + (n - 1) * AAC_90K - 135_000);
+        }
+        while n * AAC_90K <= i * PIC_90K + LEAD {
+            out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+            n += 1;
+        }
+        if i < 2 * GOP {
+            let key = i % GOP == 0;
+            out.at(false, if key { cap_idr() } else { p() }, key, BASE + i * PIC_90K, None).await;
+        } else {
+            let k = i - 2 * GOP;
+            let key = k.is_multiple_of(25);
+            out.pushed(if key { cap_idr() } else { p() }, key, BACK + k * PIC_90K).await;
+        }
+    }
+    assert_eq!(out.state.restarts, 1);
+    let segs = published_runs(&out.origin);
+    assert_eq!(segs.len(), 8);
+    audio_from(&audio_frames(&segs[1]), segs[1][&fmp4::VIDEO_TRACK_ID].base, A, "the segment the restart closed");
+    let frames: Vec<_> = segs.iter().flat_map(audio_frames).collect();
+    assert!(frames.iter().all(|f| f.2 == A));
+    // Every frame from the first, each at its own time: the 1.5 s the
+    // segments after the restart reached, and the 300 ms of it buffered
+    // past the closed segment's end.
+    assert!(frames.len() as u64 > 2 * GOP * PIC_90K / AAC_90K + 80, "{}", frames.len());
+    for (i, f) in frames.iter().enumerate() {
+        assert_eq!((f.0, f.3), (ts_48k(BASE) + i as u64 * 1_024, i as u32), "not a frame lost");
+    }
+}
+
+/// A restart whose old timeline's audio arrives after the restart's
+/// picture — the audio 300 ms behind its pictures in the mux, as the
+/// restarted audio is — on a random-access point, or on another picture
+/// with the restarted source's first random-access point arriving before
+/// its audio. The segment after the restart carries the restarted audio
+/// from its first picture on and none of the old timeline's. The old
+/// timeline's late audio, past the segment's first picture, lifted its
+/// floor and moved the overlap marker onto the old timeline: the restarted
+/// audio was dropped behind it, the segment carrying the old audio 3.5 s
+/// past its first picture, or, its floor gone, the restarted audio from
+/// before its first picture.
+#[tokio::test]
+async fn a_restart_with_the_old_audio_arriving_after_it_publishes_the_restarted_audio() {
+    const GOP: u64 = 100;
+    const LAG: u64 = 27_000;
+    const BACK: u64 = BASE + GOP * PIC_90K + 45_000;
+    for (point, flow) in [(0, "edge212-restart-late-audio-point"), (5, "edge212-restart-late-audio-wait")] {
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        let mut n = 0;
+        for i in 0..2 * GOP {
+            let key = i % GOP == 0;
+            out.at(false, if key { cap_idr() } else { p() }, key, BASE + i * PIC_90K, None).await;
+            while n * AAC_90K + LAG <= i * PIC_90K {
+                out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+                n += 1;
+            }
+        }
+        let mut m = 0;
+        for k in 0..point + 26 {
+            let key = k == point || k == point + 25;
+            out.pushed(if key { cap_idr() } else { p() }, key, BACK + k * PIC_90K).await;
+            // The old timeline's tail, two frames a picture — up to the
+            // eighth picture, after the random-access point of the wait —
+            // ahead of the restarted audio on the one PID.
+            for _ in 0..2 {
+                if n * AAC_90K < 2 * GOP * PIC_90K {
+                    out.aac_pushed(A, n, BASE + n * AAC_90K);
+                    n += 1;
+                }
+            }
+            while m * AAC_90K + LAG <= k * PIC_90K {
+                assert!(n * AAC_90K >= 2 * GOP * PIC_90K, "{flow}: the tail is all in");
+                out.aac_pushed(B, m, BACK + m * AAC_90K);
+                m += 1;
+            }
+        }
+        assert_eq!(out.state.restarts, 1, "{flow}");
+        let segs = published_runs(&out.origin);
+        assert_eq!(segs.len(), 3, "{flow}");
+        // The closed segment's audio is A's, running on: lagging its
+        // pictures, it starts with what the fragment before it had yet to
+        // be sent.
+        let closed = audio_frames(&segs[1]);
+        assert!(!closed.is_empty() && closed.iter().all(|f| f.2 == A), "{flow}: {closed:?}");
+        for w in closed.windows(2) {
+            assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "{flow}: no gap and no overlap");
+        }
+        let after = &segs[2];
+        let base = after[&fmp4::VIDEO_TRACK_ID].base;
+        assert_eq!(base, BACK + point * PIC_90K, "{flow}");
+        let what = format!("{flow}: the segment after the restart");
+        audio_from(&audio_frames(after), base, B, &what);
+    }
+}
+
+/// The source at `pics` pictures 25 fps apart, through the output as it
+/// arrives, stamping only its random-access points (`gop` pictures apart)
+/// and stepping its clock back `back` at picture `at` on both tracks — the
+/// audio from the same instant of the source's, a frame every [`AAC_90K`]
+/// muxed `lead` ahead of its pictures (negative: behind), source A's up to
+/// the step and B's after it.
+async fn sparse_source(out: &mut Direct, gop: u64, pics: u64, at: u64, back: u64, lead: i64) {
+    let mut n = 0u64;
+    let audio_upto = |n: &mut u64, upto: i64| {
+        let mut frames = Vec::new();
+        while (*n * AAC_90K) as i64 <= upto {
+            let own = *n * AAC_90K;
+            let (source, pts) = if own >= at * PIC_90K { (B, BASE + own - back) } else { (A, BASE + own) };
+            frames.push(aac_frame(source, *n, pts));
+            *n += 1;
+        }
+        frames
+    };
+    for i in 0..pics {
+        let t = (i * PIC_90K) as i64 + lead;
+        if lead >= 0 {
+            for frame in audio_upto(&mut n, t) {
+                out.frame_in(frame).await;
+            }
+        }
+        if i % gop == 0 {
+            let pts = BASE + i * PIC_90K - if i >= at { back } else { 0 };
+            out.at(false, cap_idr(), true, pts, None).await;
+        } else {
+            out.frame_in(DemuxedFrame::H264 { nalus: p(), pts: 0, is_keyframe: false, pts_known: false, dts: None })
+                .await;
+            out.clock += TICK;
+        }
+        if lead < 0 {
+            for frame in audio_upto(&mut n, t) {
+                out.frame_in(frame).await;
+            }
+        }
+    }
+}
+
+/// A source stamping only its random-access points whose clock steps back
+/// on both tracks is published as one timeline, A/V in step: 2.2 s GOPs
+/// stepping back 0.9 s behind the last stamp, and 4 s GOPs stepping back
+/// 2 s, the audio 300 ms ahead of its pictures in the mux, level with them
+/// or 300 ms behind. Every picture a frame long from the first, no
+/// `#EXT-X-DISCONTINUITY`, and every audio frame published, each segment's
+/// from its first picture. The output's timeline judged a sparse stamp
+/// against the last stamp alone, not where the pictures since had gone: the
+/// 0.9 s step back was kept on its offset 3.1 s behind those pictures,
+/// the 2 s step continued a frame past the last stamp, 4 s behind — a
+/// restart either way, the GOP after it published three seconds back
+/// behind a gap, its first moments of audio dropped (or all of it, the old
+/// timeline's late audio holding it out) and, where the audio stayed on
+/// its own clock, A/V three seconds apart in one fragment.
+#[tokio::test]
+async fn a_sparsely_stamped_source_stepping_back_is_published_as_one_timeline() {
+    for (gop, back, lead, flow) in [
+        (55, 55 * PIC_90K + 81_000, 27_000, "edge212-sparse-short-lead"),
+        (55, 55 * PIC_90K + 81_000, 0, "edge212-sparse-short-level"),
+        (55, 55 * PIC_90K + 81_000, -27_000, "edge212-sparse-short-lag"),
+        (100, 100 * PIC_90K + 180_000, 27_000, "edge212-sparse-long-lead"),
+        (100, 100 * PIC_90K + 180_000, 0, "edge212-sparse-long-level"),
+        (100, 100 * PIC_90K + 180_000, -27_000, "edge212-sparse-long-lag"),
+    ] {
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        sparse_source(&mut out, gop, 6 * gop, 3 * gop, back, lead).await;
+        assert_eq!(out.state.restarts, 0, "{flow}");
+        let (listed, _) = rows(playlists(&out.origin).last().unwrap());
+        assert_eq!(listed.len(), 5, "{flow}: {listed:?}");
+        assert!(listed.iter().all(|row| !row.2), "{flow}: no discontinuity: {listed:?}");
+        let segs = published_runs(&out.origin);
+        let mut frames = Vec::new();
+        for (j, seg) in segs.iter().enumerate() {
+            let video = &seg[&fmp4::VIDEO_TRACK_ID];
+            assert_eq!(video.base, BASE + j as u64 * gop * PIC_90K, "{flow}: segment {j}");
+            assert!(video.samples.iter().all(|s| u64::from(s.0) == PIC_90K), "{flow}: segment {j}");
+            let audio = audio_frames(seg);
+            assert!(!audio.is_empty(), "{flow}: segment {j} carries audio");
+            frames.extend(audio);
+        }
+        // Every audio frame from the first picture's, each at the time the
+        // source had it before the step: the pictures' clock.
+        assert!(frames.len() as u64 > 4 * gop * PIC_90K / AAC_90K, "{flow}: {}", frames.len());
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!((f.0, f.3), (ts_48k(BASE) + i as u64 * 1_024, i as u32), "{flow}: every frame, in step");
+        }
+    }
+}
+
+/// A video-only source at 50 fps stamping only its IDRs, 2 s or 1.2 s
+/// apart, is published on its own clock: each segment a GOP, every picture
+/// a frame. Each stamp was a step past the video's own window, which the
+/// timeline closes a frame on with no other track beside it: every segment
+/// behind an `#EXT-X-DISCONTINUITY`, 3 003 ticks on from the last, the
+/// segments overlapping (playing at 0.6x) or stepping back.
+#[tokio::test]
+async fn a_video_only_source_stamping_only_its_idrs_is_published_on_its_clock() {
+    const FRAME_50: u64 = 1_800;
+    for (gop, flow) in [(100u64, "edge212-idr-stamps-2s"), (60, "edge212-idr-stamps-1s2")] {
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        out.state.audio_muxing = Some(false);
+        for i in 0..8 * gop {
+            if i % gop == 0 {
+                out.frame_in(DemuxedFrame::H264 {
+                    nalus: cap_idr(),
+                    pts: BASE + i * FRAME_50,
+                    is_keyframe: true,
+                    pts_known: true,
+                    dts: None,
+                })
+                .await;
+            } else {
+                out.frame_in(DemuxedFrame::H264 { nalus: p(), pts: 0, is_keyframe: false, pts_known: false, dts: None })
+                    .await;
+            }
+            out.clock += Duration::from_millis(20);
+        }
+        let (listed, _) = rows(playlists(&out.origin).last().unwrap());
+        assert_eq!(listed.len(), 7, "{flow}: {listed:?}");
+        assert!(listed.iter().all(|row| !row.2), "{flow}: no discontinuity: {listed:?}");
+        for (j, seg) in published(&out.origin).iter().enumerate() {
+            assert_eq!(seg.base_dts, BASE + j as u64 * gop * FRAME_50, "{flow}: segment {j}");
+            assert_eq!(seg.samples.len() as u64, gop, "{flow}: segment {j}");
+            let each = durations(seg);
+            assert!(each.iter().all(|d| u64::from(*d) == FRAME_50), "{flow}: segment {j}: {each:?}");
+        }
+    }
 }
 
 /// A video-only output — low latency, here — buffers no audio: no fragment

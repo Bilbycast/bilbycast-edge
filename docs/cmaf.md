@@ -579,6 +579,17 @@ just after an input switch, where the new source's audio wins (see [At an
 input switch the new source's audio
 wins](#at-an-input-switch-the-new-sources-audio-wins)).
 
+**A video track's newest is where its pictures went.** It counts the
+pictures whose PES carried no timestamp, each a frame past the one before
+it, as the segmenter places them — by the frame the span to the next stamp
+shows over them where that is 5–200 ms a picture, else the one last shown
+(see [Decode order](#decode-order)) — so the next stamp is judged against
+the last of them. Judged against the last stamp alone, a source stamping
+only its random-access points had every stamp a step past its own window,
+closed a frame on a video-only output, and one stepping back under a second
+behind that stamp — three seconds behind its pictures — kept on its offset
+(edge#212).
+
 **One timeline per flow, not per output.** The offsets are shared by every
 CMAF output of the flow (`CmafTimeline::for_flow`), as the wall-clock epoch
 is ([flow clock](#a-re-anchor-is-declared-not-absorbed)). A DVR session's
@@ -2420,20 +2431,21 @@ again, evenly between the two — where that spacing is 5–200 ms (a gap is lef
 where it is) and that picture is still queued. So a source stamping one
 picture in a few — every third at 50 fps, every second at 59.94, or only its
 random-access points — is published on its own frames, on the plain path to
-the tick, where it carries audio or stamps a picture at least once a
-second. A video-only source stamping less often is not: on a track with no
-other beside it the output's timeline takes a step past its 1 s window for
-a jump and closes it ([One media
-timeline](#one-media-timeline-whatever-the-source-does): there a pause and
-a jump look alike), so its stamps reach the segmenter a frame (3003 ticks)
-apart, no frame is learned from them, and its pictures, placed 3003 ticks
-apart past each stamp, run on past the next — into a restart (below) at
-every stamp where a GOP's pictures, so placed, span three seconds or more
-(50 fps, 2 s GOPs: every segment 3.3 s long and after a gap, its `tfdt` a
-frame past the last one's), else into a seam, a 1-tick sample in every
-other segment and every other segment's `tfdt` stepping back (50 fps, 1.2 s
-GOPs) — and a low-latency output publishes no part before its segment
-closes. On the low-latency path a part takes no placed picture, nor the one
+the tick. The output's timeline places those pictures alike, and judges
+the next stamp against the last of them ([One media
+timeline](#one-media-timeline-whatever-the-source-does)), so a stamp a GOP
+on is continuous with them, a video-only source's too. Judged against the
+last stamp alone, a video-only source stamping less than once a second had
+each stamp taken for a step past the timeline's 1 s window, which on a
+track with no other beside it is closed (there a pause and a jump look
+alike): its stamps reached the segmenter a frame (3003 ticks) apart, no
+frame was learned from them, and its pictures, placed 3003 ticks apart past
+each stamp, ran on past the next — into a restart (below) at every stamp
+where a GOP's pictures, so placed, spanned three seconds or more (50 fps,
+2 s GOPs: every segment 3.3 s long and after a gap, its `tfdt` a frame past
+the last one's), else into a seam, a 1-tick sample in every other segment
+and every other segment's `tfdt` stepping back (50 fps, 1.2 s GOPs). On the
+low-latency path a part takes no placed picture, nor the one
 before it, until the frame is known, and the picture's position for the
 audio track does not move with one until then. The frame used to be learned
 only from two consecutive stamps, which a source stamping one picture in a
@@ -2470,24 +2482,47 @@ closes the same way). Either way the segment after a restart follows a gap and i
 row carries `#EXT-X-DISCONTINUITY`, and an Info log names the restart — the
 first, then at most one a minute with the running count. A restart before
 any segment has opened closes nothing and leaves no gap. On a muxed output
-the segment a restart closes carries its audio up to where its pictures end;
-the audio buffered past that, on the old timeline, is dropped, and the
-segment after the restart carries the restarted audio from its first picture
-on, as after the cap — the restarted audio used to be dropped until it
-passed the old timeline's newest. The restarted picture used to go into the
+the segment a restart closes carries its audio up to where its pictures end,
+and the audio after the restart shows which timeline it is on. A frame
+landing a second or more behind the audio buffered — further back than the
+timeline keeps audio on one offset — is the restarted timeline's: the audio
+still buffered, past the closed segment, is the old timeline's and is
+dropped, old audio arriving after the restart's picture included, and the
+segment after the restart carries the restarted audio from its first
+picture on, as after the cap, that picture's floor held until then (old
+audio arriving late is past it). Audio that carries on — the video restarted
+alone, the audio kept continuous by the timeline — is kept, and goes into
+the segments whose pictures reach it; a second of it forward of where it
+was at the restart ends the rule. The restarted audio used to be dropped
+until it passed the old timeline's newest. Two cases are still short of
+that: restarted audio a mux sends ahead of the restart's first picture
+comes before anything shows a restart, and is dropped behind the old
+timeline's as an overlap, so the segment after the restart starts without
+its first moments of audio; and an `audio_encode` output's re-encoder holds
+back source audio up to 4 s behind its input as an overlap
+(`EncoderInputClock::place`), so a restart 3–4 s back loses its audio until
+it passes where the old timeline's was. The restarted picture used to go into the
 open segment behind the last, whose sample ran
 0 ticks, and the segment, closed at a random-access point of the new
 timeline, behind its start, was listed 0 s long — as was one a wait held
 open, cut where the restarted source's random-access point ended the wait;
 the next segment's `tfdt` stepped back over media already published, with
 nothing in the playlist to say so. The output's timeline takes a video stamp
-more than its own 1 s window behind the last as a jump and carries on across
-it, so a restart reaches the segmenter chiefly through pictures placed
-without a timestamp, run on three seconds or more past the source's next
-stamp: a video-only source stamping less than once a second (above), a
-source stamping only its random-access points that steps back under a
-second at one more than two seconds of pictures after the last, or
-low-latency parts placed ahead of the source's stamps (above).
+more than its own 1 s window behind the pictures before it — those placed
+without a timestamp included, as the segmenter places them — as a jump and
+carries on across it, so a restart reaches the segmenter only where the two
+placed such pictures two seconds or more apart: the segmenter placing them
+3003 ticks apart, its frame forgotten where a stream discontinuity's wait
+ended or at a restart, while the timeline places them by the frame it last
+learned, or low-latency parts placed ahead of the source's stamps (above).
+Judged against the last stamp alone, the timeline kept a source stamping
+only its random-access points that stepped back under a second, at one
+more than two seconds of pictures after the last stamp, on its offset three
+seconds behind those pictures: a restart, the GOP after it published three
+seconds back behind a gap — with the audio's step taken as a jump, its
+audio three seconds after its first picture in the one fragment — and a
+video-only source stamping less than once a second restarted at every
+stamp (above).
 
 A step back of less than three seconds, behind the last decode time or the
 newest presentation time (for a random-access point, the newest decode and

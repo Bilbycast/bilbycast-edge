@@ -233,13 +233,16 @@ fn newest_of(newest: Option<u64>, now: u64) -> u64 {
 /// these (200 fps to 5 fps); outside them it is a gap, a splice or a restart,
 /// and an unstamped picture placed by it would land seconds away. So too the
 /// spacing of pictures placed between two stamps
-/// ([`VideoSegmenter::push`]).
-const PLAUSIBLE_FRAME_STEP_90K: std::ops::RangeInclusive<u64> = 450..=18_000;
+/// ([`VideoSegmenter::push`]), and the frame the output's timeline places
+/// them by, judging the stamp after them (`timeline::CmafTimeline::map`).
+pub(super) const PLAUSIBLE_FRAME_STEP_90K: std::ops::RangeInclusive<u64> = 450..=18_000;
 
 /// Where an unstamped picture goes before the source has shown a frame step:
 /// one frame at 29.97 fps. Only for now: the source's next stamp places it
 /// again, between the stamps either side of it ([`VideoSegmenter::push`]).
-const NOMINAL_FRAME_STEP_90K: u64 = 3_003;
+/// The output's timeline places such pictures alike
+/// (`timeline::CmafTimeline::map`).
+pub(super) const NOMINAL_FRAME_STEP_90K: u64 = 3_003;
 
 /// One completed media segment to upload.
 pub struct CompletedSegment {
@@ -891,7 +894,8 @@ impl VideoSegmenter {
     /// behind the last decode time is a restart, below): an input switch
     /// to a source whose video lead is shorter, a splice or loop stepping
     /// back, landing within the output timeline's own window
-    /// (`timeline::CmafTimeline` keeps a video step back of up to 1 s on its
+    /// (`timeline::CmafTimeline` keeps a video step back of up to 1 s behind
+    /// the pictures before it — placed ones counted as here — on its
     /// offset, and takes a longer one as a jump, which reaches here
     /// continuous). Pictures overlap there, and only one source's can be
     /// published: the queued pictures of the outgoing one from the first
@@ -945,7 +949,11 @@ impl VideoSegmenter {
     /// was listed 0 ticks long — as was one a wait held open, cut where the
     /// restarted source's random-access point ended it; the next segment's
     /// `tfdt` stepped back over media already published, with nothing in
-    /// the playlist to say so.
+    /// the playlist to say so. The output's timeline places pictures with
+    /// no timestamp as this does and takes a step back past its own window
+    /// behind them as a jump, so a restart reaches here only where the two
+    /// placed them seconds apart (this one's frame forgotten, the
+    /// timeline's not; low-latency parts placed ahead of the source).
     ///
     /// **A capped segment ([`Self::cap_open_segments`]) closes at the cap**
     /// when no random-access point has closed it: `completed_video` with

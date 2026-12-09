@@ -111,6 +111,18 @@
 //!
 //! A track goes on from where a move lands it, so a return well past its
 //! own window is measured from the return, not from the excursion's newest.
+//!
+//! **A video track's newest is where its pictures went**, not its last
+//! timestamp: a picture whose PES carried none
+//! ([`CmafTimeline::note_unstamped_picture`]) is placed a frame past the one
+//! before it by the segmenter, and the next timestamp is judged against
+//! the last of them — the frame the span between two timestamps shows over
+//! the pictures between, as the segmenter learns it. Judged against the
+//! last timestamp alone, a source stamping only its random-access points
+//! had each stamp less than a second on a step past its own window — closed
+//! a frame on a video-only output, its segments overlapping — and one
+//! stepping back under a second behind that stamp kept, though seconds
+//! behind its pictures: a restart in the segmenter (edge#212).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -203,6 +215,14 @@ struct Line {
     /// Where the next timestamp opens an offset if no rule places it, for
     /// that timestamp only (see [`CmafTimeline::continue_at`]).
     continue_at: Option<u64>,
+    /// Pictures handed out without a timestamp since the track's last one
+    /// ([`CmafTimeline::note_unstamped_picture`]), and the frame they step
+    /// by: the span between two timestamps over the pictures it covers,
+    /// where that is a plausible one (`segmenter::PLAUSIBLE_FRAME_STEP_90K`).
+    /// Video only, of a source that stamps one picture in a few or only its
+    /// random-access points; with none, the track is judged as before.
+    unstamped: u64,
+    frame: Option<u64>,
 }
 
 /// A step of one track forward past its own window, on the programme's
@@ -410,7 +430,33 @@ impl CmafTimeline {
         line.continue_at = Some(ts & MASK_33);
     }
 
+    /// A picture whose PES carried no timestamp, which the video segmenter
+    /// places a frame past the one before it (`VideoSegmenter::push`): the
+    /// next video timestamp is judged against where the pictures since the
+    /// last one went, not against the last alone (see [`Self::map`]).
+    pub fn note_unstamped_picture(&mut self) {
+        self.video.unstamped = self.video.unstamped.saturating_add(1);
+    }
+
     /// Map a source timestamp (90 kHz) of `track` onto the output timeline.
+    ///
+    /// A video timestamp after pictures handed out without one
+    /// ([`Self::note_unstamped_picture`]) — a source stamping one picture in
+    /// a few, or only its random-access points — is judged against where
+    /// those pictures went: a frame apart past the last timestamp, the
+    /// frame the span from it to this one shows where that is a plausible
+    /// one (5–200 ms a picture: the source ran on, and this timestamp is
+    /// continuous with them), else the frame the source last showed (3003
+    /// ticks before it has shown one), as the segmenter places them. Its
+    /// own window, the offsets that fit and a new offset's step are all
+    /// measured from the last of them. Judged against the last timestamp
+    /// alone, a video-only source stamping less than once a second had every
+    /// stamp taken for a step past its own window and closed a frame on, its
+    /// pictures placed seconds past the next stamp; and a source stepping
+    /// back past its pictures — its audio taken across as a jump — had a
+    /// stamp kept within a second of the last though its pictures had run
+    /// two seconds past it, published three seconds back without its audio
+    /// (edge#212).
     pub fn map(&mut self, track: Track, src: u64) -> Mapped {
         let src = src & MASK_33;
         let programme = self.programme;
@@ -420,6 +466,25 @@ impl CmafTimeline {
             Track::Audio => (&mut self.audio, &mut self.video),
         };
         let continue_at = me.continue_at.take();
+        // The pictures handed out without a timestamp since the last one
+        // (see above) are where the track is now: its newest moves on to the
+        // last of them, a frame apart past it — the frame the span to this
+        // timestamp shows over them where that is a plausible one, which is
+        // learned, else the one last learned — before anything is judged.
+        let unstamped = std::mem::take(&mut me.unstamped);
+        if unstamped > 0
+            && let (Some(prev), Some(newest)) = (me.last_src, me.newest)
+        {
+            let shown = u64::try_from(circ(src, prev))
+                .ok()
+                .map(|span| span / (unstamped + 1))
+                .filter(|f| super::segmenter::PLAUSIBLE_FRAME_STEP_90K.contains(f));
+            if shown.is_some() {
+                me.frame = shown;
+            }
+            let frame = me.frame.unwrap_or(super::segmenter::NOMINAL_FRAME_STEP_90K);
+            me.newest = Some(newest.wrapping_add(unstamped.saturating_mul(frame)) & MASK_33);
+        }
         // Whether the track's last two steps were longer than any frame's
         // (or it has had none): a slow picture source, whose pictures the
         // demuxer hands out an interval late. One long step is a few lost
@@ -673,9 +738,16 @@ impl CmafTimeline {
                         // A picture placed in doubt too: the next is judged
                         // by where it would have landed on the programme's
                         // offset, and goes on there with the gap or back.
+                        // After pictures handed out without a timestamp, one
+                        // of their frames past the last of them.
+                        let step = if unstamped > 0 {
+                            me.frame.unwrap_or(super::segmenter::NOMINAL_FRAME_STEP_90K)
+                        } else {
+                            me.step(default_step)
+                        };
                         let ts = match continue_at.filter(|&c| circ(c, newest) > 0) {
                             Some(c) => c,
-                            None => (newest + me.step(default_step)) & MASK_33,
+                            None => (newest + step) & MASK_33,
                         };
                         let off = ts.wrapping_sub(src) & MASK_33;
                         offsets.list.retain(|o| *o != off);
@@ -1856,5 +1928,90 @@ mod tests {
         let paused = last + 3 * 90_000;
         assert_eq!(rtmp.map(Track::Video, paused), Mapped { ts: paused, jump: None }, "the pause kept");
         assert_eq!(cmaf.map(Track::Video, paused).ts, last + 3_600, "CMAF closes it");
+    }
+
+    // ── Sources stamping only some of their pictures (edge#212) ─────────
+
+    /// A video-only source stamping only its random-access points — 50 fps,
+    /// a stamp every 2 s or every 1.2 s — is published on its own clock:
+    /// each stamp is judged against the pictures handed out since the last,
+    /// a frame apart, and lands one frame past the last of them. Judged
+    /// against the last stamp alone, every stamp was a step past the video's
+    /// own window, which a CMAF output closes a frame on: the tfdt advanced
+    /// 3 003 ticks a segment, the segments overlapping.
+    #[test]
+    fn a_source_stamping_only_its_random_access_points_keeps_its_clock() {
+        for gop in [100u64, 60] {
+            let mut tl = CmafTimeline::default();
+            for i in 0..8 * gop {
+                if i % gop == 0 {
+                    let src = 900_000 + i * 1_800;
+                    assert_eq!(tl.map(Track::Video, src), Mapped { ts: src, jump: None }, "{gop}: {i}");
+                } else {
+                    tl.note_unstamped_picture();
+                }
+            }
+        }
+    }
+
+    /// Video at 25 fps stamping only its random-access points (`gop`
+    /// pictures apart), with audio a frame every 1 920 ticks fed in the
+    /// demuxer's order — `lead` ahead of its picture (negative: behind) —
+    /// whose source clock steps `back` behind where it ran at picture
+    /// `at`, on both tracks. What each video stamp and audio frame maps to,
+    /// with where the source would have had it without the step.
+    fn sparse_with_audio(gop: u64, at: u64, back: u64, lead: i64) -> Vec<(Track, u64, u64)> {
+        const BASE: u64 = 900_000;
+        let mut tl = CmafTimeline::default();
+        let mut out = Vec::new();
+        let mut n = 0u64;
+        let audio = |tl: &mut CmafTimeline, out: &mut Vec<(Track, u64, u64)>, n: &mut u64, upto: i64| {
+            while (*n * 1_920) as i64 <= upto {
+                let own = BASE + *n * 1_920;
+                let src = if *n * 1_920 >= at * 3_600 { own - back } else { own };
+                out.push((Track::Audio, tl.map(Track::Audio, src).ts, own));
+                *n += 1;
+            }
+        };
+        for i in 0..6 * gop {
+            let t = (i * 3_600) as i64;
+            if lead >= 0 {
+                audio(&mut tl, &mut out, &mut n, t + lead);
+            }
+            if i % gop == 0 {
+                let own = BASE + i * 3_600;
+                let src = if i >= at { own - back } else { own };
+                out.push((Track::Video, tl.map(Track::Video, src).ts, own));
+            } else {
+                tl.note_unstamped_picture();
+            }
+            if lead < 0 {
+                audio(&mut tl, &mut out, &mut n, t + lead);
+            }
+        }
+        out
+    }
+
+    /// A source stamping only its random-access points whose clock steps
+    /// back on both tracks stays one continuous timeline, A/V together:
+    /// every video stamp and audio frame lands where the source would have
+    /// had it without the step. Under a second behind the last stamp (2.2 s
+    /// GOPs, 0.9 s), the video's stamp is three seconds behind the pictures
+    /// since: with the audio ahead in the mux the audio took the step as a
+    /// jump first, and the video, judged against its last stamp alone, was
+    /// kept on its offset 3.06 s behind its pictures — a restart in the
+    /// segmenter, that GOP published three seconds back without its audio.
+    /// Past the video's window (4 s GOPs, 2 s), the video's new offset
+    /// continued a frame past its last stamp, four seconds behind its
+    /// pictures, and the audio followed it there — both tracks restarted.
+    #[test]
+    fn a_sparsely_stamped_source_stepping_back_stays_continuous() {
+        for (gop, back) in [(55u64, 55 * 3_600 + 81_000), (100, 100 * 3_600 + 180_000)] {
+            for lead in [27_000i64, 0, -1, -27_000] {
+                let out = sparse_with_audio(gop, 3 * gop, back, lead);
+                let wrong: Vec<_> = out.iter().filter(|(_, ts, own)| ts != own).collect();
+                assert!(wrong.is_empty(), "GOP {gop}, lead {lead}: {wrong:?}");
+            }
+        }
     }
 }

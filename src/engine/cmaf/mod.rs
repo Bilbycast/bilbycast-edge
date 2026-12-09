@@ -930,13 +930,18 @@ struct CmafState {
     /// before it — audio returning from an excursion over what was already
     /// published — is dropped rather than given a zero duration, unless an
     /// input switch has just come: then the new source's audio replaces what
-    /// is buffered from it on (`buffer_audio_frames`). Forgotten at a
-    /// restart, with the old timeline's audio ([`forget_audio_timeline`]).
+    /// is buffered from it on (`buffer_audio_frames`). Forgotten, with the
+    /// old timeline's audio, where the audio after a restart lands a second
+    /// or more behind it ([`arm_audio_restart`]).
     last_audio_buffered_90k: Option<u64>,
     /// Where the audio track starts again: the first picture of the
     /// output's first segment, or of one a random-access point opened after
     /// a gap — the open-segment cap's, or a restart's ([`AudioFloor`]).
     audio_floor: Option<AudioFloor>,
+    /// A restart of the source's video the audio has yet to show itself on
+    /// one side of: the newest audio buffered when it came
+    /// ([`arm_audio_restart`]).
+    audio_restart: Option<u64>,
     /// An input switch the audio has yet to settle after
     /// ([`arm_audio_switch`]), what switches have done to the audio, and when
     /// that was last logged.
@@ -1040,8 +1045,8 @@ struct AudioSwitchCounts {
 /// it to carry the audio buffered — the output's first segment, or one a
 /// random-access point opened after the open-segment cap's gap
 /// (`VideoSegmenter::cap_open_segments`) or a restart's
-/// (`segmenter::Restart`, whose old timeline's audio goes whole,
-/// [`forget_audio_timeline`]). The audio buffered before it is
+/// (`segmenter::Restart`, whose old timeline's audio goes once the restarted
+/// audio comes, [`arm_audio_restart`]). The audio buffered before it is
 /// discarded when the segment opens ([`AudioSegmenter::discard_before`]),
 /// and a frame stamped before it that arrives later is dropped as it comes:
 /// a multiplexer sends a picture's PES ahead of the audio it presents with,
@@ -1526,6 +1531,7 @@ impl CmafState {
             timeline: timeline::CmafTimeline::default(),
             last_audio_buffered_90k: None,
             audio_floor: None,
+            audio_restart: None,
             audio_switch: None,
             audio_switch_counts: AudioSwitchCounts::default(),
             audio_switch_logged: None,
@@ -1589,6 +1595,19 @@ impl CmafState {
             }
         }
         mapped.ts
+    }
+
+    /// A video access unit's PTS on this output's timeline
+    /// ([`Self::map_timestamp`]); one whose PES carried none keeps it, and
+    /// is counted for the next one to be judged against
+    /// (`timeline::CmafTimeline::note_unstamped_picture`).
+    fn map_video_timestamp(&mut self, pts: u64, pts_known: bool, output_id: &str) -> u64 {
+        if pts_known {
+            self.map_timestamp(timeline::Track::Video, pts, output_id)
+        } else {
+            self.timeline.note_unstamped_picture();
+            pts
+        }
     }
 
     /// Log a seam the video segmenter met — the first, then at most one a
@@ -2187,19 +2206,21 @@ async fn handle_frame(
     // Every source timestamp onto the output's own timeline first
     // (`timeline`): a source that jumps is published as one timeline, where
     // the jump used to become a sample hours long. A picture whose PES
-    // carried no PTS keeps its 0 and its flag, for the re-encoder to stamp.
+    // carried no PTS keeps its 0 and its flag, for the re-encoder to stamp,
+    // and is counted, the next stamp judged against where it went
+    // (`CmafTimeline::note_unstamped_picture`).
     // A DTS is not mapped on its own: it rides as the picture's composition
     // offset (PTS − DTS), which the mapping — an offset — does not change.
     let frame = match frame {
         DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known, dts } => DemuxedFrame::H264 {
-            pts: if pts_known { state.map_timestamp(timeline::Track::Video, pts, &config.id) } else { pts },
+            pts: state.map_video_timestamp(pts, pts_known, &config.id),
             dts: dts.map(|d| composition_offset_90k(pts, d)),
             nalus,
             is_keyframe,
             pts_known,
         },
         DemuxedFrame::H265 { nalus, pts, is_keyframe, pts_known, dts } => DemuxedFrame::H265 {
-            pts: if pts_known { state.map_timestamp(timeline::Track::Video, pts, &config.id) } else { pts },
+            pts: state.map_video_timestamp(pts, pts_known, &config.id),
             dts: dts.map(|d| composition_offset_90k(pts, d)),
             nalus,
             is_keyframe,
@@ -2216,7 +2237,7 @@ async fn handle_frame(
             data,
         },
         DemuxedFrame::Mpeg2 { es, pts, is_keyframe, pts_known } => DemuxedFrame::Mpeg2 {
-            pts: if pts_known { state.map_timestamp(timeline::Track::Video, pts, &config.id) } else { pts },
+            pts: state.map_video_timestamp(pts, pts_known, &config.id),
             es,
             is_keyframe,
             pts_known,
@@ -2996,14 +3017,14 @@ async fn push_video_sample(
     {
         state.log_cap_close(segment, &config.id);
     }
-    // A restart forgets the old timeline's audio ([`forget_audio_timeline`])
-    // once the segment it closed, if it closed one, has taken its own: on
-    // the whole-segment path its fragment is built below, and the audio
-    // waits for it; a low-latency fragment carries none.
+    // A restart: the audio after it says whether it restarted too
+    // ([`arm_audio_restart`]). The segment it closed in this push, if it
+    // closed one, takes its own audio first: on the whole-segment path its
+    // fragment is built below (a low-latency fragment carries none).
     let audio_after_restart_close =
         outcome.restart.is_some() && outcome.completed_video.is_some() && !config.low_latency;
-    if outcome.restart.is_some() && !audio_after_restart_close {
-        forget_audio_timeline(state, &config.id);
+    if outcome.restart.is_some() {
+        arm_audio_restart(state);
     }
     // A segment with nothing before it to carry the audio buffered has
     // opened: the output's first, whose audio from before its first
@@ -3011,9 +3032,11 @@ async fn push_video_sample(
     // picture, or one a gap — the cap's, or a restart's — left ahead of, the
     // audio buffered meanwhile the dropped stretch's — up to the shed bound
     // either way. The audio starts with the picture ([`AudioFloor`]). Not
-    // yet where a restart closed the segment before it in this push, whose
+    // where a restart closed the segment before it in this push, whose
     // fragment has still to take its own audio, the start of it lying
-    // behind this picture: what is left once it has is dropped whole.
+    // behind this picture: what is left once it has is the old timeline's,
+    // ahead of this picture, and goes when the restarted audio comes
+    // ([`arm_audio_restart`]).
     if outcome.new_segment_started
         && let Some(vs) = state.video_seg.as_ref()
         && (vs.open_segment_after_gap() || vs.closed_segment_end_dts_90k().is_none())
@@ -3192,9 +3215,6 @@ async fn push_video_sample(
         } else {
             (seg.bytes, seg.kind, seg.duration_90k)
         };
-        if audio_after_restart_close {
-            forget_audio_timeline(state, &config.id);
-        }
 
         let uri = match segment_kind {
             SegmentKind::Audio => format!("aud-{:05}.m4s", seg.sequence_number),
@@ -3457,6 +3477,7 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             seg.discard_before(u64::MAX);
         }
         state.last_audio_buffered_90k = None;
+        state.audio_restart = None;
         if let Some(arm) = state.audio_switch.take() {
             end_audio_switch(state, arm, &config.id);
         }
@@ -3482,8 +3503,12 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
                 floor.dropped_90k += seg.frame_90k();
                 continue;
             }
-            // At or past it: lifted.
-            if let Some(lifted) = state.audio_floor.take()
+            // At or past it: lifted — not by audio after a restart that has
+            // yet to show which timeline it is on ([`arm_audio_restart`]):
+            // the old timeline's, arriving late, is past it too, and lifted
+            // by that the restarted audio from before the picture went in.
+            if state.audio_restart.is_none()
+                && let Some(lifted) = state.audio_floor.take()
                 && lifted.dropped_90k > 0
             {
                 tracing::debug!(
@@ -3493,6 +3518,30 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
                     config.id,
                     lifted.dropped_90k / 90,
                 );
+            }
+        }
+        // After a restart of the source's video, audio landing a second or
+        // more behind what is buffered — further than the timeline keeps
+        // the audio on one offset — is the restarted timeline's: what is
+        // buffered is the old one's, still unpublished, and goes
+        // ([`arm_audio_restart`]). A second of audio forward of where it
+        // was at the restart shows it carried on, and the arm goes.
+        if let Some(at) = state.audio_restart {
+            let last = state.last_audio_buffered_90k.unwrap_or(at);
+            if timeline::circ(last, pts) >= timeline::OWN_WINDOW_90K {
+                state.audio_restart = None;
+                let removed_90k = seg.discard_before(u64::MAX);
+                state.last_audio_buffered_90k = None;
+                if removed_90k > 0 {
+                    tracing::debug!(
+                        "CMAF output '{}': dropped {} ms of audio buffered on the timeline the \
+                         source restarted below",
+                        config.id,
+                        removed_90k / 90,
+                    );
+                }
+            } else if timeline::circ(pts, at) >= timeline::OWN_WINDOW_90K {
+                state.audio_restart = None;
             }
         }
         // Audio at or before what is already buffered — a source coming
@@ -3593,29 +3642,35 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
 }
 
 /// A restart of the source's video below its old timeline
-/// (`segmenter::Restart`), on the audio: the video segmenter has forgotten
-/// the old timeline, and this forgets its audio — once the segment the
-/// restart closed, if it closed one, has taken its own
-/// (`push_video_sample`). What is still buffered then — past that
-/// segment's end, or all of it where none closed — is the old timeline's,
-/// and is dropped: the segment after the restart opens three seconds or
-/// more behind the old timeline's last picture, and kept, that audio went
-/// into its fragment ahead of the restarted audio. Nor does the newest
-/// audio buffered hold the restarted audio back any longer: a frame at or
-/// behind it is otherwise dropped as an overlap (`buffer_audio_frames`), and
-/// the segment after a restart carried none of its own audio until that had
-/// passed the old timeline's newest. Where the next segment opens, the
-/// audio starts with its picture ([`AudioFloor`]).
-fn forget_audio_timeline(state: &mut CmafState, output_id: &str) {
-    let removed_90k = state.audio_seg.as_mut().map_or(0, |audio| audio.discard_before(u64::MAX));
-    state.last_audio_buffered_90k = None;
-    if removed_90k > 0 {
-        tracing::debug!(
-            "CMAF output '{output_id}': dropped {} ms of audio buffered on the timeline the \
-             source's video restarted below",
-            removed_90k / 90,
-        );
-    }
+/// (`segmenter::Restart`), on the audio: the newest audio buffered when it
+/// came is remembered (`CmafState::audio_restart`), and the audio after it
+/// shows which side of the restart it is on (`buffer_audio_frames`). A
+/// frame landing a second or more behind what is buffered — further back
+/// than the timeline keeps audio on one offset (`timeline::OWN_WINDOW_90K`)
+/// — is the restarted timeline's: the audio still buffered, past the end
+/// of the segment the restart closed (whose fragment took its own) or all
+/// of it where none closed, is the old timeline's, and is dropped, the
+/// frame and those after it going in at their own times — the segment
+/// after the restart opens three seconds or more behind the old timeline's
+/// last picture, and kept, that audio went into its fragment ahead of the
+/// restarted audio, which was dropped behind it as an overlap. Old audio
+/// arriving after the restart's picture is still the old timeline's, and
+/// goes with the rest when the restarted audio comes. Audio that carries
+/// on — a restart of the video alone, the audio kept continuous by the
+/// timeline — is kept: a second of it forward of where it was ends the
+/// arm. The old timeline's audio used to go whole at the restart, which
+/// also dropped audio carrying on past the closed segment (a hole in the
+/// track), and old audio arriving after it held the restarted audio out
+/// as an overlap. Where the next segment opens, the audio starts with its
+/// picture ([`AudioFloor`]), the floor held while the arm is: old audio
+/// arriving late is past it.
+///
+/// Restarted audio that arrives ahead of the restart's first picture — a
+/// mux sending it ahead of its pictures — comes before the arm, and is
+/// dropped behind the old timeline's as an overlap: the segment after the
+/// restart opens without its first moments of audio.
+fn arm_audio_restart(state: &mut CmafState) {
+    state.audio_restart = state.last_audio_buffered_90k;
 }
 
 /// Arm "the new source wins" for the audio at a stream discontinuity — the
@@ -3988,7 +4043,8 @@ fn build_muxed_segment_for_seq(
 /// discontinuity. So too for a segment a restart closed
 /// (`segmenter::Restart`): the next follows a gap, behind the tag, and the
 /// audio left buffered after this fragment is the old timeline's, dropped
-/// whole (`forget_audio_timeline`) — held, a restart in a switch's first
+/// when the restarted audio comes, or carrying on where the audio did not
+/// restart ([`arm_audio_restart`]) — held, a restart in a switch's first
 /// second of video left the closed segment's audio short of its pictures by
 /// the second held back for the new source's, which never lands there.
 ///
