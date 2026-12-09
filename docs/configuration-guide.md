@@ -2287,7 +2287,10 @@ single ordered TS stream.
 `bond_flow_id` and `paths` are required and must match the sender end;
 addresses are per-leg, inside `paths[].transport`. `encryption_key` is the
 shared 64-hex-char (32-byte) AEAD key — there is no `local_addr` or `psk`
-field on a bonded input.
+field on a bonded input. The key covers UDP and relay legs; it cannot
+cover a RIST leg, so a keyed bond with one is refused on every write route
+and, held in a config already, does not start (Critical
+`bond_rist_leg_unencrypted`).
 
 The full Bonded protocol — path adapters, link selection, latency
 budget, FEC — is covered in [`bilbycast-bonding/CLAUDE.md`](../../bilbycast-bonding/CLAUDE.md)
@@ -3725,7 +3728,10 @@ aggregated for throughput and failover.
 `bond_flow_id` and `paths` are required and must match the receiver end;
 addresses are per-leg, inside `paths[].transport`. `encryption_key` is the
 shared 64-hex-char (32-byte) AEAD key — there is no `remote_addr` or `psk`
-field on a bonded output.
+field on a bonded output. The key covers UDP and relay legs; it cannot
+cover a RIST leg, so a keyed bond with one is refused on every write route
+and, held in a config already, does not start (Critical
+`bond_rist_leg_unencrypted`).
 
 The full Bonded protocol — path adapters, link selection, latency
 budget, FEC — is covered in [`bilbycast-bonding/CLAUDE.md`](../../bilbycast-bonding/CLAUDE.md)

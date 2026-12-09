@@ -245,6 +245,14 @@ use super::packet::RtpPacket;
 const TS_PACKET_SIZE: usize = 188;
 
 /// Spawn a bonded input task. Produces `RtpPacket { is_raw_ts: true, .. }`.
+///
+/// A bond whose `encryption_key` is set and that has a RIST leg is not
+/// started: the key does not cover a RIST leg, so datagrams on it would be
+/// taken with nothing to authenticate them. The task raises a Critical
+/// `bond_rist_leg_unencrypted` and ends, binding nothing; the write routes
+/// refuse such a bond
+/// ([`crate::config::validation::validate_bond_key_covers_legs`]), and this
+/// covers one a config already held.
 pub fn spawn_bonded_input(
     config: BondedInputConfig,
     broadcast_tx: broadcast::Sender<RtpPacket>,
@@ -255,6 +263,25 @@ pub fn spawn_bonded_input(
     input_id: String,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if let Err(e) = crate::config::validation::validate_bond_key_covers_legs(
+            config.encryption_key.as_deref(),
+            &config.paths,
+            &format!("bonded input '{input_id}'"),
+        ) {
+            tracing::error!("{e}; not started");
+            event_sender.emit_flow_with_details(
+                EventSeverity::Critical,
+                category::MEDIA,
+                format!("{e}; not started"),
+                &flow_id,
+                serde_json::json!({
+                    "error_code": crate::config::validation::BOND_RIST_LEG_UNENCRYPTED,
+                    "component": "bonded_input",
+                    "input_id": input_id,
+                }),
+            );
+            return;
+        }
         // Register this input's legs as "in use" (held for the task's
         // life) so a per-leg capacity probe won't saturate a link this
         // flow is receiving on. See engine::bond_leg_probe.
@@ -754,6 +781,52 @@ pub(crate) fn bond_path_tunnel_id(t: &BondPathTransportConfig) -> Option<String>
 #[cfg(test)]
 mod bonded_input_tests {
     use super::*;
+
+    /// A keyed bond with a RIST leg — one a config already held — does not
+    /// start: the task raises a Critical `bond_rist_leg_unencrypted` naming
+    /// the leg and ends, its legs' ports left unbound. It bound them, and
+    /// took the RIST leg's datagrams with nothing to authenticate them.
+    #[tokio::test]
+    async fn a_keyed_bond_with_a_rist_leg_does_not_start() {
+        let def = crate::config::validation::tests::bonded_input("in", true, true);
+        let crate::config::models::InputConfig::Bonded(mut config) = def.config else {
+            unreachable!("a bonded fixture")
+        };
+        let free = || std::net::UdpSocket::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+        let udp_leg = free();
+        config.paths[0].transport = BondPathTransportConfig::Udp {
+            bind: Some(udp_leg.to_string()),
+            remote: None,
+            interface: None,
+            source: None,
+            gateway: None,
+        };
+        let (event_sender, mut events) = crate::manager::events::event_channel();
+        let (tx, _rx) = broadcast::channel(16);
+        let cancel = CancellationToken::new();
+        let task = spawn_bonded_input(
+            config,
+            tx,
+            Arc::new(FlowStatsAccumulator::new("flow-1".into(), "flow-1".into(), "test".into())),
+            cancel.clone(),
+            event_sender,
+            "flow-1".into(),
+            "in".into(),
+        );
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        cancel.cancel();
+        ended.expect("the task ends of itself").expect("no panic");
+        std::net::UdpSocket::bind(udp_leg).expect("the UDP leg's port is left unbound");
+        let critical = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|e| e.details.as_ref().is_some_and(|d| d["error_code"] == "bond_rist_leg_unencrypted"))
+            .expect("a Critical names the refusal");
+        assert_eq!(critical.severity, EventSeverity::Critical);
+        assert_eq!(critical.category, category::MEDIA);
+        assert_eq!(critical.flow_id.as_deref(), Some("flow-1"));
+        assert!(critical.message.contains("bonded input 'in' RIST path 'rist'"), "{}", critical.message);
+        let details = critical.details.expect("details");
+        assert_eq!((details["component"].as_str(), details["input_id"].as_str()), (Some("bonded_input"), Some("in")));
+    }
 
     fn test_owner() -> LegOwner<'static> {
         LegOwner { flow_id: "flow-1", scope: BondEventScope::Input, id: "bond-1" }

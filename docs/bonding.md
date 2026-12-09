@@ -205,7 +205,9 @@ protocol itself):
 `role` must be `sender` or `receiver` and should match the bonded
 input/output side. `buffer_ms` is the RIST jitter/retransmit buffer
 (default 1000 ms). RIST uses `port P` for RTP and `P+1` for RTCP — make
-sure both are reachable.
+sure both are reachable. A RIST leg is never encrypted, and the bond's
+`encryption_key` does not cover it, so a keyed bond takes no RIST leg
+(see the encryption note under [Limitations](#limitations)).
 
 **QUIC path** (TLS 1.3 + DATAGRAM extension, full-duplex):
 
@@ -734,15 +736,23 @@ ride `media`, and the shared-leg broker's `bond_leg_oversubscribed` /
 - **Cross-path encryption is opt-in and OFF by default.** Set a
   64-hex-char `encryption_key` (same value both ends) to ChaCha20-
   Poly1305-encrypt every UDP and relay leg of the bond. **Without it,
-  UDP legs are plaintext — and a RIST leg is plaintext either way**: the
-  `0xBD` envelope is sealed on the UDP and relay path types only, so the
-  key does nothing for a RIST leg. QUIC legs are always TLS-encrypted and
-  ignore the key; a relay leg is refused at config load unless exactly one
-  layer protects it (see [Path transports](#path-transports)). For
-  confidentiality either set `encryption_key`, use QUIC for all legs, or
-  wrap an already-encrypted inner protocol (SRT-with-passphrase TS). The
-  startup warning (`bond_legs_unencrypted`) counts **UDP** legs only — an
-  unkeyed RIST-only bond raises nothing.
+  UDP and RIST legs are plaintext.** QUIC legs are always TLS-encrypted
+  and ignore the key; a relay leg is refused at config load unless
+  exactly one layer protects it (see [Path transports](#path-transports)).
+  The `0xBD` envelope is sealed on the UDP and relay path types only, so
+  the key cannot cover a RIST leg: **a bond with `encryption_key` and a
+  RIST leg is refused** on every route that writes it (the input and
+  output routes, REST and WS, and a whole config for the bonded inputs and
+  outputs it adds or changes), and one a config already holds does not
+  start — it raises a Critical `bond_rist_leg_unencrypted` and the rest of
+  the flow runs. Releases up to 0.118.0 started such a bond and sent its
+  RIST legs in the clear. For confidentiality either set
+  `encryption_key` with UDP, relay and QUIC legs, use QUIC for all legs,
+  or wrap an already-encrypted inner protocol (SRT-with-passphrase TS).
+  An unkeyed bond with UDP or RIST legs raises the startup warning
+  `bond_legs_unencrypted` on the output, counting each (`udp_legs`,
+  `rist_legs`); up to 0.118.0 it counted UDP legs only, so an unkeyed
+  RIST-only bond raised nothing.
 - **Web UI does not yet render the stats in real time on the topology
   view.** The node detail page shows full per-path tables; topology
   only shows aggregate `up/degraded/idle` state.

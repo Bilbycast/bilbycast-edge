@@ -24,7 +24,7 @@ use crate::config::models::{AppConfig, FlowAssembly, FlowConfig, FlowGroupConfig
 use crate::config::persistence::{save_config_split_async, save_split_config_async, save_split_secrets_async};
 use crate::config::secrets::SecretsConfig;
 use crate::config::validation::{
-    validate_config, validate_flow, validate_input_edit, validate_output,
+    validate_config, validate_flow, validate_input_edit, validate_output_edit,
     validate_port_conflicts_with_input, validate_port_conflicts_with_output,
     validate_port_conflicts_with_tunnel, validate_tunnel,
 };
@@ -3291,7 +3291,7 @@ async fn execute_command(
             let mut output: OutputConfig =
                 serde_json::from_value(action["output"].clone())
                     .map_err(|e| format!("Invalid output config: {e}"))?;
-            validate_output(&output).map_err(|e| CommandError::from_validation("Invalid output config", e))?;
+            validate_output_edit(&output).map_err(|e| CommandError::from_validation("Invalid output config", e))?;
             {
                 let cfg = app_config.read().await;
                 // Cheap pre-check so an obviously-clashing output never reaches
@@ -3847,7 +3847,7 @@ async fn execute_command(
         "create_output" => {
             let output: OutputConfig = serde_json::from_value(action["output"].clone())
                 .map_err(|e| format!("Invalid output config: {e}"))?;
-            validate_output(&output).map_err(|e| CommandError::from_validation("Invalid output", e))?;
+            validate_output_edit(&output).map_err(|e| CommandError::from_validation("Invalid output", e))?;
             tracing::info!("Manager command: create output '{}' ({})", output.id(), output.type_name());
             let mut cfg = app_config.write().await;
             validate_port_conflicts_with_output(&cfg, &output)
@@ -3877,7 +3877,7 @@ async fn execute_command(
                     output.id()
                 )));
             }
-            validate_output(&output).map_err(|e| CommandError::from_validation("Invalid output", e))?;
+            validate_output_edit(&output).map_err(|e| CommandError::from_validation("Invalid output", e))?;
             tracing::info!("Manager command: update output '{output_id}'");
             let mut cfg = app_config.write().await;
             let idx = cfg.outputs.iter().position(|o| o.id() == output_id)
@@ -4163,6 +4163,8 @@ async fn execute_command(
             validate_config(&new_config).map_err(|e| CommandError::from_validation("Invalid config", e))?;
             crate::config::validation::validate_changed_assemblies_psi(&old_config, &new_config)
                 .map_err(|e| CommandError::with_code(format!("Invalid config: {e}"), PsiTooLarge::CODE))?;
+            crate::config::validation::validate_changed_bond_legs(&old_config, &new_config)
+                .map_err(|e| CommandError::from_validation("Invalid config", e))?;
             hitless_repairs.report(flow_manager.event_sender());
             aac_repairs.report(flow_manager.event_sender());
             rtsp_repairs.report(flow_manager.event_sender());
@@ -12493,5 +12495,123 @@ mod psi_limit_tests {
         assert_eq!(config.flows[0].name, "Held, renamed");
         assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)), "the held flow as it was");
         assert!(fm.get_runtime("new").is_none() && fm.get_runtime("held").is_none());
+    }
+}
+
+#[cfg(test)]
+mod bond_rist_leg_tests {
+    //! A bonded input or output whose `encryption_key` is set and that has a
+    //! RIST leg, on the commands that write one.
+    use super::*;
+    use crate::config::validation::tests::{bonded_input, bonded_output};
+    use crate::stats::collector::StatsCollector;
+
+    /// `create_input`, `update_input`, `add_input`, `create_output`,
+    /// `update_output` and `add_output` refuse such a bond with a
+    /// `validation_error` naming the leg and `bond_rist_leg_unencrypted`,
+    /// and `update_config` refuses one it adds or whose key or legs it
+    /// changes, nothing saved. They took it, and its RIST leg carried the
+    /// bond's media in the clear. A whole config that keeps one the node
+    /// already holds as it was is taken, as the load takes it: the bond is
+    /// refused at its start.
+    #[tokio::test]
+    async fn the_commands_refuse_a_keyed_bond_with_a_rist_leg() {
+        let (event_sender, _events) = crate::manager::events::event_channel();
+        let fm = Arc::new(FlowManager::new(
+            Arc::new(StatsCollector::new()),
+            false,
+            event_sender.clone(),
+            Arc::new(SystemResourceState::new()),
+            None,
+            None,
+            #[cfg(all(feature = "display", target_os = "linux"))]
+            crate::display::claim_registry::DisplayClaimRegistry::new(),
+            #[cfg(feature = "webrtc")]
+            None,
+        ));
+        let tm = Arc::new(TunnelManager::new(event_sender));
+        let mut config = AppConfig {
+            // Held from before the rule, as a `config.json` loaded at boot.
+            inputs: vec![bonded_input("in", true, true)],
+            outputs: vec![bonded_output("out", true, true)],
+            ..Default::default()
+        };
+        config.flows = vec![serde_json::from_value(serde_json::json!({
+            "id": "f", "name": "f", "enabled": false, "input_ids": [], "output_ids": []
+        }))
+        .expect("flow fixture")];
+        let held = config.clone();
+        let cfg = Arc::new(RwLock::new(config));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = async |action_type: &str, action: serde_json::Value| {
+            execute_command(
+                action_type,
+                &action,
+                &fm,
+                &tm,
+                &cfg,
+                &dir.path().join("config.json"),
+                &dir.path().join("secrets.json"),
+                &WebrtcRegistry::default(),
+            )
+            .await
+        };
+        let refused = |result: Result<Option<serde_json::Value>, CommandError>, what: &str| {
+            let err = result.expect_err("refused");
+            assert_eq!(err.code.as_deref(), Some("validation_error"), "{}", err.message);
+            assert!(err.message.contains("bond_rist_leg_unencrypted"), "{}", err.message);
+            assert!(err.message.contains(what), "{}", err.message);
+        };
+        let as_json = |config: &AppConfig| serde_json::to_value(config).expect("serialise");
+
+        let input = |id: &str| bonded_input(id, true, true);
+        refused(run("create_input", serde_json::json!({ "input": input("new-in") })).await, "'new-in' RIST path");
+        refused(
+            run("update_input", serde_json::json!({ "input_id": "in", "input": input("in") })).await,
+            "'in' RIST path",
+        );
+        refused(
+            run("add_input", serde_json::json!({ "flow_id": "f", "input": input("new-in") })).await,
+            "'new-in' RIST path",
+        );
+        let output = |id: &str| bonded_output(id, true, true);
+        refused(run("create_output", serde_json::json!({ "output": output("new-out") })).await, "'new-out' RIST path");
+        refused(
+            run("update_output", serde_json::json!({ "output_id": "out", "output": output("out") })).await,
+            "'out' RIST path",
+        );
+        refused(
+            run("add_output", serde_json::json!({ "flow_id": "f", "output": output("new-out") })).await,
+            "'new-out' RIST path",
+        );
+        assert_eq!(as_json(&*cfg.read().await), as_json(&held), "nothing saved");
+
+        // The node's config, renamed, with `change` made to it.
+        let whole = |change: &dyn Fn(&mut AppConfig)| {
+            let mut config = held.clone();
+            config.device_name = Some("renamed".into());
+            change(&mut config);
+            serde_json::json!({ "config": config })
+        };
+        refused(
+            run("update_config", whole(&|c| c.outputs.push(output("new-out")))).await,
+            "'new-out' RIST path",
+        );
+        let leg_renamed = |c: &mut AppConfig| {
+            if let crate::config::models::InputConfig::Bonded(b) = &mut c.inputs[0].config {
+                b.paths[1].name = "renamed".into();
+            }
+        };
+        refused(run("update_config", whole(&leg_renamed)).await, "'in' RIST path 'renamed'");
+        assert_eq!(as_json(&*cfg.read().await), as_json(&held), "nothing saved");
+
+        run("update_config", whole(&|_| {})).await.expect("a held bond left as it was is taken");
+        let config = cfg.read().await.clone();
+        assert_eq!(config.device_name.as_deref(), Some("renamed"));
+        assert_eq!(
+            serde_json::to_value((&config.inputs, &config.outputs)).expect("serialise"),
+            serde_json::to_value((&held.inputs, &held.outputs)).expect("serialise"),
+            "the held bonds as they were"
+        );
     }
 }
