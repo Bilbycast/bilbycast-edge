@@ -313,7 +313,9 @@ impl Default for NodeEsBus {
 /// capture by nearly 2× while bounding what a corrupt stream can cost.
 const MAX_PIDS_PER_INPUT: usize = 256;
 
-/// Ceiling on distinct PIDs that no PMT ever announced.
+/// Ceiling on distinct PIDs that no PSI table has declared: the PAT a PMT
+/// PID, a PMT an ES or its PCR PID. One the PSI declares later no longer
+/// counts ([`TsEsDemuxer::declare`]).
 ///
 /// Far tighter than [`MAX_PIDS_PER_INPUT`] because legitimate content has
 /// essentially none: an ES PID that no PMT declares is either a brief
@@ -354,6 +356,9 @@ struct PidSender {
     datagram: u64,
     /// The index the PID's next packet in that datagram takes.
     next_index: u16,
+    /// Whether it counts in [`TsEsDemuxer::undeclared_pids`]: no PSI had
+    /// declared it when it was first seen, and none has since.
+    undeclared: bool,
 }
 
 pub struct TsEsDemuxer {
@@ -381,7 +386,8 @@ pub struct TsEsDemuxer {
     /// Datagrams fed to [`Self::process`]: names the current one, so each
     /// PID can count its packets in it.
     datagrams: u64,
-    /// Count of cached PIDs that no PMT had declared when first seen.
+    /// Count of cached PIDs that no PSI has declared: none had when they
+    /// were first seen, and none has since ([`Self::declare`]).
     undeclared_pids: usize,
     /// Latch so a sustained cap breach reports once, not per packet.
     pid_cap_reported: bool,
@@ -393,6 +399,12 @@ pub struct TsEsDemuxer {
     pmt_pids: std::collections::HashSet<u16>,
     /// Learned `stream_type` per source PID, keyed from PMT entries.
     stream_types: std::collections::HashMap<u16, u8>,
+    /// The PCR PIDs the PMTs name (0x1FFF left out). A PID that carries the
+    /// PCR alone is in no PMT's ES loop: this declares it, so it is published
+    /// for a PID-bus program whose input has its PCR there
+    /// (`ts_assembler::sync_pcr_feeds`). A PMT PID among them has the PCRs
+    /// of its packets published as adaptation-field-only packets.
+    pcr_pids: std::collections::HashSet<u16>,
     /// Last PAT version applied — skips reparse on duplicates.
     last_pat_version: Option<u8>,
     /// Last PMT version per PMT PID — skips reparse on duplicates.
@@ -412,6 +424,7 @@ impl TsEsDemuxer {
             flow_id: String::new(),
             pmt_pids: std::collections::HashSet::new(),
             stream_types: std::collections::HashMap::new(),
+            pcr_pids: std::collections::HashSet::new(),
             last_pat_version: None,
             last_pmt_versions: std::collections::HashMap::new(),
         }
@@ -478,11 +491,86 @@ impl TsEsDemuxer {
         true
     }
 
+    /// Whether a PSI table has declared `pid`: a PMT lists it, or names it as
+    /// its PCR PID.
+    fn declared(&self, pid: u16) -> bool {
+        self.stream_types.contains_key(&pid) || self.pcr_pids.contains(&pid)
+    }
+
+    /// `pid` is declared now: one counted as undeclared no longer is, so the
+    /// PIDs seen before the PAT and PMTs were read, the PMT PIDs among them,
+    /// do not use up [`MAX_UNDECLARED_PIDS_PER_INPUT`] for the life of the
+    /// input.
+    fn declare(&mut self, pid: u16) {
+        if let Some(sender) = self.senders.get_mut(&pid)
+            && std::mem::take(&mut sender.undeclared)
+        {
+            self.undeclared_pids -= 1;
+        }
+    }
+
+    /// Whether `pid` has a bus sender: its cached one, or one made now unless
+    /// a cap refuses it. The cap is checked before the cache is written, never
+    /// after, so a refused PID is re-evaluated on its next packet rather than
+    /// being negatively cached.
+    fn cache_sender(&mut self, pid: u16) -> bool {
+        if self.senders.contains_key(&pid) {
+            return true;
+        }
+        let declared = self.declared(pid);
+        if !self.admit_pid(pid, declared) {
+            return false;
+        }
+        let stream_type = self.stream_types.get(&pid).copied().unwrap_or(0);
+        let tx = self.bus.sender_for(&self.input_id, pid, stream_type);
+        let sender = PidSender {
+            tx,
+            datagram: 0,
+            next_index: 0,
+            undeclared: !declared,
+        };
+        self.senders.insert(pid, sender);
+        true
+    }
+
+    /// Publish `payload`, a packet of `pid` in the datagram counted `datagram`
+    /// (`pkt`), on its cached sender. `false` when it has none.
+    fn send(&mut self, pid: u16, payload: Bytes, datagram: u64, pkt: &RtpPacket) -> bool {
+        let stream_type = self.stream_types.get(&pid).copied().unwrap_or(0);
+        let Some(sender) = self.senders.get_mut(&pid) else {
+            return false;
+        };
+        if sender.datagram != datagram {
+            sender.datagram = datagram;
+            sender.next_index = 0;
+        }
+        let index = sender.next_index;
+        sender.next_index = index.saturating_add(1);
+        let pcr = extract_pcr(&payload);
+        let es = EsPacket {
+            source_pid: pid,
+            stream_type,
+            is_pusi: ts_pusi(&payload),
+            has_pcr: pcr.is_some(),
+            pcr,
+            payload,
+            recv_time_us: pkt.recv_time_us,
+            upstream_seq: pkt.upstream_seq.map(|seq| UpstreamSeq { seq, index }),
+        };
+        // `send` returns `Err` only when there are no active subscribers —
+        // that's fine, we don't hold packets for the future. Count attempts,
+        // not actual receivers.
+        let _ = sender.tx.send(es);
+        true
+    }
+
     /// Feed one `RtpPacket` into the demuxer. Dispatches each embedded
     /// 188-byte TS packet whose PID is an elementary stream onto the
     /// bus; PAT/PMT PIDs feed the internal catalogue but are NOT
     /// re-emitted (the assembler synthesises fresh PAT/PMT from its
-    /// own plan). Null packets are dropped.
+    /// own plan), save the PCR of a PMT PID its PMT names as the PCR
+    /// PID, published alone in an adaptation-field-only packet. Null
+    /// packets are dropped.
     ///
     /// `pkt` is one datagram: each PID's packets in it are numbered from 0
     /// on [`EsPacket::upstream_seq`] — a repeat of the datagram is numbered
@@ -521,32 +609,23 @@ impl TsEsDemuxer {
                 if ts_pusi(ts) {
                     self.ingest_pmt(pid, ts);
                 }
+                // The PCR of a PMT PID its PMT names as the PCR PID goes out,
+                // alone, for a program that reads it: the section never does.
+                if self.pcr_pids.contains(&pid)
+                    && let Some(pcr) = extract_pcr(ts)
+                    && self.cache_sender(pid)
+                {
+                    let af_only = pcr_only_packet(pid, 0, pcr, ts_discontinuity_indicator(ts));
+                    if self.send(pid, Bytes::copy_from_slice(&af_only), datagram, pkt) {
+                        published += 1;
+                    }
+                }
                 continue;
             }
             // Elementary stream packet — publish onto the bus.
-            let declared = self.stream_types.contains_key(&pid);
-            let stream_type = self.stream_types.get(&pid).copied().unwrap_or(0);
-
-            // Resolve the channel. The cap is checked before the cache is
-            // written, never after, so a refused PID is re-evaluated on its
-            // next packet rather than being negatively cached.
-            if !self.senders.contains_key(&pid) {
-                if !self.admit_pid(pid, declared) {
-                    continue;
-                }
-                let tx = self.bus.sender_for(&self.input_id, pid, stream_type);
-                self.senders.insert(
-                    pid,
-                    PidSender {
-                        tx,
-                        datagram: 0,
-                        next_index: 0,
-                    },
-                );
+            if !self.cache_sender(pid) {
+                continue;
             }
-
-            let is_pusi = ts_pusi(ts);
-            let pcr = extract_pcr(ts);
             // Zero-copy where the parent is small enough to share; see
             // `MAX_SLICE_REF_PARENT`. `ts` is always a subslice of
             // `pkt.data` (`data` is either `&pkt.data` or `&pkt.data[12..]`),
@@ -556,27 +635,7 @@ impl TsEsDemuxer {
             } else {
                 Bytes::copy_from_slice(ts)
             };
-            if let Some(sender) = self.senders.get_mut(&pid) {
-                if sender.datagram != datagram {
-                    sender.datagram = datagram;
-                    sender.next_index = 0;
-                }
-                let index = sender.next_index;
-                sender.next_index = index.saturating_add(1);
-                let es = EsPacket {
-                    source_pid: pid,
-                    stream_type,
-                    payload,
-                    is_pusi,
-                    has_pcr: pcr.is_some(),
-                    pcr,
-                    recv_time_us: pkt.recv_time_us,
-                    upstream_seq: pkt.upstream_seq.map(|seq| UpstreamSeq { seq, index }),
-                };
-                // `send` returns `Err` only when there are no active
-                // subscribers — that's fine, we don't hold packets for the
-                // future. Count attempts, not actual receivers.
-                let _ = sender.tx.send(es);
+            if self.send(pid, payload, datagram, pkt) {
                 published += 1;
             }
         }
@@ -607,6 +666,9 @@ impl TsEsDemuxer {
         self.last_pat_version = Some(version);
         let programs = parse_pat_programs(pkt);
         self.pmt_pids = programs.iter().map(|(_, p)| *p).collect();
+        for (_, pmt_pid) in &programs {
+            self.declare(*pmt_pid);
+        }
         // Drop stale PMT versions for PIDs no longer in the PAT so the
         // next PMT on a reused PID isn't skipped as "same version".
         self.last_pmt_versions.retain(|pid, _| self.pmt_pids.contains(pid));
@@ -626,6 +688,11 @@ impl TsEsDemuxer {
             return;
         }
         self.last_pmt_versions.insert(pmt_pid, version);
+        let pcr_pid = ((pkt[sec_off + 8] as u16 & 0x1F) << 8) | pkt[sec_off + 9] as u16;
+        if pcr_pid != NULL_PID {
+            self.pcr_pids.insert(pcr_pid);
+            self.declare(pcr_pid);
+        }
         let section_length =
             (((pkt[sec_off + 1] & 0x0F) as usize) << 8) | (pkt[sec_off + 2] as usize);
         let program_info_length =
@@ -641,6 +708,7 @@ impl TsEsDemuxer {
             let es_info_length =
                 (((pkt[pos + 3] & 0x0F) as usize) << 8) | (pkt[pos + 4] as usize);
             self.stream_types.insert(pid, stream_type);
+            self.declare(pid);
             pos += 5 + es_info_length;
         }
     }
@@ -942,6 +1010,106 @@ mod tests {
             "a PMT-declared PID must still be admitted"
         );
         assert_eq!(rx.try_recv().expect("ES packet").source_pid, 0x101);
+    }
+
+    /// A PID that carries the PCR alone is in no PMT's ES loop: the PMT naming
+    /// it as its PCR PID declares it. Up to 0.118.0 it never was, so in an
+    /// MPTS whose first packets, read before its PAT and PMTs, spent the
+    /// undeclared budget, it was refused for the life of the input, and a
+    /// PID-bus program reading its PCR there had none.
+    #[test]
+    fn a_pcr_pid_is_declared_by_the_pmt_that_names_it() {
+        let bus = Arc::new(NodeEsBus::new());
+        let mut demux = TsEsDemuxer::new("in-a", bus.clone());
+        let mut rx = bus.subscribe("in-a", 0x1FE);
+        let pcr = |cc| crate::engine::ts_parse::pcr_only_packet(0x1FE, cc, 27_000_000, false);
+
+        // A transponder's worth of PIDs before the PSI: the budget is spent,
+        // and the PCR PID refused.
+        let mut wide = Vec::new();
+        for pid in 0x200..0x200 + (MAX_UNDECLARED_PIDS_PER_INPUT as u16 + 8) {
+            wide.extend_from_slice(&build_es(pid, 0));
+        }
+        wide.extend_from_slice(&pcr(0));
+        demux.process(&wrap(wide));
+        assert!(demux.pid_cap_reported);
+        assert!(rx.try_recv().is_err(), "refused while undeclared");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_pat(&[(1, 0x100), (2, 0x110)], 0));
+        buf.extend_from_slice(&build_pmt(0x100, &[(0x1B, 0x200), (0x0F, 0x201)], 0x1FE, 0));
+        buf.extend_from_slice(&build_pmt(0x110, &[(0x1B, 0x210)], 0x1FFF, 0));
+        buf.extend_from_slice(&pcr(1));
+        assert_eq!(demux.process(&wrap(buf)), 1);
+        let got = rx.try_recv().expect("the PCR");
+        assert_eq!((got.has_pcr, got.pcr), (true, Some(27_000_000)));
+        assert!(!demux.pcr_pids.contains(&NULL_PID), "0x1FFF names no PCR PID");
+    }
+
+    /// The PIDs counted as undeclared before the PSI was read — the PMT PIDs
+    /// among them — stop counting once the PAT and PMTs declare them, so a PID
+    /// no PMT lists (one in the tail of a PMT longer than a packet) is still
+    /// admitted after them. Up to 0.118.0 the count never went down.
+    #[test]
+    fn the_psi_gives_back_the_undeclared_budget() {
+        let bus = Arc::new(NodeEsBus::new());
+        let mut demux = TsEsDemuxer::new("in-a", bus.clone());
+        let mut rx = bus.subscribe("in-a", 0x300);
+        let es: Vec<u16> = (0x201..0x201 + MAX_UNDECLARED_PIDS_PER_INPUT as u16 - 1).collect();
+        let mut early = build_es(0x100, 0).to_vec();
+        for pid in &es {
+            early.extend_from_slice(&build_es(*pid, 0));
+        }
+        demux.process(&wrap(early));
+        assert_eq!(demux.undeclared_pids, MAX_UNDECLARED_PIDS_PER_INPUT, "the budget spent");
+
+        let streams: Vec<(u8, u16)> = es.iter().map(|pid| (0x06, *pid)).collect();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_pat(&[(1, 0x100)], 0));
+        buf.extend_from_slice(&build_pmt(0x100, &streams, 0x201, 0));
+        buf.extend_from_slice(&build_es(0x300, 0));
+        assert_eq!(demux.process(&wrap(buf)), 1, "an undeclared PID admitted again");
+        assert_eq!(rx.try_recv().expect("its packet").source_pid, 0x300);
+        assert_eq!(demux.undeclared_pids, 1);
+        assert!(!demux.pid_cap_reported);
+    }
+
+    /// A PMT PID its PMT names as the PCR PID has the PCRs of its packets
+    /// published, each alone, with its discontinuity_indicator, in an
+    /// adaptation-field-only packet: the PMT section, in the same packet or
+    /// not, never goes on the bus. A PMT PID that is no PCR PID publishes
+    /// nothing.
+    #[test]
+    fn a_pcr_on_the_pmt_pid_is_published_alone() {
+        use crate::engine::ts_parse::{pcr_only_packet, ts_discontinuity_indicator};
+        let bus = Arc::new(NodeEsBus::new());
+        let mut demux = TsEsDemuxer::new("in-a", bus.clone());
+        let mut rx = bus.subscribe("in-a", 0x100);
+        let mut rx_other = bus.subscribe("in-a", 0x110);
+        // The PMT, its PCR in the adaptation field of its own packet.
+        let pmt = build_pmt(0x100, &[(0x1B, 0x101)], 0x100, 0);
+        let mut with_pcr = pcr_only_packet(0x100, 0, 27_000_000, false);
+        with_pcr[1] |= 0x40;
+        with_pcr[3] = 0x30;
+        with_pcr[4] = 7;
+        with_pcr[12..].copy_from_slice(&pmt[4..4 + TS_PACKET_SIZE - 12]);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_pat(&[(1, 0x100), (2, 0x110)], 0));
+        buf.extend_from_slice(&with_pcr);
+        buf.extend_from_slice(&build_pmt(0x110, &[(0x1B, 0x111)], 0x111, 0));
+        buf.extend_from_slice(&pcr_only_packet(0x110, 0, 27_000_000, false));
+        buf.extend_from_slice(&pcr_only_packet(0x100, 0, 27_270_000, true));
+        buf.extend_from_slice(&build_es(0x101, 0));
+        assert_eq!(demux.process(&wrap(buf)), 3);
+        assert_eq!(demux.stream_types.get(&0x101), Some(&0x1B), "the PMT read");
+        for (pcr, di) in [(27_000_000, false), (27_270_000, true)] {
+            let got = rx.try_recv().expect("a PCR of the PMT PID");
+            assert_eq!(got.pcr, Some(pcr));
+            assert_eq!(&got.payload[..], &pcr_only_packet(0x100, 0, pcr, di)[..], "alone");
+            assert_eq!(ts_discontinuity_indicator(&got.payload), di);
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(rx_other.try_recv().is_err(), "not the PCR PID");
     }
 
     #[test]
