@@ -622,8 +622,8 @@ begins, so the last PES before an outage reaches the output beside the
 first after it, its place long since laid with silence. RTMP holds back a
 real frame behind the encoder's input however far behind it is — the
 third difference: CMAF re-anchors on one more than 4 s behind (and, just
-after an input switch, on one more than 22 ms behind, trimming what it had
-not yet published: [`docs/cmaf.md`](cmaf.md#at-an-input-switch-the-new-sources-audio-wins)),
+after an input switch, on one more than 22 ms behind, as far back as it can
+trim what it had not yet published: [`docs/cmaf.md`](cmaf.md#at-an-input-switch-the-new-sources-audio-wins)),
 but FLV's audio cannot step back — and does not take it for the picture's lead over
 the audio. Beside a picture that PES is such a frame. Re-anchored on, it
 left the encoder's input short of the returning audio by that lead — a

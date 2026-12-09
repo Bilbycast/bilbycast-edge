@@ -17,7 +17,8 @@
 //! Where each frame goes on the encoder's input — re-anchored at a seam, a
 //! gap covered with zeros under `silent_fallback`, a frame behind the input
 //! held back (re-anchored on instead just after an input switch, where the
-//! new source's audio wins: [`AudioReencoder::note_switch`]), silence laid
+//! new source's audio wins, as far back as the track can trim:
+//! [`AudioReencoder::note_switch`]), silence laid
 //! to the picture less its lead — is the rule the RTMP output shares
 //! (`audio_encode::EncoderInputClock`).
 //!
@@ -102,11 +103,34 @@ pub struct AudioReencoder {
     /// ([`Self::splice_fresh`]).
     splice: Option<Splice>,
     /// An input switch the source has yet to settle after
-    /// ([`Self::note_switch`]): the encoder's input position when it came.
-    switch: Option<u64>,
+    /// ([`Self::note_switch`]).
+    switch: Option<SwitchArm>,
+    /// A re-anchor behind the input at a switch whose overlap partner has
+    /// yet to be handed back ([`Self::partner_pending_from`]): the earliest
+    /// stamp the partner can carry (90 kHz), and whether a call since the
+    /// re-anchor's own has handed anything back.
+    partner_wait: Option<(u64, bool)>,
+    /// The stamp of the last frame handed back, which a re-anchor's partner
+    /// steps back behind.
+    last_out: Option<u64>,
     /// Real audio held back for sitting behind the encoder's input
     /// (`Placement::Skip`), 90 kHz — internal, for the tests.
     pub(super) skipped_90k: u64,
+}
+
+/// An input switch the re-encoder has been told of
+/// ([`AudioReencoder::note_switch`]): where the segmenter can trim at the
+/// new audio's overlap partner, which the new audio is re-anchored on only
+/// where its partner lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SwitchArm {
+    /// The newest audio the track had buffered when the switch came (90
+    /// kHz): it trims no more than a second behind that
+    /// (`timeline::OWN_WINDOW_90K`, `buffer_audio_frames`).
+    track_at_90k: u64,
+    /// Where the track's published audio ends (90 kHz), if any has been: a
+    /// cut before it is refused (`AudioSegmenter::trim_from`).
+    published_end_90k: Option<u64>,
 }
 
 /// The junction of a rebuild for another source rate: the retired
@@ -256,6 +280,8 @@ impl AudioReencoder {
             retired: Vec::new(),
             splice: None,
             switch: None,
+            partner_wait: None,
+            last_out: None,
             skipped_90k: 0,
         })
     }
@@ -390,6 +416,7 @@ impl AudioReencoder {
         // went out ahead of the retired encoder's run-out, priming and all.
         let mut out = Vec::new();
         self.splice_fresh(fresh, &mut out);
+        self.handed_out(&out);
         Ok(out)
     }
 
@@ -404,10 +431,97 @@ impl AudioReencoder {
     /// timeline out past the old tail and the new audio follows at its own
     /// stamps, its first frame's overlap partner one frame before it; the
     /// segmenter then trims the run-out from the partner on
-    /// (`buffer_audio_frames`). Settled by any placement other than a plain
-    /// submit, or once a plain one is a second past where the input was.
-    pub(crate) fn note_switch(&mut self) {
-        self.switch = self.input_position();
+    /// (`buffer_audio_frames`).
+    ///
+    /// Only as far back as that trim reaches (`switch_reach`): within the
+    /// second the segmenter trims in, and not into audio already published
+    /// (`published_end_90k`, kept up to date by [`Self::note_published`]).
+    /// A partner landing outside it is dropped, and the new audio after it
+    /// decodes garbled, where a frame held back and placed at the input — as
+    /// before the switch rule — loses the same audio and decodes whole; so
+    /// such a frame is held back still, the switch left unsettled for the
+    /// frames after it. Settled by a re-anchor or a gap filled, and by the
+    /// caller when its own arm ends ([`Self::settle_switch`]): the two are
+    /// one arm. Armed alone, the re-encoder re-anchored behind silence laid
+    /// past the segmenter's second, which then dropped the partner as an
+    /// overlap.
+    pub(crate) fn note_switch(&mut self, track_at_90k: u64, published_end_90k: Option<u64>) {
+        self.switch = self.input_position().map(|_| SwitchArm { track_at_90k, published_end_90k });
+    }
+
+    /// The caller's arm for the switch has ended ([`Self::note_switch`]):
+    /// a source behind the input is held back again.
+    pub(crate) fn settle_switch(&mut self) {
+        self.switch = None;
+    }
+
+    /// The track has handed out audio for a fragment, up to `end_90k`: while
+    /// a switch is unsettled, the new audio is re-anchored on only where its
+    /// overlap partner lands at or past that ([`Self::note_switch`]).
+    pub(crate) fn note_published(&mut self, end_90k: Option<u64>) {
+        if let Some(arm) = self.switch.as_mut() {
+            arm.published_end_90k = end_90k;
+        }
+    }
+
+    /// After a re-anchor behind the input at a switch, until the new audio's
+    /// overlap partner has been handed back: the earliest stamp it can carry
+    /// (90 kHz, 33 bits). The run-out the re-anchor handed back runs the old
+    /// timeline on past the partner, and the segmenter trims it when the
+    /// partner arrives — one source frame later or two, the encoder's delay
+    /// line, in another call. A fragment taken in between must leave the
+    /// audio from here unpublished, or the trim is refused and the partner
+    /// dropped (`take_fragment_audio`).
+    pub(crate) fn partner_pending_from(&self) -> Option<u64> {
+        self.partner_wait.map(|(from, _)| from)
+    }
+
+    /// How far before the new audio's first frame its overlap partner can be
+    /// stamped (90 kHz): one frame of what the encoder emits, and up to the
+    /// slack more for the delay a rate stage takes off the stamps.
+    fn partner_lead_90k(&self) -> u64 {
+        let rate = self
+            .encoder
+            .as_ref()
+            .map(|e| e.params().target_sample_rate)
+            .or(self.target_sample_rate)
+            .unwrap_or(48_000);
+        aac_frame_90k(self.target_codec, rate) + SOURCE_PTS_SLACK_TICKS
+    }
+
+    /// How far behind the input a source may be re-anchored on at a switch
+    /// (90 kHz) for its partner to land where the segmenter trims: no more
+    /// than a second behind the audio it had buffered when the switch came,
+    /// and not before the end of what it has published. Silence laid since
+    /// the switch moves the input on and not that: measured from the input,
+    /// a re-anchor reached back to wherever the input had got to, the
+    /// segmenter dropping a partner past its second as an overlap.
+    fn switch_reach(&self, arm: SwitchArm) -> u64 {
+        use super::timeline::{OWN_WINDOW_90K, circ};
+        let Some(at) = self.input_position() else {
+            return 0;
+        };
+        let window_from = arm.track_at_90k.wrapping_sub(OWN_WINDOW_90K.unsigned_abs()) & ((1 << 33) - 1);
+        let from = arm.published_end_90k.filter(|&end| circ(end, window_from) > 0).unwrap_or(window_from);
+        u64::try_from(circ(at, from)).unwrap_or(0).saturating_sub(self.partner_lead_90k())
+    }
+
+    /// Note the frames about to be handed back: the stamp of the last, and
+    /// whether a re-anchor's partner is out ([`Self::partner_pending_from`])
+    /// — the first frame stepping back behind the one before it, the run-out
+    /// having run the old timeline past it; or, in any call after the
+    /// re-anchor's own, anything at all, the run-out having gone out with
+    /// the re-anchor, so the wait never outlives the next frames.
+    fn handed_out(&mut self, out: &[(Vec<u8>, u64)]) {
+        for &(_, pts) in out {
+            if self.last_out.is_some_and(|last| super::timeline::circ(pts, last) <= 0) {
+                self.partner_wait = None;
+            }
+            self.last_out = Some(pts);
+        }
+        if let Some((from, later)) = self.partner_wait {
+            self.partner_wait = if later && !out.is_empty() { None } else { Some((from, true)) };
+        }
     }
 
     /// What to do with a real submit at `pts`, given where the encoder's
@@ -416,24 +530,32 @@ impl AudioReencoder {
     /// A source behind the input comes back `Skip`: going backwards would
     /// stamp it before the silence already handed to the segmenter — a
     /// zero-duration sample, and a fragment presented late. Just after an
-    /// input switch it is re-anchored on instead ([`Self::note_switch`]).
+    /// input switch it is re-anchored on instead, as far back as the
+    /// segmenter can trim ([`Self::note_switch`]).
     fn place_source(&mut self, pts: u64, out: &mut Vec<(Vec<u8>, u64)>) -> Placement {
         let fill_gaps = self.silence.is_some();
         let placement = match self.switch {
-            Some(at) => {
-                let placement = self.input.place_after_switch(pts, fill_gaps);
-                if placement != (Placement::Submit { reanchor: false })
-                    || super::timeline::circ(pts, at) >= super::timeline::OWN_WINDOW_90K
-                {
+            Some(arm) => {
+                let reach = self.switch_reach(arm);
+                let behind = self.input.passed(pts);
+                let placement = self.input.place_after_switch(pts, fill_gaps, reach);
+                if matches!(placement, Placement::Submit { reanchor: true } | Placement::FillThenSubmit { .. }) {
                     self.switch = None;
                 }
-                // Behind the run-out of an encoder just rebuilt for the new
-                // source's rate: the new audio wins at that junction too.
-                if placement == (Placement::Submit { reanchor: true })
-                    && self.input.passed(pts)
-                    && let Some(s) = self.splice.as_mut().filter(|s| s.content_from.is_none())
-                {
-                    s.behind = true;
+                if behind && placement == (Placement::Submit { reanchor: true }) {
+                    // The segmenter waits for the partner only where it can
+                    // trim there: past the reach (the encoder's own cap, 4 s
+                    // behind) it drops it as an overlap whatever is held.
+                    if self.input.position().is_some_and(|at| at - pts <= reach) {
+                        let from = pts.wrapping_sub(self.partner_lead_90k()) & ((1 << 33) - 1);
+                        self.partner_wait = Some((from, false));
+                    }
+                    // Behind the run-out of an encoder just rebuilt for the
+                    // new source's rate: the new audio wins at that junction
+                    // too.
+                    if let Some(s) = self.splice.as_mut().filter(|s| s.content_from.is_none()) {
+                        s.behind = true;
+                    }
                 }
                 placement
             }
@@ -590,15 +712,11 @@ impl AudioReencoder {
             let before = tail.last().map(|&(_, pts)| pts);
             self.retired.extend(tail);
             if last.is_some() {
-                let frame_samples: u64 = match self.target_codec {
-                    AudioCodec::HeAacV1 | AudioCodec::HeAacV2 => 2_048,
-                    _ => 1_024,
-                };
                 self.splice = Some(Splice {
                     last,
                     before,
                     content_from: None,
-                    frame_90k: frame_samples * 90_000 / u64::from(target_sample_rate.max(1)),
+                    frame_90k: aac_frame_90k(self.target_codec, target_sample_rate),
                     partner: None,
                     behind: false,
                 });
@@ -693,6 +811,7 @@ impl AudioReencoder {
         let n = planar.first().map_or(0, |c| c.len() as u64);
         if self.place_source(pts, &mut out) == Placement::Skip {
             self.skipped_90k += n * 90_000 / u64::from(self.input.rate().max(1));
+            self.handed_out(&out);
             return Ok(out);
         }
         let planar: std::borrow::Cow<'_, [Vec<f32>]> = match self.layout.as_mut() {
@@ -714,6 +833,7 @@ impl AudioReencoder {
             self.input.refused();
         }
         self.collect_encoded(&mut out);
+        self.handed_out(&out);
         Ok(out)
     }
 
@@ -828,6 +948,16 @@ impl AudioReencoder {
         self.ensure_encoder_for(source_sr, source_ch, pts)?;
         self.submit_real(planar, pts)
     }
+}
+
+/// One frame of what an AAC encoder of `codec` emits at `rate` (90 kHz):
+/// 1024 samples, 2048 for HE-AAC (its SBR-doubled frame).
+fn aac_frame_90k(codec: AudioCodec, rate: u32) -> u64 {
+    let samples: u64 = match codec {
+        AudioCodec::HeAacV1 | AudioCodec::HeAacV2 => 2_048,
+        _ => 1_024,
+    };
+    samples * 90_000 / u64::from(rate.max(1))
 }
 
 /// Note where a rebuilt encoder's input starts, at its first submit
@@ -1776,8 +1906,8 @@ mod reencoder_tests {
         let last = before.last().expect("frames out").1;
         let input_end = P0 + 47 * FRAME;
         assert_eq!(r.input_position(), Some(input_end));
-        r.note_switch();
-        assert_eq!(r.switch, Some(input_end));
+        r.note_switch(last, None);
+        assert_eq!(r.switch, Some(SwitchArm { track_at_90k: last, published_end_90k: None }));
 
         // The new source 300 ms behind the input.
         let head = input_end - 27_000;
@@ -1787,8 +1917,12 @@ mod reencoder_tests {
             assert_eq!(*pts, last + (k as u64 + 1) * FRAME, "run-out frame {k} on the old timeline");
         }
         assert_eq!(r.switch, None, "settled by the re-anchor");
+        // Until the partner is out the track keeps its audio from a frame and
+        // the slack before the head unpublished.
+        assert_eq!(r.partner_pending_from(), Some(head - FRAME - SOURCE_PTS_SLACK_TICKS));
         let partner = r.encode_planar(&pcm, head + FRAME, 48_000, 2).unwrap();
         assert_eq!(partner.iter().map(|f| f.1).collect::<Vec<_>>(), [head - FRAME], "the partner");
+        assert_eq!(r.partner_pending_from(), None, "the partner out");
         let content = r.encode_planar(&pcm, head + 2 * FRAME, 48_000, 2).unwrap();
         assert_eq!(content.iter().map(|f| f.1).collect::<Vec<_>>(), [head], "the new audio at its own time");
         assert_eq!(r.skipped_90k, 0);
@@ -1812,11 +1946,108 @@ mod reencoder_tests {
         let mut r = AudioReencoder::new(&ae("aac_lc", false), None, &cancel, "o9", "f9").expect("fdk-aac");
         let before = second(&mut r);
         let last = before.last().unwrap().1;
-        r.note_switch();
+        r.note_switch(last, None);
         let near = r.encode_planar(&pcm, input_end - 900, 48_000, 2).unwrap();
         assert_eq!(near.iter().map(|f| f.1).collect::<Vec<_>>(), [last + FRAME], "contiguous");
         assert_eq!(r.input_position(), Some(input_end + FRAME));
-        assert_eq!(r.switch, Some(input_end), "still unsettled");
+        assert!(r.switch.is_some(), "still unsettled");
+        assert_eq!(r.partner_pending_from(), None);
+    }
+
+    /// The re-anchor at a switch reaches back only as far as the segmenter
+    /// can trim at the new audio's overlap partner: the partner no more than
+    /// a second behind the audio the track had buffered when the switch came,
+    /// and at or past the end of what it has published. Further back the
+    /// frame is held back as with no switch — a partner landing outside the
+    /// trim was dropped, the new audio after it decoding garbled — and the
+    /// switch stays unsettled, so the first frame within reach is
+    /// re-anchored on. Settled by the caller, the re-encoder holds back as
+    /// before.
+    #[test]
+    #[cfg(feature = "fdk-aac")]
+    fn a_switch_reanchors_only_as_far_back_as_the_track_can_trim() {
+        const P0: u64 = 900_000;
+        const FRAME: u64 = 1_920;
+        let pcm = vec![vec![0.1f32; 1024]; 2];
+        let input_end = P0 + 120 * FRAME;
+        let lead = FRAME + SOURCE_PTS_SLACK_TICKS;
+        let cancel = CancellationToken::new();
+        // A re-encoder a little over 2.5 s in, and the last frame it handed
+        // back: what the track has buffered.
+        let primed = |name: &str| {
+            let mut r = AudioReencoder::new(&ae("aac_lc", false), None, &cancel, name, "f").expect("fdk-aac");
+            let mut last = 0;
+            for k in 0..120u64 {
+                if let Some(f) = r.encode_planar(&pcm, P0 + k * FRAME, 48_000, 2).unwrap().last() {
+                    last = f.1;
+                }
+            }
+            assert_eq!(r.input_position(), Some(input_end));
+            (r, last)
+        };
+
+        // Beyond the second: held back, unsettled; the first frame within it
+        // re-anchored on.
+        let (mut r, last) = primed("o1");
+        r.note_switch(last, None);
+        assert!(r.encode_planar(&pcm, last - 135_000, 48_000, 2).unwrap().is_empty(), "1.5 s back held");
+        assert!(r.switch.is_some() && r.partner_pending_from().is_none());
+        assert_eq!(r.skipped_90k, FRAME);
+        let edge = last - 90_000 + lead;
+        assert!(r.encode_planar(&pcm, edge - 1, 48_000, 2).unwrap().is_empty(), "a tick past the reach held");
+        assert!(!r.encode_planar(&pcm, edge, 48_000, 2).unwrap().is_empty(), "at the reach: the run-out");
+        assert_eq!(r.switch, None);
+        assert_eq!(r.partner_pending_from(), Some(last - 90_000), "the partner within the second");
+
+        // Silence laid since the switch moves the input on, not the reach,
+        // which is the track's: armed 0.9 s of input ago, a frame 1.1 s
+        // behind what was buffered then is held back, and one 0.5 s behind
+        // it — 1.4 s behind the input — re-anchored on.
+        let (mut r, last) = primed("o2");
+        let then = last - 81_000;
+        r.note_switch(then, None);
+        assert!(r.encode_planar(&pcm, then - 99_000, 48_000, 2).unwrap().is_empty(), "1.1 s behind: held");
+        assert!(r.switch.is_some());
+        assert!(!r.encode_planar(&pcm, then - 45_000, 48_000, 2).unwrap().is_empty(), "0.5 s behind: run out");
+        assert_eq!(r.partner_pending_from(), Some(then - 45_000 - lead));
+
+        // Into what is published: held back until the partner clears it.
+        let end = input_end - 18_000;
+        let (mut r, last) = primed("o3");
+        r.note_switch(last, Some(end));
+        let head = input_end - 27_000;
+        let mut k = 0;
+        while r.encode_planar(&pcm, head + k * FRAME, 48_000, 2).unwrap().is_empty() {
+            assert!(head + k * FRAME < end + lead, "frame {k} held though its partner clears the end");
+            k += 1;
+        }
+        assert!(head + k * FRAME >= end + lead, "frame {k} re-anchored on with its partner before the end");
+        assert_eq!(k, 7);
+        assert_eq!(r.switch, None);
+        let at = head + k * FRAME;
+        let partner = r.encode_planar(&pcm, at + FRAME, 48_000, 2).unwrap();
+        assert_eq!(partner.iter().map(|f| f.1).collect::<Vec<_>>(), [at - FRAME]);
+        assert!(at - FRAME >= end, "the partner at or past the published end");
+
+        // Past the encoder's own cap, 4 s behind, it re-anchors as it always
+        // did, switch or none; no partner is waited for, the segmenter
+        // dropping it as an overlap.
+        let (mut r, last) = primed("o5");
+        r.note_switch(last, None);
+        assert!(!r.encode_planar(&pcm, input_end - 5 * 90_000, 48_000, 2).unwrap().is_empty(), "re-anchored");
+        assert_eq!(r.switch, None);
+        assert_eq!(r.partner_pending_from(), None);
+
+        // A later fragment moves the end on; settled, the frame is held back.
+        let (mut r, last) = primed("o4");
+        r.note_switch(last, None);
+        r.note_published(Some(input_end - 4_000));
+        assert!(r.encode_planar(&pcm, head, 48_000, 2).unwrap().is_empty(), "behind the new end: held");
+        assert!(r.switch.is_some());
+        r.settle_switch();
+        assert!(r.encode_planar(&pcm, input_end - 9_000, 48_000, 2).unwrap().is_empty(), "settled: held");
+        assert_eq!(r.switch, None);
+        assert_eq!(r.partner_pending_from(), None);
     }
 
     /// The eager silent-fallback encoder is built at the declared rate before

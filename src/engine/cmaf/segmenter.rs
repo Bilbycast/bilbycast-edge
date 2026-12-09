@@ -753,6 +753,28 @@ impl AudioSegmenter {
         AAC_FRAME_SAMPLES * 90_000 / u64::from(self.track.sample_rate.max(1))
     }
 
+    /// Where the audio handed out for a fragment ends, as a source 90 kHz
+    /// value (33 bits): the first at which [`Self::trim_from`] cuts, rather
+    /// than refusing. `None` until a fragment has been taken.
+    pub fn published_end_90k(&self) -> Option<u64> {
+        let end = self.published_end?;
+        let rate = u64::from(self.track.sample_rate.max(1));
+        Some((end * 90_000).div_ceil(rate) & ((1u64 << 33) - 1))
+    }
+
+    /// The decode time (track ticks) a fragment taken now must stop short of
+    /// for a later cut at `pts90k` (a source 90 kHz value at or behind the
+    /// last one pushed) to remove nothing published: that of the pending
+    /// frame the cut falls in — whose stated duration the cut shortens — or
+    /// the cut itself when no pending frame starts at or before it. `None`
+    /// for a value ahead of the last one pushed, past which nothing pending
+    /// lies.
+    pub fn hold_from(&self, pts90k: u64) -> Option<u64> {
+        let at = self.pts_unwrap.peek_back(pts90k)?;
+        let cut = at * u64::from(self.track.sample_rate.max(1)) / 90_000;
+        Some(self.samples.iter().map(|f| f.dts_ts).take_while(|&dts| dts <= cut).last().unwrap_or(cut))
+    }
+
     /// Remove the buffered audio from `pts90k` (a source 90 kHz value at or
     /// behind the last one pushed, by less than half a lap) on, so a frame
     /// there goes in next: the new source's audio at an input switch,
@@ -1741,6 +1763,49 @@ mod tests {
         s.push(&[0xAA; 4], 5 * 1920);
         let (_, base, out) = s.take_pending_samples(u64::MAX / 2).expect("a fragment");
         assert_eq!((base, out.len()), (5_120, 1), "joined at the published end");
+    }
+
+    /// The published end in source 90 kHz is the first cut `trim_from`
+    /// takes; and a fragment taken short of `hold_from` leaves a later cut
+    /// there removing nothing published — it stops at the start of the
+    /// pending frame the cut falls in, or at the cut when it falls before
+    /// every pending frame.
+    #[test]
+    fn hold_from_keeps_a_later_cut_out_of_what_is_published() {
+        let fresh = || {
+            let mut s = AudioSegmenter::new(AudioTrack::aac(vec![0x11, 0x90], 48_000, 2, 128_000), 2.0);
+            for i in 0..10u64 {
+                s.push(&[0xFF; 4], 90_000 + i * 1920);
+            }
+            s
+        };
+        let mut s = fresh();
+        assert_eq!(s.published_end_90k(), None);
+        assert_eq!(s.hold_from(90_000 + 10 * 1920), None, "ahead of the last pushed");
+        // A cut inside frame 6: a fragment stops at its start.
+        let cut = 90_000 + 6 * 1920 + 700;
+        let hold = s.hold_from(cut).expect("behind the last pushed");
+        assert_eq!(hold, (90_000 + 6 * 1920) * 48_000 / 90_000);
+        let (_, _, out) = s.take_pending_samples(hold).expect("a fragment");
+        assert_eq!(out.len(), 6);
+        assert_eq!(s.published_end_90k(), Some(90_000 + 6 * 1920));
+        assert!(matches!(s.trim_from(cut), Trim::Trimmed { .. }), "the cut removes nothing published");
+        assert_eq!(s.trim_from(90_000 + 6 * 1920 - 1), Trim::BehindPublished);
+
+        // On a frame's own start; and before every pending frame.
+        let mut s = fresh();
+        assert_eq!(s.hold_from(90_000 + 3 * 1920), Some((90_000 + 3 * 1920) * 48_000 / 90_000));
+        s.take_pending_samples((90_000 + 4 * 1920) * 48_000 / 90_000).unwrap();
+        assert_eq!(s.hold_from(90_000 + 2 * 1920 + 5), Some((90_000 + 2 * 1920 + 5) * 48_000 / 90_000));
+
+        // The published end rounds up, and wraps with the source's 33 bits.
+        let mut s = AudioSegmenter::new(AudioTrack::aac(vec![0x12, 0x10], 44_100, 2, 128_000), 2.0);
+        s.push(&[0xFF; 4], (1 << 33) - 1_000);
+        s.push(&[0xFF; 4], 1_090);
+        s.take_pending_samples(u64::MAX / 2).unwrap();
+        let end = s.published_end.unwrap();
+        assert_eq!(s.published_end_90k(), Some((end * 90_000).div_ceil(44_100) & ((1 << 33) - 1)));
+        assert!(s.published_end_90k().unwrap() < 4_000, "past the wrap");
     }
 
     /// A cut back across the 33-bit wrap lands a lap down, and the frames

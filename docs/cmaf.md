@@ -575,10 +575,14 @@ the rule, and the new source's audio wins over the old one's tail:
   its picture.
 - **Audio already published is not withdrawn.** The trim reaches back only
   as far as the end of the audio already handed out for a fragment. A new
-  frame behind that is dropped, and the first at or past it joins there —
-  a step forward of less than a frame, which no player reads as a
-  discontinuity. So a switch just after a segment closed loses the part of
-  the new source's head that overlaps the published audio, no more.
+  frame behind that is dropped, and the first that can follow joins: the
+  first at or past the end where old audio is still pending, a step forward
+  of less than a frame; where none is, the first past the last frame
+  published, which can start up to a frame before that frame's stated end —
+  an overlap of under a frame, as any frame after a fragment can make. No
+  player reads either as a discontinuity. So a switch just after a segment
+  closed loses the part of the new source's head that overlaps the
+  published audio, no more.
 - **`audio_encode`.** The re-encoder is told of the switch
   (`AudioReencoder::note_switch`) and re-anchors on new audio behind its
   input instead of holding it back
@@ -589,6 +593,18 @@ the rule, and the new source's audio wins over the old one's tail:
   audio at its own stamps; the trim above then removes the run-out from the
   partner on, so the new source's first frame decodes whole at its own time.
   A source within the 22 ms slack is still placed at the input, contiguous.
+  It re-anchors only as far back as that trim reaches — the partner (a frame,
+  and up to the slack, before the new audio) no more than a second behind
+  where the audio was at the switch, and not before the end of what has been
+  published, as the arm and each fragment since tell it. New audio further
+  back is held back as it always was, and the first frame within reach
+  re-anchors: a partner landing outside the trim would be dropped and the
+  new source's first frame would decode garbled, where held back it decodes
+  whole. The re-encoder is told of the switch only when the rule arms (with
+  audio buffered) and settles with it. Between the re-anchor and the
+  partner — which comes a source frame or two later, the encoder's delay — a
+  fragment closing stops short of the frame the partner lands in, which the
+  next fragment carries, so the trim can still cut there.
   A switch that also changes the source rate rebuilds the encoder (`encode::Splice`),
   and that junction gives way the same way: the retired encoder's run-out
   goes out whole and the new encoder's partner at its own stamp, where the
@@ -596,9 +612,12 @@ the rule, and the new source's audio wins over the old one's tail:
   the partner among them.
 - **Only a switch arms it.** Audio behind what is buffered with no
   discontinuity before it — a stray stamp, a loop's overlap — is dropped as
-  before. The rule settles once the new audio has landed, or after a second
-  of audio forward of where the audio was at the switch; a second switch
-  before then arms afresh.
+  before. The rule settles once the new audio has landed (trimmed in, or
+  joined past the published end), or after a second of audio forward of
+  where the audio was at the switch — judged as each batch of audio is
+  buffered, and not while a re-anchor's partner is still to come, since the
+  run-out ahead of it can be what crosses the second; a second switch before
+  then arms afresh.
 
 What a switch did is logged once, at Info, as it settles — how far behind
 the new audio landed, how much of the old source's unpublished audio it

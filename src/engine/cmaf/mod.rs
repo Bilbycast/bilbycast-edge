@@ -3019,6 +3019,7 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     };
     let mut shed_90k = 0u64;
     let mut ended = None;
+    let mut forward_past = false;
     for (data, pts) in frames {
         // Audio at or before what is already buffered — a source coming
         // back over audio it sent from an excursion (`timeline`) — would
@@ -3030,10 +3031,14 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             // (`arm_audio_switch`): its audio replaces the old source's from
             // where it lands, as far as the old one's is still unpublished.
             // Only so far behind where the audio was when the switch came as
-            // the timeline keeps on one offset (`timeline::OWN_WINDOW_90K`);
-            // past that the timeline has opened a seam ahead of it. Measured
-            // from there, not from what is buffered now, which a re-encoder's
-            // run-out has moved on past the old tail.
+            // the timeline keeps on one offset (`timeline::OWN_WINDOW_90K`).
+            // The timeline measures that from its newest audio, which is at
+            // or past there — old-source frames the demuxer hands on after
+            // the discontinuity only move it on — so nothing it keeps on the
+            // offset falls outside this; what does is a source's return from
+            // an excursion. Measured from there, not from what is buffered
+            // now, which a re-encoder's run-out has moved on past the old
+            // tail.
             let Some(arm) = state
                 .audio_switch
                 .as_mut()
@@ -3060,22 +3065,37 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
                     landed = true;
                 }
             }
+        } else if state.audio_switch.is_some_and(|a| a.dropped_90k > 0) {
+            // The new source joining past the last frame published, with
+            // nothing pending to trim: its frames behind that dropped, it
+            // has landed here.
+            landed = true;
         }
         state.last_audio_buffered_90k = Some(pts);
         if let Some(dropped) = seg.push(&data, pts) {
             shed_90k += dropped.duration_90k;
         }
-        // The switch is settled once its new audio has landed, or after a
-        // second of audio forward of where the audio was when it came:
-        // nothing behind that is this switch's, and a later stray stamp is
-        // dropped as above.
-        if landed
-            || state
-                .audio_switch
-                .is_some_and(|a| timeline::circ(pts, a.at_90k) >= timeline::OWN_WINDOW_90K)
-        {
+        if landed {
             ended = state.audio_switch.take();
+        } else if state
+            .audio_switch
+            .is_some_and(|a| timeline::circ(pts, a.at_90k) >= timeline::OWN_WINDOW_90K)
+        {
+            forward_past = true;
         }
+    }
+    // The switch is settled once its new audio has landed, or after a second
+    // of audio forward of where the audio was when it came: nothing behind
+    // that is this switch's, and a later stray stamp is dropped as above. Not
+    // within a batch, nor while a re-encoder's re-anchor at the switch has
+    // yet to hand back its overlap partner: the run-out it put out first can
+    // be what crosses the second — over silence laid since the switch — and
+    // settled there the partner, behind it, was dropped as an overlap.
+    if forward_past
+        && ended.is_none()
+        && state.audio_reencoder.as_ref().is_none_or(|r| r.partner_pending_from().is_none())
+    {
+        ended = state.audio_switch.take();
     }
     if let Some(arm) = ended {
         end_audio_switch(state, arm, &config.id);
@@ -3103,9 +3123,12 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
 /// played on. Armed, the first new frame that lands behind trims the old
 /// source's unpublished audio from it on ([`AudioSegmenter::trim_from`]) and
 /// goes in at its own place; the re-encoder re-anchors on it rather than
-/// holding it back (`AudioReencoder::note_switch`). Nothing else arms it, so
-/// a stray stamp or a loop's overlap is still dropped. A second switch
-/// before the first settles re-arms from what is buffered then.
+/// holding it back (`AudioReencoder::note_switch`) — armed with this arm and
+/// settled with it ([`end_audio_switch`]), never alone: with nothing
+/// buffered there is nothing to trim, and a re-anchor behind would have its
+/// overlap partner dropped. Nothing else arms it, so a stray stamp or a
+/// loop's overlap is still dropped. A second switch before the first
+/// settles re-arms from what is buffered then.
 fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
     if let Some(arm) = state.audio_switch.take() {
         end_audio_switch(state, arm, output_id);
@@ -3116,14 +3139,18 @@ fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
         trimmed_90k: 0,
         dropped_90k: 0,
     });
-    if let Some(reenc) = state.audio_reencoder.as_mut() {
-        reenc.note_switch();
+    if let (Some(arm), Some(reenc)) = (state.audio_switch, state.audio_reencoder.as_mut()) {
+        reenc.note_switch(arm.at_90k, state.audio_seg.as_ref().and_then(AudioSegmenter::published_end_90k));
     }
 }
 
-/// A switch the audio has settled after: say what it did — once a switch
-/// whose new audio landed behind, at most every [`AUDIO_SWITCH_LOG_EVERY`].
+/// A switch the audio has settled after: the re-encoder's arm ends with it
+/// ([`arm_audio_switch`]); then say what it did — once a switch whose new
+/// audio landed behind, at most every [`AUDIO_SWITCH_LOG_EVERY`].
 fn end_audio_switch(state: &mut CmafState, arm: AudioSwitchArm, output_id: &str) {
+    if let Some(reenc) = state.audio_reencoder.as_mut() {
+        reenc.settle_switch();
+    }
     let Some(behind) = arm.behind_90k else {
         return;
     };
@@ -3369,7 +3396,7 @@ fn build_muxed_segment_for_seq(
 ) -> Option<(Vec<u8>, SegmentKind, u64)> {
     let (v_seq, v_base, v_samples) = video_samples?;
     let (v_seq, v_base) = (*v_seq, *v_base);
-    let a_seg = state.audio_seg.as_mut()?;
+    let a_seg = state.audio_seg.as_ref()?;
 
     // Convert video segment boundary DTS (90 kHz) into the audio
     // track's timescale.
@@ -3377,7 +3404,7 @@ fn build_muxed_segment_for_seq(
     let boundary_audio_ts = boundary_video_dts * a_seg.track.sample_rate as u64 / 90_000;
 
     // Take whatever audio is buffered for this segment's span.
-    let (_a_seq, a_base, a_samples) = a_seg.take_pending_samples(boundary_audio_ts)?;
+    let (_a_seq, a_base, a_samples) = take_fragment_audio(state, boundary_audio_ts)?;
     if a_samples.is_empty() {
         return None;
     }
@@ -3398,6 +3425,31 @@ fn build_muxed_segment_for_seq(
         &a_samples,
     );
     Some((bytes, SegmentKind::Muxed, seg.duration_90k))
+}
+
+/// Take the audio buffered for a muxed fragment ending at `boundary_ts`
+/// (the audio track's ticks) — short of the frame a re-encoder's overlap
+/// partner will land in, while a re-anchor at an input switch has yet to
+/// hand it back (`AudioReencoder::partner_pending_from`). The run-out that
+/// re-anchor handed back runs the old timeline on past the partner, which
+/// comes one source frame later or two, in another call; a fragment taken
+/// in between published the audio the partner was to trim, the trim was
+/// refused and the partner dropped, and the new audio after it decoded
+/// garbled. Then tell the re-encoder where the published audio ends, which
+/// an unsettled switch re-anchors no further back than.
+fn take_fragment_audio(state: &mut CmafState, boundary_ts: u64) -> Option<(u64, u64, Vec<Sample>)> {
+    let seg = state.audio_seg.as_mut()?;
+    let boundary = state
+        .audio_reencoder
+        .as_ref()
+        .and_then(AudioReencoder::partner_pending_from)
+        .and_then(|from| seg.hold_from(from))
+        .map_or(boundary_ts, |hold| hold.min(boundary_ts));
+    let taken = seg.take_pending_samples(boundary);
+    if let Some(reenc) = state.audio_reencoder.as_mut() {
+        reenc.note_published(seg.published_end_90k());
+    }
+    taken
 }
 
 /// Build the video track from parameter sets carried in an encoded frame.

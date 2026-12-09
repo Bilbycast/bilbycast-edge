@@ -288,7 +288,11 @@ fn raw_au(adts: &[u8]) -> &[u8] {
 /// sample's decode time (track ticks), duration and body.
 fn buffered(state: &mut CmafState) -> Vec<(u64, u64, Vec<u8>)> {
     let seg = state.audio_seg.as_mut().expect("an audio track");
-    let (_, base, samples) = seg.take_pending_samples(u64::MAX).expect("samples");
+    rows(seg.take_pending_samples(u64::MAX).expect("samples"))
+}
+
+/// A fragment's audio as [`buffered`] gives it.
+fn rows((_, base, samples): (u64, u64, Vec<Sample>)) -> Vec<(u64, u64, Vec<u8>)> {
     let mut at = base;
     samples
         .into_iter()
@@ -575,4 +579,274 @@ fn a_rate_change_at_a_switch_keeps_the_new_partner() {
     let window = &left[from..from + 4_800];
     let (at_300, at_1k) = (tone_power(window, 300.0, 48_000), tone_power(window, 1_000.0, 48_000));
     assert!(at_300 > 100.0 * at_1k, "300 Hz {at_300:.0}, 1 kHz {at_1k:.0}: the old source still playing");
+}
+
+// ── The re-encoder's re-anchor at a switch, as the segmenter can take it ──
+
+/// One frame of steady PCM through the output's re-encoder at `pts`, as
+/// `handle_other_audio_frame` hands a decoded source on, and what comes
+/// back to the track; the stamps handed back.
+#[cfg(feature = "fdk-aac")]
+fn reencode(state: &mut CmafState, cfg: &CmafOutputConfig, pts: u64) -> Vec<u64> {
+    let pcm = vec![vec![0.1f32; 1024]; 2];
+    let reenc = state.audio_reencoder.as_mut().expect("a re-encoder");
+    let out = reenc.encode_planar(&pcm, pts, 48_000, 2).expect("encodes");
+    let stamps = out.iter().map(|f| f.1).collect();
+    buffer_audio_frames(state, cfg, out);
+    stamps
+}
+
+/// A re-encoding output that has taken `a` and been told of a switch: the
+/// state and where its audio was when the switch came.
+#[cfg(feature = "fdk-aac")]
+fn reencoded_switch(cfg: &CmafOutputConfig, a: &[(u64, &[u8])]) -> (CmafState, u64) {
+    use crate::engine::ts_test_fixtures::aac_program_ts_timed;
+    let mut state = new_state(cfg);
+    let (events, _rx) = crate::manager::events::event_channel();
+    let mut demux = TsDemuxer::new(None);
+    feed(&mut state, &mut demux, &aac_program_ts_timed(a), cfg, &events, &mut Vec::new());
+    arm_audio_switch(&mut state, &cfg.id);
+    let at = state.audio_switch.expect("armed: audio is buffered").at_90k;
+    (state, at)
+}
+
+/// The track's decode times step on, each sample's duration within a frame
+/// and no gap: `track` as a player reads it, from its first sample.
+fn assert_contiguous(track: &[(u64, u64, Vec<u8>)]) {
+    for (i, w) in track.windows(2).enumerate() {
+        assert_eq!(w[0].0 + w[0].1, w[1].0, "sample {i} runs to the next");
+    }
+    assert!(track.iter().all(|t| t.1 > 0 && t.1 <= FRAME_TS), "every duration within a frame");
+}
+
+/// The new audio's first content frame at `content` (90 kHz) and its
+/// overlap partner a frame before it, both in `track`, one after the other.
+fn assert_partnered(track: &[(u64, u64, Vec<u8>)], content: u64) {
+    let i = track.iter().position(|t| t.0 == ts_of(content)).expect("the new audio's first frame");
+    assert_eq!(track[i - 1].0, ts_of(content - FRAME_90K), "its partner a frame before it");
+}
+
+/// edge#212 item 2, review round 1: a switch whose silent-fallback silence
+/// runs a second on past where the audio was settles the segmenter's arm,
+/// and the re-encoder's with it — the two are one arm. Armed alone, the
+/// re-encoder re-anchored on the late new audio behind the silence, and the
+/// segmenter, settled, dropped the overlap partner and the first new frames
+/// as an overlap — the new audio joining on a frame without its partner,
+/// ~21 ms garbled. Now the late audio is held back until it catches up with
+/// the silence, exactly as with no switch.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_switch_settled_by_silence_holds_late_audio_back_as_before() {
+    use crate::engine::ts_test_fixtures::aac_program_ts_timed;
+    let mut runs = Vec::new();
+    for switched in [false, true] {
+        let cfg = config(Some(serde_json::json!({ "codec": "aac_lc", "silent_fallback": true })));
+        let mut state = new_state(&cfg);
+        let (events, _rx) = crate::manager::events::event_channel();
+        let mut demux = TsDemuxer::new(None);
+        feed(&mut state, &mut demux, &aac_program_ts_timed(&source_a(47)), &cfg, &events, &mut Vec::new());
+        if switched {
+            arm_audio_switch(&mut state, &cfg.id);
+            assert!(state.audio_switch.is_some());
+        }
+        let at = state.last_audio_buffered_90k.unwrap();
+        // The watchdog is wall-clock: nothing until its grace has elapsed.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let reenc = state.audio_reencoder.as_mut().unwrap();
+        let laid = reenc.encode_silence_if_needed(Some(at + 2 * 90_000)).unwrap();
+        assert!(!laid.is_empty(), "silence laid");
+        buffer_audio_frames(&mut state, &cfg, laid);
+        assert!(state.audio_switch.is_none(), "settled on a second of silence");
+        // The new audio 300 ms behind the end of the silence.
+        let head = state.last_audio_buffered_90k.unwrap() - 27_000;
+        assert!(head > at + 90_000);
+        for k in 0..30 {
+            reencode(&mut state, &cfg, head + k * FRAME_90K);
+        }
+        let skipped = state.audio_reencoder.as_ref().unwrap().skipped_90k;
+        let counts = state.audio_switch_counts;
+        let track: Vec<(u64, u64)> = buffered(&mut state).into_iter().map(|t| (t.0, t.1)).collect();
+        runs.push((skipped, counts, track));
+    }
+    assert!(runs[0].0 > 0, "held back until it caught up with the silence");
+    assert_eq!(runs[0].1, AudioSwitchCounts::default(), "nothing dropped");
+    assert_eq!(runs[1], runs[0], "placed as with no switch");
+}
+
+/// A re-anchor's run-out can be what carries the audio a second past where
+/// it was at the switch — here audio run on to just short of it, as
+/// silence laid while the new source's audio is late does. The arm is held
+/// until the re-anchor's overlap partner, a call later, has landed: settled
+/// on the run-out, the partner behind it was dropped as an overlap.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_reanchor_whose_run_out_crosses_the_second_still_lands_its_partner() {
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(60);
+    let (mut state, at) = reencoded_switch(&cfg, &a);
+    let mut next = a[59].0 + FRAME_90K;
+    while state.last_audio_buffered_90k.unwrap() + 2 * FRAME_90K < at + 90_000 {
+        reencode(&mut state, &cfg, next);
+        next += FRAME_90K;
+    }
+    assert!(state.audio_switch.is_some(), "not yet a second on");
+
+    // The new audio 300 ms behind where the audio was at the switch.
+    let head = at - 27_000;
+    let run_out = reencode(&mut state, &cfg, head);
+    assert!(run_out.iter().any(|&pts| pts >= at + 90_000), "the run-out crosses the second: {run_out:?}");
+    assert!(state.audio_switch.is_some(), "held for the partner");
+    assert_eq!(reencode(&mut state, &cfg, head + FRAME_90K), [head - FRAME_90K], "the partner");
+    assert!(state.audio_switch.is_none(), "settled: the new audio landed");
+    for k in 2..20 {
+        reencode(&mut state, &cfg, head + k * FRAME_90K);
+    }
+    let counts = state.audio_switch_counts;
+    assert_eq!((counts.switches, counts.dropped_90k, counts.overlap_dropped_90k), (1, 0, 0), "{counts:?}");
+    let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
+    let track = buffered(&mut state);
+    assert_contiguous(&track);
+    assert_partnered(&track, head);
+    let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
+    assert_decodes(&asc, &bodies, 2, 1_024);
+}
+
+/// A fragment taken between a re-anchor at a switch and its overlap
+/// partner — one source frame later or two, in another call, with a segment
+/// close possible in between — stops short of the frame the partner lands
+/// in. It published the run-out and the old audio the partner was to trim:
+/// the trim was refused, the partner dropped, the new audio joining on a
+/// frame without it, where holding the new audio back as before the switch
+/// rule loses no more and decodes whole.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_fragment_taken_before_the_partner_leaves_its_audio_unpublished() {
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(60);
+    let (mut state, _) = reencoded_switch(&cfg, &a);
+    let head = a[59].0 + FRAME_90K - 27_000;
+    assert!(!reencode(&mut state, &cfg, head).is_empty(), "the run-out");
+    assert!(state.audio_reencoder.as_ref().unwrap().partner_pending_from().is_some());
+
+    // A segment closes, its boundary past everything buffered.
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+    let published_end = published.last().map(|t| t.0 + t.1).unwrap();
+    assert!(published_end <= ts_of(head - FRAME_90K), "the audio from the partner on left unpublished");
+
+    assert_eq!(reencode(&mut state, &cfg, head + FRAME_90K), [head - FRAME_90K], "the partner");
+    assert!(state.audio_switch.is_none(), "landed");
+    assert_eq!(state.audio_reencoder.as_ref().unwrap().partner_pending_from(), None);
+    for k in 2..20 {
+        reencode(&mut state, &cfg, head + k * FRAME_90K);
+    }
+    let counts = state.audio_switch_counts;
+    assert_eq!((counts.switches, counts.dropped_90k, counts.overlap_dropped_90k), (1, 0, 0), "{counts:?}");
+    let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
+    let track: Vec<_> = published.into_iter().chain(buffered(&mut state)).collect();
+    assert_contiguous(&track);
+    assert_partnered(&track, head);
+    let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
+    assert_decodes(&asc, &bodies, 2, 1_024);
+}
+
+/// A segment closed just before the switch, or between it and the new
+/// audio's first frame, has published part of the old audio: the
+/// re-encoder re-anchors where the new audio's overlap partner lands at or
+/// past the published end — told of it when it arms, or by the fragment
+/// after — holding the frames behind that back as it always did. It
+/// re-anchored on the first, and the segmenter refused its partner and every
+/// new frame up to the published end, the first it took decoding without
+/// its partner.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
+    use crate::engine::ts_test_fixtures::aac_program_ts_timed;
+    for closed_before_the_switch in [true, false] {
+        let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+        let a = source_a(60);
+        let mut state = new_state(&cfg);
+        let (events, _rx) = crate::manager::events::event_channel();
+        let mut demux = TsDemuxer::new(None);
+        feed(&mut state, &mut demux, &aac_program_ts_timed(&a), &cfg, &events, &mut Vec::new());
+        let at = state.last_audio_buffered_90k.unwrap();
+        // A video segment closes 200 ms before the old audio's end.
+        let fragment =
+            |state: &mut CmafState| rows(take_fragment_audio(state, ts_of(at - 18_000)).expect("a fragment"));
+        let published = if closed_before_the_switch {
+            let published = fragment(&mut state);
+            arm_audio_switch(&mut state, &cfg.id);
+            published
+        } else {
+            arm_audio_switch(&mut state, &cfg.id);
+            fragment(&mut state)
+        };
+        let published_end = published.last().map(|t| t.0 + t.1).unwrap();
+        let end_90k = (published_end * 90_000).div_ceil(48_000);
+
+        let head = a[59].0 + FRAME_90K - 27_000;
+        for k in 0..30 {
+            reencode(&mut state, &cfg, head + k * FRAME_90K);
+        }
+        // The first frame whose partner, a frame and the slack before it,
+        // lands at or past the published end.
+        let lead = FRAME_90K + crate::engine::audio_encode::SOURCE_PTS_SLACK_TICKS;
+        let joined = (end_90k + lead - head).div_ceil(FRAME_90K);
+        assert!(joined > 0, "the head behind the published end");
+        let skipped = state.audio_reencoder.as_ref().unwrap().skipped_90k;
+        assert_eq!(skipped, joined * FRAME_90K, "held back (closed before: {closed_before_the_switch})");
+        let counts = state.audio_switch_counts;
+        assert_eq!((counts.switches, counts.dropped_90k, counts.overlap_dropped_90k), (1, 0, 0), "{counts:?}");
+        let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
+        let pending = buffered(&mut state);
+        assert_eq!(pending[0].0, published_end, "the next fragment carries on where the last ended");
+        let content = head + joined * FRAME_90K;
+        assert!(ts_of(content - FRAME_90K) >= published_end, "the partner past the published end");
+        let track: Vec<_> = published.into_iter().chain(pending).collect();
+        assert_contiguous(&track);
+        assert_partnered(&track, content);
+        let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
+        assert_decodes(&asc, &bodies, 2, 1_024);
+    }
+}
+
+/// A switch whose old audio was all published when it came: the new
+/// source's frames behind the last published are dropped, and the first
+/// past it joins — up to a frame before the published end, an overlap of
+/// under a frame, as any frame after a fragment can — and settles the
+/// switch there, where it stayed armed for a second more and a stray stamp
+/// in it would have trimmed.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_switch_with_nothing_pending_settles_where_the_new_audio_joins() {
+    use crate::engine::ts_test_fixtures::{aac_lc_adts, aac_program_ts_switch, split_adts};
+    let cfg = config(None);
+    let a = source_a(94);
+    let a_last = a[93].0;
+    let b_adts = aac_lc_adts(48_000, 2, 50);
+    let head = a_last - 27_000;
+    let b: Vec<(u64, &[u8])> =
+        split_adts(&b_adts).into_iter().enumerate().map(|(k, f)| (head + k as u64 * FRAME_90K, f)).collect();
+    let ts = aac_program_ts_switch(&a, &b);
+    let second_pat = ts.chunks(188).enumerate().filter(|(_, p)| p[1] & 0x1F == 0 && p[2] == 0).nth(1).unwrap().0;
+    let mut state = new_state(&cfg);
+    let (events, _rx) = crate::manager::events::event_channel();
+    let mut demux = TsDemuxer::new(None);
+    feed(&mut state, &mut demux, &ts[..second_pat * 188], &cfg, &events, &mut Vec::new());
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+    let published_end = published.last().map(|t| t.0 + t.1).unwrap();
+    assert_eq!(published_end, ts_of(a_last) + FRAME_TS);
+    feed(&mut state, &mut demux, &ts[second_pat * 188..], &cfg, &events, &mut Vec::new());
+
+    let joined = b.iter().position(|(pts, _)| *pts > a_last).unwrap();
+    assert_eq!(joined, 15);
+    assert_eq!(
+        state.audio_switch_counts,
+        AudioSwitchCounts { switches: 1, trimmed_90k: 0, dropped_90k: 15 * FRAME_90K, overlap_dropped_90k: 0 }
+    );
+    assert!(state.audio_switch.is_none(), "settled where the new audio joined");
+    let track = buffered(&mut state);
+    assert_eq!(track.len(), b.len() - joined);
+    assert_eq!(track[0].0, ts_of(b[joined].0));
+    assert!(track[0].0 < published_end, "joined less than a frame before the published end");
+    assert!(published_end - track[0].0 < FRAME_TS);
 }

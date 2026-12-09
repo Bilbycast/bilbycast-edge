@@ -1704,13 +1704,17 @@ impl EncoderInputClock {
     /// [`Self::place`] just after an input switch, where the new source's
     /// audio replaces what the encoder has taken past it (CMAF's
     /// `AudioReencoder::note_switch`): a source behind the input by more than
-    /// the slack is re-anchored on instead of held back — the caller's track
-    /// takes the step back by trimming what it had not yet sent. Within the
-    /// slack it is still placed at the input, and everything else is as
-    /// [`Self::place`].
-    pub(crate) fn place_after_switch(&self, pts: u64, fill_gaps: bool) -> Placement {
+    /// the slack, but no more than `reach` (90 kHz), is re-anchored on
+    /// instead of held back — the caller's track takes the step back by
+    /// trimming what it had not yet sent, which reaches only so far. Within
+    /// the slack it is still placed at the input, past `reach` it is held
+    /// back, and everything else is as [`Self::place`].
+    pub(crate) fn place_after_switch(&self, pts: u64, fill_gaps: bool, reach: u64) -> Placement {
         match self.place(pts, fill_gaps) {
-            Placement::Skip => Placement::Submit { reanchor: true },
+            // `Skip` only with a position more than the slack past `pts`.
+            Placement::Skip if self.position().is_some_and(|at| at - pts <= reach) => {
+                Placement::Submit { reanchor: true }
+            }
             placement => placement,
         }
     }
@@ -3001,8 +3005,9 @@ mod input_clock_tests {
     }
 
     /// Just after an input switch a source behind the input past the slack
-    /// is re-anchored on, not held back; within the slack, forwards and past
-    /// the cap the placement is [`EncoderInputClock::place`]'s.
+    /// is re-anchored on, not held back — as far back as the reach the
+    /// caller gives, and held back past it; within the slack, forwards and
+    /// past the cap the placement is [`EncoderInputClock::place`]'s.
     #[test]
     fn after_a_switch_a_source_behind_is_reanchored_on() {
         let mut c = anchored(48_000);
@@ -3010,9 +3015,15 @@ mod input_clock_tests {
         let at = c.position().unwrap();
         for fill in [false, true] {
             assert_eq!(c.place(at - 9_000, fill), Placement::Skip);
-            assert_eq!(c.place_after_switch(at - 9_000, fill), Placement::Submit { reanchor: true }, "100 ms behind");
+            let reanchored = Placement::Submit { reanchor: true };
+            assert_eq!(c.place_after_switch(at - 9_000, fill, 90_000), reanchored, "100 ms behind");
+            assert_eq!(c.place_after_switch(at - 9_000, fill, 9_000), reanchored, "at the reach");
+            assert_eq!(c.place_after_switch(at - 9_001, fill, 9_000), Placement::Skip, "past the reach");
+            assert_eq!(c.place_after_switch(at - 2 * 90_000, fill, 90_000), Placement::Skip, "2 s behind");
             for pts in [at - 1_920, at, at + 9_000, at - 5 * 90_000] {
-                assert_eq!(c.place_after_switch(pts, fill), c.place(pts, fill), "{pts}");
+                for reach in [0, 90_000, u64::MAX] {
+                    assert_eq!(c.place_after_switch(pts, fill, reach), c.place(pts, fill), "{pts}");
+                }
             }
         }
     }
