@@ -979,7 +979,9 @@ fn a_second_switch_whose_partner_comes_in_the_same_batch_lands_it() {
 /// told of it when it arms, or by the fragment after — holding the frames
 /// behind that back as it always did. It re-anchored on the first, and the
 /// segmenter refused its partner and every new frame up to the published
-/// end, the first it took decoding without its partner.
+/// end, the first it took decoding without its partner. The frames held
+/// back are said as lost when the switch settles; counted on what reached
+/// the segmenter, the log said nothing was dropped.
 #[cfg(feature = "fdk-aac")]
 #[test]
 fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
@@ -1024,6 +1026,9 @@ fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
         assert_eq!(skipped, joined * FRAME_90K, "held back (closed before: {closed_before_the_switch})");
         let counts = state.audio_switch_counts;
         assert_eq!((counts.switches, counts.dropped_90k, counts.overlap_dropped_90k), (1, 0, 0), "{counts:?}");
+        assert!(state.audio_switch.is_none(), "settled");
+        let said = state.audio_switch_last.expect("said");
+        assert_eq!(said.dropped_90k, joined * FRAME_90K, "all it lost (closed before: {closed_before_the_switch})");
         let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
         let pending = buffered(&mut state);
         assert_eq!(pending[0].0, published_end, "the next fragment carries on where the last ended");
@@ -1035,6 +1040,76 @@ fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
         let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
         assert_decodes(&asc, &bodies, 2, 1_024);
     }
+}
+
+/// The same switch through the whole output, from the demuxer: a segment
+/// closed 200 ms before the old source's last audio frame, and the new
+/// source's audio coming 400 ms behind it — the shape of the 619 ms lost at
+/// switch 13 of edge#212's H.264 soak. The log the switch settles with says
+/// how far behind its head came and every frame of it lost — held back by
+/// the re-encoder, as the segmenter never sees them. It said the audio
+/// landed as far behind as the first frame let through, and that nothing
+/// was dropped.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_reencoded_switch_behind_what_was_published_says_what_it_lost() {
+    use crate::engine::ts_test_fixtures::{aac_lc_adts, aac_program_ts_switch, split_adts};
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(94);
+    let a_last = a[93].0;
+    let b_adts = aac_lc_adts(48_000, 2, 60);
+    let head = a_last - 36_000;
+    let b: Vec<(u64, &[u8])> =
+        split_adts(&b_adts).into_iter().enumerate().map(|(k, f)| (head + k as u64 * FRAME_90K, f)).collect();
+    let ts = aac_program_ts_switch(&a, &b);
+    let second_pat = ts.chunks(188).enumerate().filter(|(_, p)| p[1] & 0x1F == 0 && p[2] == 0).nth(1).unwrap().0;
+    let mut state = new_state(&cfg);
+    let (events, _rx) = crate::manager::events::event_channel();
+    let mut demux = TsDemuxer::new(None);
+    feed(&mut state, &mut demux, &ts[..second_pat * 188], &cfg, &events, &mut Vec::new());
+    let at = state.last_audio_buffered_90k.unwrap();
+    let published = rows(take_fragment_audio(&mut state, ts_of(at - 18_000), false).expect("a fragment"));
+    let published_end = published.last().map(|t| t.0 + t.1).unwrap();
+    assert!(ts_of(head) < published_end, "the head behind the published end");
+    feed(&mut state, &mut demux, &ts[second_pat * 188..], &cfg, &events, &mut Vec::new());
+
+    assert!(state.audio_switch.is_none(), "settled");
+    let held = state.audio_reencoder.as_ref().unwrap().skipped_90k;
+    assert!(held >= 4 * FRAME_90K, "the head held back: {held}");
+    let counts = state.audio_switch_counts;
+    let said = state.audio_switch_last.expect("said");
+    assert_eq!(said.behind_90k, at - head, "the head's step, as it came");
+    assert_eq!(said.dropped_90k, held + counts.dropped_90k, "all it lost");
+    let track: Vec<_> = published.into_iter().chain(buffered(&mut state)).collect();
+    assert_contiguous(&track);
+}
+
+/// A re-encoded switch after a segment took all the audio buffered: the new
+/// source's head, behind it, is held back up to the input, and the frames
+/// after it go on there — none lands behind what was buffered, so nothing
+/// was said, though the head was lost. It is said as the switch settles.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_reencoded_switch_after_everything_was_published_says_what_it_lost() {
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(60);
+    let mut state = new_state(&cfg);
+    let (events, _rx) = crate::manager::events::event_channel();
+    let mut demux = TsDemuxer::new(None);
+    let ts = crate::engine::ts_test_fixtures::aac_program_ts_timed(&a);
+    feed(&mut state, &mut demux, &ts, &cfg, &events, &mut Vec::new());
+    let at = state.last_audio_buffered_90k.unwrap();
+    rows(take_fragment_audio(&mut state, ts_of(at + 90_000), false).expect("a fragment"));
+    arm_audio_switch(&mut state, &cfg.id);
+    let head = a[59].0 + FRAME_90K - 27_000;
+    for k in 0..80 {
+        reencode(&mut state, &cfg, head + k * FRAME_90K);
+    }
+    assert!(state.audio_switch.is_none(), "settled");
+    let held = state.audio_reencoder.as_ref().unwrap().skipped_90k;
+    assert!(held > 0, "the head held back");
+    assert_eq!(state.audio_switch_counts.switches, 0, "nothing landed behind");
+    assert_eq!(state.audio_switch_last.map(|s| s.dropped_90k), Some(held), "said");
 }
 
 /// edge#212 item 2, review round 3, through `audio_encode`: a segment that

@@ -934,7 +934,11 @@ the rule, and the new source's audio wins over the old one's tail:
   an overlap of under a frame, as any frame after a fragment can make. No
   player reads either as a discontinuity. So a switch just after a segment
   closed loses the part of the new source's head that overlaps the
-  published audio, no more.
+  published audio, no more — where the two sources' audio leads differ by
+  most of a second, most of a second of it (619 ms at one switch of
+  edge#212's H.264 soak, 285 ms and 93 ms at two of its HEVC one). Audio is
+  not held back from every fragment to leave room for it: every segment of
+  every flow with a second input would carry its audio short of its video.
 - **A segment closing before the new audio comes leaves it room.** The new
   source's first random-access point can be demuxed ahead of its first
   audio frame — and passthrough cuts the segment there (see [After an input
@@ -1034,9 +1038,14 @@ the rule, and the new source's audio wins over the old one's tail:
   then arms afresh.
 
 What a switch did is logged once, at Info, as it settles — how far behind
-the new audio landed, how much of the old source's unpublished audio it
-replaced and how much of its own was dropped behind the published end — at
-most once every 10 s. There is no event, statistic or setting for it.
+what was buffered the new source's first audio frame came, how much of the
+old source's unpublished audio it replaced and how much of its own was lost
+behind the published end, dropped there or, under `audio_encode`, held back
+by the re-encoder — at most once every 10 s. Counted on what reached the
+segmenter alone, it said a re-encoded switch that lost 619 ms had landed
+139 ms behind — the first frame let through — and dropped nothing, and a
+switch that only held audio back said nothing at all. There is no event,
+statistic or setting for it.
 
 A fragment's last frame with nothing after it to say runs the middle
 spacing of the frames in it (`AudioSegmenter::frame_stride`), no longer the
