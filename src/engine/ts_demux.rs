@@ -113,7 +113,10 @@ pub enum DemuxedFrame {
     /// then, usually a picture and an audio frame of the one source, is
     /// lost to every consumer, where the demuxer used to carry on across
     /// it. The WebRTC output, which ignores this variant, decodes with
-    /// artefacts until the next IDR when that picture was a reference.
+    /// artefacts until the next IDR when that picture was a reference. A
+    /// PMT announcing the table the source will apply next
+    /// (`current_next_indicator` 0) is no change and is ignored; the change
+    /// is the source applying it.
     Discontinuity,
     /// Complete SCTE-35 `splice_info_section` from a PMT stream_type 0x86 PID.
     // The section bytes are read only by the SDI VANC SCTE-35 injection path
@@ -956,7 +959,16 @@ impl TsDemuxer {
         // middle packet completes from the next one's bytes, and parsed, a
         // section whose ES loop no longer listed the video or the audio let
         // go of it — the in-flight access unit lost, the parameter sets
-        // forgotten when the next good PMT brought it back.
+        // forgotten when the next good PMT brought it back. Nor is one with
+        // `current_next_indicator` 0, the table the source will apply next,
+        // which it may announce beside the one in force, as ffmpeg's demuxer
+        // drops it: its version is not the table's. Read as one, a source
+        // repeating its PMT and announcing the next alternated two versions,
+        // and since a version change is a cut (edge#212) every repetition
+        // cut what each PID had in flight and set CMAF passthrough video
+        // waiting for a random-access point — no switch, and next to no
+        // picture out. The change is the source applying it, at version
+        // `current_next_indicator` 1.
         if Some(pid) == self.selected_pmt_pid {
             if let Some(payload) = Self::psi_payload(pkt) {
                 let sections: Vec<Vec<u8>> = self
@@ -964,6 +976,7 @@ impl TsDemuxer {
                     .feed(ts_pusi(pkt), payload)
                     .filter(|s| s.first() == Some(&0x02))
                     .filter(|s| mpeg2_crc32(s) == 0)
+                    .filter(|s| s.get(5).is_some_and(|b| b & 0x01 != 0))
                     .map(|s| s.to_vec())
                     .collect();
                 let chosen = match self.selected_program {
@@ -2379,6 +2392,49 @@ mod tests {
             panic!("the new source's first picture");
         };
         assert_eq!(nalus.concat(), new[4..], "the new source's bytes alone");
+    }
+
+    /// A source announcing its next PMT (`current_next_indicator` 0) beside
+    /// the one in force is not changing it: the announced section is
+    /// ignored and nothing is cut. Read as the table's version, the two
+    /// alternated at every repetition and each was cut like a switch, so no
+    /// picture in flight across one came out — none of 40 here — and CMAF
+    /// passthrough waited for a random-access point at every one. The
+    /// source applying it, at `current_next_indicator` 1, is the one
+    /// discontinuity.
+    #[test]
+    fn an_announced_next_pmt_is_no_discontinuity() {
+        use crate::engine::ts_test_fixtures::pes_packets;
+        let announced = {
+            let mut p = build_pmt(0x100, 0x200, 0x300, 1);
+            p[10] &= !0x01; // current_next_indicator 0
+            let crc = mpeg2_crc32(&p[5..27]);
+            p[27..31].copy_from_slice(&crc.to_be_bytes());
+            p
+        };
+        let mut cc = 0;
+        let mut ts = build_pat(0x100).to_vec();
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 0));
+        let mut expected = Vec::new();
+        for i in 0..40u64 {
+            let pts = 900_000 + i * 3_600;
+            let pes = pes_packets(0x200, 0xE0, &idr_au(400, 0x11), pts, &mut cc);
+            // The source repeats the table in force and announces the next,
+            // inside a picture's PES, as a muxer interleaves its PSI.
+            ts.extend(&pes[..TS_PACKET_SIZE]);
+            ts.extend(if i % 2 == 0 { announced } else { build_pmt(0x100, 0x200, 0x300, 0) });
+            ts.extend(&pes[TS_PACKET_SIZE..]);
+            expected.push(format!("h264@{pts}"));
+        }
+        // The source applies it.
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 1));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x22), 1_100_000, &mut cc));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x33), 1_103_600, &mut cc));
+        expected.push("discontinuity".to_string());
+        expected.push("h264@1100000".to_string());
+
+        let labels: Vec<_> = demux_both_ways(&ts).iter().filter_map(switch_label).collect();
+        assert_eq!(labels, expected);
     }
 
     /// The Discontinuity comes out where the PMT that signalled it was:

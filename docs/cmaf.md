@@ -457,7 +457,14 @@ all. Before edge#212 the demuxer carried on across such a change and lost
 nothing, which is also how, at a switch, it completed the old source's last
 picture with the new source's bytes. Such changes are rare on contribution
 feeds; a flow that has switched passes them on, each under a fresh version
-(see [architecture.md](architecture.md#input-switching--ts-continuity)).
+(see [architecture.md](architecture.md#input-switching--ts-continuity)). A
+PMT announcing the table the source will apply next
+(`current_next_indicator` 0), which a source may repeat beside the one in
+force ahead of a change, is not a change: the demuxer ignores it, as
+ffmpeg's does, and the change is the source applying it. Read as the
+table's version, the two alternated at every repetition and every one was
+cut, so such a source published next to no passthrough video, switch or
+none.
 
 ### One media timeline, whatever the source does
 
