@@ -1042,3 +1042,76 @@ async fn a_random_access_point_a_seams_wait_drops_is_not_missing() {
     assert!(!out.state.video_seg.as_ref().unwrap().awaiting_random_access(), "past A's newest");
     assert_eq!(random_access_events(&mut out.rx), []);
 }
+
+/// A seam's wait on a source that sends no random-access point after the one
+/// the wait dropped — an intra-refresh encoder restarted behind the open
+/// segment's first picture, its only IDR the one the seam drops — ends on
+/// its first gradual-refresh recovery point past the old source's newest
+/// picture, appended to the open segment, which the old source's last
+/// picture runs up to. Waited on for a random-access point alone, the new
+/// source's video stopped there for good (here, until a later IDR).
+#[tokio::test]
+async fn a_seams_wait_ends_on_a_gradual_refresh_point_past_it() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    let idr = || from(B, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+    out.at(false, idr(), true, BASE + 20 * 3_600, None).await;
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_past_a_seam());
+    // A recovery point every ten pictures: the first past A's newest, 35,
+    // is at 40.
+    for i in 21..60 {
+        let au = if i % 10 == 0 {
+            vec![AUD.to_vec(), SEI_GDR.to_vec(), slice(Pic::P)]
+        } else {
+            p()
+        };
+        out.at(false, from(B, au), false, BASE + i * 3_600, None).await;
+    }
+    out.at(false, idr(), true, BASE + 60 * 3_600, None).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 2);
+    let expected: Vec<u8> = [[A; 11].as_slice(), [B; 20].as_slice()].concat();
+    assert_eq!(sources(&segs[1]), expected, "A's 25 to 35, then B's from 40");
+    let mut held = vec![3_600; 31];
+    held[10] = 5 * 3_600;
+    assert_eq!(durations(&segs[1]), held, "frame 35 held to 40");
+    assert_eq!(random_access_events(&mut out.rx), []);
+}
+
+/// A random-access point a seam's wait drops does not end a wait the watch
+/// has already reported: it starts no segment, and the source may send no
+/// other. On a low-latency output of a source whose one IDR left its
+/// segment open, reported, an encoder restart stepping back into a part
+/// already published is held by the seam's wait; nothing is found until a
+/// random-access point past it is taken. Counted as one taken, it raised
+/// `cmaf_random_access_found` ("segments start from it") while the seam's
+/// wait held every picture back, and turned reporting off for good.
+#[tokio::test]
+async fn a_point_a_seams_wait_drops_does_not_end_a_reported_wait() {
+    let mut out = Direct::new().await;
+    out.config.low_latency = true;
+    out.config.chunk_duration_ms = 200;
+    let idr = || from(A, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+    let n = PAST as u64;
+    out.at(false, idr(), true, BASE, None).await;
+    for i in 1..n {
+        out.at(false, from(A, p()), false, BASE + i * 3_600, None).await;
+    }
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].0, "cmaf_no_random_access");
+    assert_eq!(raised[0].1["segment_open"], true);
+    // The encoder restarts ten pictures back, behind a published part.
+    out.at(false, idr(), true, BASE + (n - 10) * 3_600, None).await;
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_past_a_seam());
+    for i in n - 9..n + 40 {
+        out.at(false, from(A, p()), false, BASE + i * 3_600, None).await;
+    }
+    assert_eq!(random_access_events(&mut out.rx), [], "no segment started: nothing found");
+    out.at(false, idr(), true, BASE + (n + 40) * 3_600, None).await;
+    assert!(!out.state.video_seg.as_ref().unwrap().awaiting_random_access());
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].0, "cmaf_random_access_found");
+}

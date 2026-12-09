@@ -27,13 +27,16 @@
 //! with no random-access point in it.
 //!
 //! Past [`threshold`] a wait is reported, once; the random-access point that
-//! ends a reported wait reports that. After a reported wait has ended, no
-//! other is reported until the source has shown [`REARM_AFTER`] of video in
-//! waits that each ended within the threshold, or a discontinuity — so a
-//! source whose random-access points are a little further apart than the
-//! threshold is reported once, not at every one, while one that recovers and
-//! later loses random access (an encoder switched to periodic intra refresh
-//! under the same connection) is reported again.
+//! ends a reported wait reports that. One a seam's wait drops
+//! (`VideoSegmenter::awaiting_past_a_seam`) ends only a wait not yet
+//! reported ([`RandomAccessWatch::held_random_access`]): it starts no
+//! segment. After a reported wait has ended, no other is reported until the
+//! source has shown [`REARM_AFTER`] of video in waits that each ended within
+//! the threshold, or a discontinuity — so a source whose random-access points
+//! are a little further apart than the threshold is reported once, not at
+//! every one, while one that recovers and later loses random access (an
+//! encoder switched to periodic intra refresh under the same connection) is
+//! reported again.
 //!
 //! [`LeadingPictures`] is the rule that drops the leading pictures of the
 //! random-access point a wait for one ended on: after an input switch, the
@@ -285,6 +288,26 @@ impl RandomAccessWatch {
             gradual_refresh: self.gradual_refresh,
         })
     }
+
+    /// One video access unit, which arrived `at`: a random-access point a
+    /// seam's wait dropped (`VideoSegmenter::awaiting_past_a_seam`), only
+    /// because it does not yet lie past the media the seam left. The source
+    /// sent it, so it ends a wait not yet reported as one taken does: a
+    /// seam on a long-GOP source is not a source sending none. It ends no
+    /// reported wait, though, and turns no reporting off: it starts no
+    /// segment, and the seam's wait may never let one through (a source
+    /// sending no later point, an intra-refresh encoder after its one IDR),
+    /// so "segments start from it" would be said of a point that started
+    /// nothing, and the warning that stood true would be the last word no
+    /// more. That wait runs on to a point taken.
+    pub(super) fn held_random_access(
+        &mut self,
+        at: Instant,
+        threshold: Duration,
+    ) -> Option<Change> {
+        let ends_the_wait = !self.reported;
+        self.access_unit(at, ends_the_wait, false, threshold)
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +443,33 @@ mod tests {
         assert_eq!(
             reports,
             [Change::Missing { waited: T, access_units: 250, gradual_refresh: 250 }],
+        );
+    }
+
+    /// A random-access point a seam's wait drops ends a wait not yet
+    /// reported, as one taken does: the source sent it. It ends no reported
+    /// wait, and leaves reporting on: the wait runs on to a point taken,
+    /// whose end is reported then — or, if none ever comes, the warning
+    /// stands. Taken as one taken, it raised "segments start from it" while
+    /// the seam's wait held every picture back, and turned reporting off.
+    #[test]
+    fn a_point_a_seams_wait_drops_ends_only_a_wait_not_reported() {
+        let start = Instant::now();
+        let mut w = RandomAccessWatch::new();
+        assert_eq!(w.access_unit(start, true, false, T), None);
+        assert_eq!(feed(&mut w, start, 40, 9_000, None), []);
+        assert_eq!(w.held_random_access(after(start, 9_000), T), None);
+        assert_eq!(w.waited(), Duration::ZERO, "not reported: it ends the wait");
+        assert_eq!(feed(&mut w, start, 9_040, 19_000, None), [], "the next one is under T");
+        let reports = feed(&mut w, start, 19_000, 21_000, None);
+        assert!(matches!(reports[..], [Change::Missing { .. }]), "{reports:?}");
+        assert_eq!(w.held_random_access(after(start, 21_000), T), None, "not found");
+        assert!(w.waited() > T, "the reported wait runs on");
+        assert_eq!(feed(&mut w, start, 21_040, 40_000, None), [], "reported once");
+        assert_eq!(
+            w.access_unit(after(start, 40_000), true, false, T),
+            Some(Change::Found { waited: Duration::from_secs(31) }),
+            "a point taken ends it",
         );
     }
 

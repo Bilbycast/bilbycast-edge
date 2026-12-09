@@ -79,7 +79,7 @@ use manifest::{
 use param_sets::ParamSetCollector;
 use segmenter::{
     AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, Seam,
-    SeamResolved, SegmentKind, VideoSegmenter, Waited,
+    SeamResolved, SegmentKind, VideoSegmenter, WaitEnd, Waited,
 };
 use upload::{ChunkedPutHandle, chunked_put, http_put};
 
@@ -2507,22 +2507,25 @@ async fn handle_video(
         )
         .await;
     }
-    // Taken: pushed as one, and not dropped by a wait for one — unless the
-    // wait is a seam's (`VideoSegmenter::awaiting_past_a_seam`): the source
-    // sent the point, held back only until one lies past the media the seam
-    // left, which the seam's own log reports. Counted as missing, a seam's
-    // wait on a long-GOP source was reported as a source that had sent no
-    // random-access point.
-    let took_random_access = taken == Some(true)
-        && state.video_seg.as_ref().is_some_and(|s| {
-            s.open_segment_base_dts_90k().is_some()
-                && (!s.awaiting_random_access() || s.awaiting_past_a_seam())
-        });
+    // Taken: pushed as one, and not dropped by a wait for one. Held: dropped
+    // by a seam's wait (`VideoSegmenter::awaiting_past_a_seam`) only because
+    // it does not yet lie past the media the seam left. The source sent it,
+    // which the seam's own log reports: counted as missing, a seam's wait on
+    // a long-GOP source was reported as a source that had sent no
+    // random-access point. But it starts no segment, so it ends no wait
+    // already reported (`RandomAccessWatch::held_random_access`).
+    let (took_random_access, held_random_access) = match state.video_seg.as_ref() {
+        Some(s) if taken == Some(true) && s.open_segment_base_dts_90k().is_some() => {
+            (!s.awaiting_random_access(), s.awaiting_past_a_seam())
+        }
+        _ => (false, false),
+    };
     watch_random_access(
         state,
         codec,
         arrived,
         took_random_access,
+        held_random_access,
         gradual_refresh,
         config,
         event_sender,
@@ -2534,19 +2537,26 @@ async fn handle_video(
 /// wait for a random-access point (`random_access`), and what the wait has
 /// come to reported: Warning `cmaf_no_random_access` once a wait passes its
 /// threshold, Info `cmaf_random_access_found` when a random-access point
-/// ends a wait that was reported.
+/// ends a wait that was reported. `held_random_access`: a random-access
+/// point a seam's wait dropped.
 fn watch_random_access(
     state: &mut CmafState,
     codec: VideoCodec,
     arrived: std::time::Instant,
     took_random_access: bool,
+    held_random_access: bool,
     gradual_refresh: bool,
     config: &CmafOutputConfig,
     event_sender: &EventSender,
     flow_id: &str,
 ) {
     let threshold = random_access::threshold(config.segment_duration_secs);
-    match state.random_access.access_unit(arrived, took_random_access, gradual_refresh, threshold) {
+    let change = if held_random_access {
+        state.random_access.held_random_access(arrived, threshold)
+    } else {
+        state.random_access.access_unit(arrived, took_random_access, gradual_refresh, threshold)
+    };
+    match change {
         None => {}
         Some(random_access::Change::Missing { waited, access_units, gradual_refresh }) => {
             let (reason, why) = if state.video_seg.is_none() {
@@ -2770,16 +2780,30 @@ async fn push_video_sample(
         state.log_seam(&seam, &config.id);
     }
     match outcome.waited {
-        Some(Waited { access_units, discontinuity: true }) => tracing::info!(
+        Some(Waited { access_units, discontinuity: true, .. }) => tracing::info!(
             "CMAF output '{}': the new source's first random-access point after a stream \
              discontinuity arrived; {access_units} access units before it were dropped, and the \
              segment is cut there",
             config.id,
         ),
-        Some(Waited { access_units, discontinuity: false }) => tracing::debug!(
+        Some(Waited { access_units, ended_on: WaitEnd::RandomAccess, .. }) => tracing::debug!(
             "CMAF output '{}': a random-access point past the video already published arrived \
              after a seam; {access_units} access units before it were dropped",
             config.id,
+        ),
+        Some(Waited { access_units, ended_on: WaitEnd::GradualRefresh, .. }) => tracing::debug!(
+            "CMAF output '{}': an H.264 gradual-refresh recovery point past the video already \
+             published arrived after a seam; {access_units} access units before it were dropped, \
+             and the source's pictures come right within its refresh period",
+            config.id,
+        ),
+        Some(Waited { access_units, ended_on: WaitEnd::Limit, .. }) => tracing::warn!(
+            "CMAF output '{}': no random-access point past the video already published came \
+             within {:.0} s of a seam ({access_units} access units dropped); the source's video \
+             resumes on a picture past it that is no random-access point, and may be wrong until \
+             the source refreshes its pictures",
+            config.id,
+            random_access::threshold(config.segment_duration_secs).as_secs_f64(),
         ),
         None => {}
     }

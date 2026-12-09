@@ -262,6 +262,11 @@ pub struct VideoSegmenter {
     /// ([`Self::await_random_access`], or a seam whose overlap reaches
     /// media already released — see [`Self::push`]).
     awaiting: Option<RandomAccessWait>,
+    /// How far (90 kHz decode time) past the random-access point a seam
+    /// dropped its wait runs before the first access unit past the media
+    /// the seam left ends it, a random-access point or not:
+    /// [`super::random_access::threshold`] of the segment duration.
+    seam_wait_limit_90k: u64,
     /// The leading pictures of the random-access point the last wait or
     /// seam ended on, dropped too.
     leading: LeadingPictures,
@@ -283,6 +288,9 @@ struct RandomAccessWait {
     /// kHz) of the media already queued or released, which the random-access
     /// point that ends it must lie past.
     past: Option<(u64, u64)>,
+    /// A seam armed it, or met it: the decode time (90 kHz) of the
+    /// random-access point it dropped, from which its limit runs.
+    seam_dts: Option<u64>,
 }
 
 impl RandomAccessWait {
@@ -293,6 +301,37 @@ impl RandomAccessWait {
     /// ever come past.
     fn ends_at(&self, dts: u64, pts: u64) -> bool {
         self.past.is_none_or(|(d, p)| (dts > d && pts > p) || dts + REORDER_SLACK_90K <= d)
+    }
+
+    /// Whether an access unit that is not a random-access point, decoding
+    /// at `dts` and presenting at `pts`, ends a seam's wait all the same, and
+    /// how: past the media the seam left, an H.264 gradual-refresh recovery
+    /// point (`gradual_refresh`, asked only then), or any access unit once
+    /// the wait has run `limit_90k` of decode time past the point the seam
+    /// dropped. A source may send no random-access point after the one the
+    /// seam dropped — an intra-refresh encoder restarted behind the picture
+    /// published, sending nothing but gradual refresh after its one IDR —
+    /// and waited on for one alone its video stopped for good. Never a wait
+    /// a stream discontinuity armed or met: a segment is cut where that one
+    /// ends, so it ends on a random-access point alone.
+    fn gives_way_at(
+        &self,
+        dts: u64,
+        pts: u64,
+        limit_90k: u64,
+        gradual_refresh: impl FnOnce() -> bool,
+    ) -> Option<WaitEnd> {
+        let (Some((d, p)), Some(since)) = (self.past, self.seam_dts) else {
+            return None;
+        };
+        if self.discontinuity || dts <= d || pts <= p {
+            return None;
+        }
+        if gradual_refresh() {
+            Some(WaitEnd::GradualRefresh)
+        } else {
+            (dts >= since.saturating_add(limit_90k)).then_some(WaitEnd::Limit)
+        }
     }
 }
 
@@ -305,6 +344,24 @@ pub struct Waited {
     /// and the segment was cut here; else a seam's overlap reached media
     /// already released, and the new source joins it here.
     pub discontinuity: bool,
+    /// What the access unit that ended it was.
+    pub ended_on: WaitEnd,
+}
+
+/// What ended a wait for a random-access point (see [`Waited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// A random-access point: past the media a seam left, if one did.
+    RandomAccess,
+    /// A seam's wait alone: an H.264 gradual-refresh recovery point past the
+    /// media the seam left. The source's pictures come right within its
+    /// refresh period, decoded until then against references the wait
+    /// dropped.
+    GradualRefresh,
+    /// A seam's wait alone: no random-access point came past the media the
+    /// seam left within the limit, and the first access unit past it ends
+    /// the wait. The source's pictures may be wrong until it refreshes them.
+    Limit,
 }
 
 /// A random-access point whose decode or presentation time stepped back:
@@ -327,14 +384,15 @@ pub struct Seam {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeamResolved {
     /// The outgoing source's queued pictures from the first one decoding or
-    /// presenting at or after the random-access point were dropped — and the
-    /// one before them, when under a quarter of its frame was left of it
-    /// before the point — and the point taken.
+    /// presenting at or after the random-access point were dropped — and any
+    /// before them left under a quarter of a frame before the point — and
+    /// the point taken.
     Trimmed { pictures: usize },
     /// The overlap reaches media already released, or the quarter-frame
     /// rule would drop the first queued picture: the point was dropped, and
     /// every access unit after it is until a random-access point past what
-    /// was queued.
+    /// was queued (or, a source sending none, until another picture past it
+    /// ends the wait: see [`WaitEnd`]).
     Gated,
 }
 
@@ -404,6 +462,9 @@ impl VideoSegmenter {
             stamped_pts: None,
             frame_step: None,
             awaiting: None,
+            seam_wait_limit_90k: (super::random_access::threshold(target_duration_secs)
+                .as_secs_f64()
+                * 90_000.0) as u64,
             leading: LeadingPictures::default(),
             released_pts: None,
         }
@@ -532,7 +593,8 @@ impl VideoSegmenter {
     /// wins** (edge#212). Its decode time at or behind the newest the source
     /// stamped, or its presentation time at or behind the newest it
     /// stamped, by less than [`REORDER_SLACK_90K`] (a picture placed without
-    /// a timestamp does not count, see [`Self::seam_step`]): an input switch
+    /// a timestamp does not count, see [`Self::seam_step`]; one that far
+    /// behind the last decode time is a restart, followed): an input switch
     /// to a source whose video lead is shorter, a splice or loop stepping
     /// back, landing within the output timeline's own window
     /// (`timeline::CmafTimeline` keeps a video step back of up to 1 s on its
@@ -541,24 +603,34 @@ impl VideoSegmenter {
     /// published: the queued pictures of the outgoing one from the first
     /// decoding or presenting at or after the point are dropped (a
     /// decode-order tail, so every picture kept keeps its references), and
-    /// with them the last one kept when under a quarter of its frame is left
-    /// of it before the point; the point is taken at its own times, and its
-    /// leading pictures are dropped ([`LeadingPictures`]: they reference, or
-    /// present among, the outgoing source's). No timestamp moves, so the
-    /// audio and every other rendition stay where the output timeline put
-    /// them. When the overlap reaches media already released — the first
-    /// queued picture (the segment's first, or the first not drained as a
-    /// part), or a drained part's presentation — nothing is dropped from
-    /// the queue: the point is, and every access unit after it until a
+    /// with them any kept picture left under a quarter of a frame before the
+    /// point; the point is taken at its own times, and its leading pictures
+    /// are dropped ([`LeadingPictures`]: they reference, or present among,
+    /// the outgoing source's). No timestamp moves, so the audio and every
+    /// other rendition stay where the output timeline put them. When the
+    /// overlap reaches media already released — the first queued picture
+    /// (the segment's first, or the first not drained as a part), or a
+    /// drained part's presentation — nothing is dropped from the queue: the
+    /// point is, and every access unit after it until a
     /// random-access point past what is queued, the outgoing source's last
     /// picture held meanwhile (a wait as [`Self::await_random_access`]'s,
-    /// without its cut). Until edge#212 the point and every picture after it
-    /// were held a tick past the last decode time, presenting there, until
-    /// the source's own decode times climbed past it: runs of 1-tick
-    /// samples, presentation stepping back, `non monotonically increasing
-    /// dts`. A picture that is not a random-access point stepping back — a
-    /// lone broken stamp — is still held a tick on, and so is a
-    /// random-access point stepping back behind placed pictures alone.
+    /// without its cut). A source may send none past it — an intra-refresh
+    /// encoder restarted behind the picture published, whose only IDR is the
+    /// one dropped — so that wait also ends, appending with no cut, on an
+    /// H.264 gradual-refresh recovery point past what is queued, or on the
+    /// first access unit past it once the source's decode time has run
+    /// [`super::random_access::threshold`] of the segment duration past the
+    /// point dropped ([`WaitEnd`]); not while a parameter-set change waits
+    /// for a random-access point, which no other picture can open. Its
+    /// pictures may be wrong until the source refreshes them; waited on for
+    /// a random-access point alone, its video stopped for good. Until
+    /// edge#212 the point and every picture after it were held a tick past
+    /// the last decode time, presenting there, until the source's own decode
+    /// times climbed past it: runs of 1-tick samples, presentation stepping
+    /// back, `non monotonically increasing dts`. A picture that is not a
+    /// random-access point stepping back — a lone broken stamp — is still
+    /// held a tick on, and so is a random-access point stepping back behind
+    /// placed pictures alone.
     pub fn push(
         &mut self,
         nalus: &[Vec<u8>],
@@ -589,15 +661,30 @@ impl VideoSegmenter {
         // timestamp of its own — a placed one would put the new source's
         // first picture on the old one's frame cadence — past the media a
         // seam left, if one armed it, and, after it, that point's leading
-        // pictures. Nothing below runs for a dropped access unit: it is not
-        // on the timeline at all.
+        // pictures. A seam's wait gives way to other pictures past that
+        // media too (see above, and `RandomAccessWait::gives_way_at`) — not
+        // while a rotation waits, whose new sets they would decode against
+        // under the old track. Nothing below runs for a dropped access unit:
+        // it is not on the timeline at all.
         let mut waited = None;
         if let Some(wait) = self.awaiting.as_mut() {
-            if !is_keyframe || pts90k.is_none() || !wait.ends_at(dts, unwrapped) {
+            let ended_on = if pts90k.is_none() {
+                None
+            } else if is_keyframe {
+                wait.ends_at(dts, unwrapped).then_some(WaitEnd::RandomAccess)
+            } else if self.pending_track.is_none() {
+                let codec = self.track.codec;
+                wait.gives_way_at(dts, unwrapped, self.seam_wait_limit_90k, || {
+                    codec == VideoCodec::H264 && super::nalu::h264_is_gradual_refresh(nalus)
+                })
+            } else {
+                None
+            };
+            let Some(ended_on) = ended_on else {
                 wait.dropped = wait.dropped.saturating_add(1);
                 return PushOutcome::default();
-            }
-            waited = self.awaiting.take();
+            };
+            waited = self.awaiting.take().map(|w| (w, ended_on));
         }
         if self.leading.drops(is_keyframe, pts90k.map(|_| unwrapped)) {
             return PushOutcome::default();
@@ -614,10 +701,11 @@ impl VideoSegmenter {
             match self.resolve_seam(dts, unwrapped, step) {
                 None => {}
                 Some(s) if s.resolved == SeamResolved::Gated => {
-                    let mut wait = waited.unwrap_or_default();
+                    let mut wait = waited.map(|(w, _)| w).unwrap_or_default();
                     wait.dropped = wait.dropped.saturating_add(1);
                     wait.past =
                         Some((self.last_decode.unwrap_or(0), self.newest_pts.unwrap_or(0)));
+                    wait.seam_dts = Some(dts);
                     self.awaiting = Some(wait);
                     return PushOutcome { seam: Some(s), ..PushOutcome::default() };
                 }
@@ -683,7 +771,7 @@ impl VideoSegmenter {
             // segment starting here the new one's. A seam cuts only as the
             // target says: the source is the same, or its sets say if not.
             let rotating = self.pending_track.is_some()
-                || waited.as_ref().is_some_and(|w| w.discontinuity);
+                || waited.as_ref().is_some_and(|(w, _)| w.discontinuity);
             if let Some(base) = self.segment_base_dts {
                 let elapsed = dts.saturating_sub(base);
                 // Within a frame of the target counts as at it: an IDR less
@@ -749,8 +837,11 @@ impl VideoSegmenter {
             completed_video: completed,
             new_segment_started,
             completed_video_samples: completed_samples,
-            waited: waited
-                .map(|w| Waited { access_units: w.dropped, discontinuity: w.discontinuity }),
+            waited: waited.map(|(w, ended_on)| Waited {
+                access_units: w.dropped,
+                discontinuity: w.discontinuity,
+                ended_on,
+            }),
             seam,
         }
     }
@@ -764,7 +855,18 @@ impl VideoSegmenter {
     /// before the source's own frame is learned, such pictures run ahead of
     /// the source, and its next random-access point steps back behind them
     /// with no other source in sight.
+    ///
+    /// `None` too for a point [`REORDER_SLACK_90K`] or more behind the last
+    /// decode time, placed pictures included: a restart, as the hold below
+    /// and the end of a seam's wait (`RandomAccessWait::ends_at`) judge it.
+    /// Judged a seam against the source's stamps alone, where its placed
+    /// pictures had run that far ahead of them, such a point was taken by
+    /// the end of a wait as a restart and waited on again as a seam, until
+    /// the source's points passed its old stamps.
     fn seam_step(&self, dts: u64, pts: u64) -> Option<u64> {
+        if self.last_decode.is_some_and(|l| dts + REORDER_SLACK_90K <= l) {
+            return None;
+        }
         let back = |last: Option<u64>, now: u64| {
             last.filter(|&l| now <= l && now + REORDER_SLACK_90K > l).map(|l| l - now)
         };
@@ -1650,7 +1752,7 @@ mod tests {
         assert_eq!((s.samples.len(), s.last_decode, s.newest_pts, s.frame_step), before, "nothing moved");
 
         let out = s.push(&idr, Some(20 * 3_600), 0, true);
-        assert_eq!(out.waited, Some(Waited { access_units: 11, discontinuity: true }));
+        assert_eq!(out.waited, Some(on_a_point(11, true)));
         let seg = out.completed_video.expect("the end of the wait cuts");
         assert_eq!(seg.duration_90k, 20 * 3_600, "the old pictures, the last running to the cut");
         let (_, _, samples) = out.completed_video_samples.unwrap();
@@ -1706,6 +1808,12 @@ mod tests {
     }
 
     // ── Seams: a random-access point stepping back (edge#212) ──────────
+
+    /// A wait that ended on a random-access point, having dropped
+    /// `access_units`.
+    fn on_a_point(access_units: u32, discontinuity: bool) -> Waited {
+        Waited { access_units, discontinuity, ended_on: WaitEnd::RandomAccess }
+    }
 
     fn h264_track() -> VideoTrack {
         VideoTrack::from_h264(vec![0x67, 0x42, 0xC0, 0x1E], vec![0x68, 0xCE])
@@ -1833,7 +1941,7 @@ mod tests {
         // Past it, presenting two frames after it decodes; then a leading
         // picture, presenting before it, and a trailing one.
         let out = s.push(&idr, Some(BASE + 14 * F), 2 * F, true);
-        assert_eq!(out.waited, Some(Waited { access_units: 7, discontinuity: false }));
+        assert_eq!(out.waited, Some(on_a_point(7, false)));
         assert!(!out.new_segment_started, "a seam's wait cuts nothing");
         s.push(&p, Some(BASE + 13 * F), 0, false);
         s.push(&p, Some(BASE + 15 * F), F, false);
@@ -2034,7 +2142,7 @@ mod tests {
             let at = if behind_the_segment { BASE - 2 * F } else { BASE + 3 * F };
             let out = s.push(&idr, Some(at), 0, true);
             if !behind_the_segment {
-                assert_eq!(out.waited, Some(Waited { access_units: 1, discontinuity: true }));
+                assert_eq!(out.waited, Some(on_a_point(1, true)));
                 let trimmed = Some(SeamResolved::Trimmed { pictures: 7 });
                 assert_eq!(out.seam.map(|x| x.resolved), trimmed);
                 let (_, _, samples) = out.completed_video_samples.expect("the wait's cut");
@@ -2046,7 +2154,7 @@ mod tests {
             assert!(out.waited.is_none() && s.awaiting_random_access());
             s.push(&idr, Some(BASE + 8 * F), 0, true);
             let out = s.push(&idr, Some(BASE + 11 * F), 0, true);
-            assert_eq!(out.waited, Some(Waited { access_units: 3, discontinuity: true }));
+            assert_eq!(out.waited, Some(on_a_point(3, true)));
             let (_, _, samples) = out.completed_video_samples.expect("the wait's cut");
             assert_eq!(samples.len(), 10);
             assert_eq!(samples[9].duration, 2 * F as u32, "frame 9 held to the point");
@@ -2139,6 +2247,144 @@ mod tests {
                 }
                 let published_or_queued = drained + s.samples.len();
                 assert_eq!(published_or_queued, 8 * GOP as usize, "{stamp_every} {low_latency}");
+            }
+        }
+    }
+
+    /// A low-latency segmenter whose frames 0 to 4 have gone out as a part,
+    /// 5 to 9 queued, and a seam at frame 3 waiting for a point past frame 9.
+    fn waiting_past_a_seam(target_duration_secs: f64) -> VideoSegmenter {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        let mut s = VideoSegmenter::new(h264_track(), target_duration_secs);
+        s.push(&[vec![0x65, 0xB8]], Some(BASE), 0, true);
+        for i in 1..10 {
+            s.push(&[vec![0x41, 0x00]], Some(BASE + i * F), 0, false);
+        }
+        assert!(s.take_pending_chunk(0, 5 * F, 0).is_some());
+        let out = s.push(&[vec![0x65, 0xB8]], Some(BASE + 3 * F), 0, true);
+        assert_eq!(out.seam.map(|x| x.resolved), Some(SeamResolved::Gated));
+        assert!(s.awaiting_past_a_seam());
+        s
+    }
+
+    /// An H.264 picture carrying a gradual-refresh recovery point (count 4),
+    /// as an intra-refresh encoder sends one each refresh period.
+    fn gradual_refresh() -> Vec<Vec<u8>> {
+        vec![vec![0x09, 0xF0], vec![0x06, 0x06, 0x02, 0x28, 0x40, 0x80], vec![0x41, 0x00]]
+    }
+
+    /// A seam's wait ends on an H.264 gradual-refresh recovery point past
+    /// the media the seam left, appended to the open segment with no cut:
+    /// an intra-refresh encoder restarted behind the picture published sends
+    /// no random-access point after the IDR the seam dropped, and waited on
+    /// for one alone its video stopped for good. Not one short of that
+    /// media; not a wait a stream discontinuity met, which cuts where it
+    /// ends; not while a rotation waits for a random-access point to apply
+    /// its sets at.
+    #[test]
+    fn a_seams_wait_ends_on_a_gradual_refresh_point_past_it() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        let p = vec![vec![0x41, 0x00]];
+        assert!(super::super::nalu::h264_is_gradual_refresh(&gradual_refresh()));
+        let mut s = waiting_past_a_seam(60.0);
+        let before = queued(&s);
+        assert!(s.push(&gradual_refresh(), Some(BASE + 8 * F), 0, false).waited.is_none());
+        assert!(s.push(&p, Some(BASE + 10 * F), 0, false).waited.is_none(), "no recovery point");
+        let out = s.push(&gradual_refresh(), Some(BASE + 11 * F), 0, false);
+        let ended =
+            Waited { access_units: 3, discontinuity: false, ended_on: WaitEnd::GradualRefresh };
+        assert_eq!(out.waited, Some(ended));
+        assert!(!out.new_segment_started && !s.awaiting_random_access());
+        s.push(&p, Some(BASE + 12 * F), 0, false);
+        let after = [(BASE + 11 * F, BASE + 11 * F), (BASE + 12 * F, BASE + 12 * F)];
+        assert_eq!(queued(&s), [before.as_slice(), after.as_slice()].concat());
+        assert!(!s.samples[5].is_sync, "not a sync sample");
+        s.rotate_track(h264_track());
+        let out = s.push(&[vec![0x65, 0xB8]], Some(BASE + 13 * F), 0, true);
+        let (_, _, samples) = out.completed_video_samples.expect("the rotation cuts");
+        let durations: Vec<u32> = samples.iter().map(|x| x.duration).collect();
+        let f = F as u32;
+        assert_eq!(durations, [f, f, f, f, 2 * f, f, f], "frame 9 held to the point");
+
+        // A stream discontinuity met the wait: a random-access point alone.
+        let mut s = waiting_past_a_seam(60.0);
+        s.await_random_access();
+        assert!(s.push(&gradual_refresh(), Some(BASE + 11 * F), 0, false).waited.is_none());
+        let out = s.push(&[vec![0x65, 0xB8]], Some(BASE + 12 * F), 0, true);
+        assert_eq!(out.waited, Some(on_a_point(2, true)));
+
+        // A rotation waits: a random-access point alone.
+        let mut s = waiting_past_a_seam(60.0);
+        s.rotate_track(h264_track());
+        assert!(s.push(&gradual_refresh(), Some(BASE + 11 * F), 0, false).waited.is_none());
+        let out = s.push(&[vec![0x65, 0xB8]], Some(BASE + 12 * F), 0, true);
+        assert_eq!(out.waited, Some(on_a_point(2, false)));
+        assert!(out.completed_video.is_some(), "the rotation cuts there");
+    }
+
+    /// A seam's wait on a source that sends neither a random-access point
+    /// nor a gradual-refresh recovery point past the media the seam left —
+    /// an HEVC intra-refresh encoder, or one sending no recovery-point
+    /// message — ends on the first picture once the source's decode time has
+    /// run the random-access watch's threshold (max(10 s, three segments))
+    /// past the point the seam dropped, appended with no cut. A wait a
+    /// stream discontinuity met does not.
+    #[test]
+    fn a_seams_wait_ends_on_any_picture_past_its_limit() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        let p = vec![vec![0x41, 0x00]];
+        // One-second segments: a ten-second limit, 250 frames past frame 3.
+        for discontinuity in [false, true] {
+            let mut s = waiting_past_a_seam(1.0);
+            if discontinuity {
+                s.await_random_access();
+            }
+            for i in 10..253 {
+                let out = s.push(&p, Some(BASE + i * F), 0, false);
+                assert!(out.waited.is_none(), "{discontinuity}: frame {i}");
+            }
+            let out = s.push(&p, Some(BASE + 253 * F), 0, false);
+            if discontinuity {
+                assert!(out.waited.is_none() && s.awaiting_random_access());
+                continue;
+            }
+            let ended =
+                Waited { access_units: 244, discontinuity: false, ended_on: WaitEnd::Limit };
+            assert_eq!(out.waited, Some(ended));
+            assert!(!out.new_segment_started);
+            assert_eq!(queued(&s).last(), Some(&(BASE + 253 * F, BASE + 253 * F)));
+        }
+    }
+
+    /// A random-access point three seconds or more behind the last decode
+    /// time is a restart, followed at its own times, as the hold and the end
+    /// of a seam's wait take it — though it is less than that behind the
+    /// newest time the source stamped, its pictures placed without one
+    /// having run ahead. Judged a seam against the stamps alone, it waited,
+    /// and the wait's end took the next point as a restart only for the seam
+    /// rule to wait on it again. Less than that behind the placed pictures
+    /// it is still a seam.
+    #[test]
+    fn a_point_a_restart_behind_placed_pictures_is_not_a_seam() {
+        const BASE: u64 = 9_000_000;
+        let idr = vec![vec![0x65, 0xB8]];
+        let p = vec![vec![0x41, 0x00]];
+        for (placed, seam) in [(100, false), (20, true)] {
+            let mut s = VideoSegmenter::new(h264_track(), 60.0);
+            s.push(&idr, Some(BASE), 0, true);
+            for _ in 0..placed {
+                s.push(&p, None, 0, false);
+            }
+            // Half a second behind the stamp; 300 300 or 60 060 ticks more
+            // behind the last picture placed.
+            let out = s.push(&idr, Some(BASE - 45_000), 0, true);
+            assert_eq!(out.seam.is_some(), seam, "{placed}");
+            assert_eq!(s.awaiting_random_access(), seam, "{placed}");
+            if !seam {
+                assert_eq!(queued(&s).last(), Some(&(BASE - 45_000, BASE - 45_000)));
             }
         }
     }
