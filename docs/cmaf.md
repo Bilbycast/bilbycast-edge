@@ -329,7 +329,11 @@ random-access point of the old source; a wait that did not, or that has
 been reported, carries on, so a flow switching between two such sources
 faster than the threshold is still reported. Past **max(10 s, 3 ×
 `segment_duration_secs`)** the wait raises a Warning
-`cmaf_no_random_access`, once, whose `reason` says which case it is and
+`cmaf_no_random_access`, once, whose `reason` says which case it is —
+`no_parameter_sets` both where no track can be built and where, after a
+stream discontinuity, the source's random-access points came without the
+parameter sets a decoder starts from, which the wait drops (the message
+counts them; it said the source had sent no IDR) — and
 whose `segment_open` whether a segment is open that no random-access point
 has closed (the source's own after its last random-access point, which the
 cap below closes, or the old source's after an input switch, which waits
@@ -400,7 +404,10 @@ to close on is closed regardless, the **open-segment cap**
   that, and is cut at its random-access points rather than dropped.
 - 60 s is six times x264's default GOP (250 frames, 10 s at 25 fps), so a
   250-frame GOP is cut only below about 4.2 fps, and past the 30 s `cmaf_no_random_access` waits at most, so that
-  Warning always comes first. The cap itself raises no event; a log line
+  Warning comes first; 48 MiB is not always past it: a source above about
+  13 Mbit/s (40 Mbit/s at the 10 s threshold) reaches it first, and the
+  Warning that follows, the segment closed and published and its video
+  dropped, says no segment can start, with `segment_open` false. The cap itself raises no event; a log line
   says each close, at most once a minute (see
   [`events-and-alarms.md`](events-and-alarms.md#cmaf--cmaf-ll-output-cmaf)).
 - Passthrough only. A `video_encode` output's encoder sends a random-access
@@ -591,11 +598,28 @@ pictures whose PES carried no timestamp, each a frame past the one before
 it, as the segmenter places them — by the frame the span to the next stamp
 shows over them where that is 5–200 ms a picture, else the one last shown
 (see [Decode order](#decode-order)) — so the next stamp is judged against
-the last of them. Judged against the last stamp alone, a source stamping
-only its random-access points had every stamp a step past its own window,
-closed a frame on a video-only output, and one stepping back under a second
-behind that stamp — three seconds behind its pictures — kept on its offset
-(edge#212).
+the last of them. A span can hide a jump, though: three source seconds over
+fifty pictures is a plausible 60 ms a picture. So a frame that would move
+the pictures half a window (0.5 s) or more off the frame already learned
+(from earlier spans, or from two stamped pictures in a row) is taken only
+where the audio shows the source ran on — the stamp, on the video's offset,
+keeps its relation to the audio's newest within the timeline's own 1 s
+window — or there is no audio, or it has gone quiet; otherwise the pictures
+are placed by the frame already learned and the stamp is judged as a step
+against them, so the video takes the jump the audio takes. Taking every
+plausible span as frames, a source stamping only its random-access points
+that jumped 1.2 s to several seconds mid-GOP had the jump stretched or
+squashed into its GOP's pictures and kept on the video's offset, while the
+audio, stamped every frame, took it as a jump: A/V apart by the jump for
+good. Left as it is: a fully stamped source that, at the moment its clock
+jumps forward 1.5–2.5 s, also goes over to stamping only the random-access
+points of 4 s GOPs at twice its frame rate, its video at or ahead of its
+audio in the mux, keeps the frame it stamped at, and its video stays apart
+from its audio. Judged against the last stamp
+alone, a source stamping only its random-access points had every stamp a
+step past its own window, closed a frame on a video-only output, and one
+stepping back under a second behind that stamp — three seconds behind its
+pictures — kept on its offset (edge#212).
 
 **One timeline per flow, not per output.** The offsets are shared by every
 CMAF output of the flow (`CmafTimeline::for_flow`), as the wall-clock epoch
@@ -2500,7 +2524,12 @@ picture on, as after the cap, that picture's floor held until then (old
 audio arriving late is past it). Audio that carries on — the video restarted
 alone, the audio kept continuous by the timeline — is kept, and goes into
 the segments whose pictures reach it; a second of it forward of where it
-was at the restart ends the rule. The restarted audio used to be dropped
+was at the restart, or of the old timeline's last picture where that is
+later, ends the rule. Measured from the audio alone, a mux sending its
+pictures 1.1 s ahead of their audio (a hardware encoder's) went on sending
+the old timeline's audio a second past it after the restart, which ended
+the rule: the old audio went into the segments after the restart and the
+restarted audio was dropped behind it as an overlap. The restarted audio used to be dropped
 until it passed the old timeline's newest. Two cases are still short of
 that: restarted audio a mux sends ahead of the restart's first picture
 comes before anything shows a restart, and is dropped behind the old

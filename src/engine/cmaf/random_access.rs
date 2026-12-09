@@ -165,6 +165,10 @@ pub(super) enum Change {
         /// Among them, H.264 recovery points no segment starts on: gradual
         /// decoding refresh, on a P or B picture or with a count above 0.
         gradual_refresh: u64,
+        /// Among them, random-access points a wait for one dropped because
+        /// the parameter sets a decoder starts from had not all come since
+        /// the stream discontinuity ([`RandomAccessWatch::note_without_sets`]).
+        without_sets: u64,
     },
     /// A random-access point ended a wait that had been reported.
     Found { waited: Duration },
@@ -190,6 +194,7 @@ pub(super) struct RandomAccessWatch {
     waited: Duration,
     access_units: u64,
     gradual_refresh: u64,
+    without_sets: u64,
     /// The wait has been reported.
     reported: bool,
 }
@@ -204,6 +209,7 @@ impl RandomAccessWatch {
             waited: Duration::ZERO,
             access_units: 0,
             gradual_refresh: 0,
+            without_sets: 0,
             reported: false,
         }
     }
@@ -250,7 +256,18 @@ impl RandomAccessWatch {
         self.waited = Duration::ZERO;
         self.access_units = 0;
         self.gradual_refresh = 0;
+        self.without_sets = 0;
         self.reported = false;
+    }
+
+    /// The access unit [`Self::access_unit`] is told of next is a
+    /// random-access point a wait for one dropped because the parameter sets
+    /// a decoder starts from have not all come since the stream
+    /// discontinuity: the source sends random-access points, and what is
+    /// missing is their sets. Counted, a wait reported as a source sending
+    /// none was a source sending them without the sets.
+    pub(super) fn note_without_sets(&mut self) {
+        self.without_sets += 1;
     }
 
     /// One video access unit, which arrived `at`. `took_random_access`: the
@@ -290,6 +307,7 @@ impl RandomAccessWatch {
             waited: self.waited,
             access_units: self.access_units,
             gradual_refresh: self.gradual_refresh,
+            without_sets: self.without_sets,
         })
     }
 
@@ -424,7 +442,7 @@ mod tests {
         }
         assert_eq!(
             reports,
-            [Change::Missing { waited: T, access_units: 251, gradual_refresh: 11 }],
+            [Change::Missing { waited: T, access_units: 251, gradual_refresh: 11, without_sets: 0 }],
         );
         assert_eq!(
             w.access_unit(after(start, 12_000), true, false, T),
@@ -446,7 +464,7 @@ mod tests {
             .collect();
         assert_eq!(
             reports,
-            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 250 }],
+            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 250, without_sets: 0 }],
         );
     }
 
@@ -488,7 +506,7 @@ mod tests {
         assert_eq!(
             reports,
             [
-                Change::Missing { waited: T, access_units: 250, gradual_refresh: 0 },
+                Change::Missing { waited: T, access_units: 250, gradual_refresh: 0, without_sets: 0 },
                 Change::Found { waited: Duration::from_secs(12) },
             ],
         );
@@ -527,7 +545,7 @@ mod tests {
         assert_eq!(feed(&mut w, start, 346_000, 646_040, Some(2_000)), []);
         assert_eq!(
             feed(&mut w, start, 646_040, 658_000, None),
-            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 0 }],
+            [Change::Missing { waited: T, access_units: 250, gradual_refresh: 0, without_sets: 0 }],
         );
         assert_eq!(
             w.access_unit(after(start, 658_000), true, false, T),

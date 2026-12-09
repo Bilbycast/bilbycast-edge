@@ -574,12 +574,17 @@ fn pat_version(pkt: &[u8], at: usize) -> Option<u8> {
 /// override map moves, in every PAT section that starts in the packet — the
 /// PAT in force and one announcing the next (`current_next_indicator` 0)
 /// alike, in whatever order the source packs them — and recompute the CRC
-/// of each section that changed and ends in the packet. A section running
-/// into the next packet is rewritten as far as this one holds it, its CRC
-/// left as it came, as it always was. Returns the rewritten 188-byte
-/// packet, or `None` when the packet starts no PAT section: a packet
-/// starting no section (PUSI 0) goes out as it came, its first bytes the
-/// rest of a section, not a pointer_field.
+/// of each section that changed and ends in the packet. The section at the
+/// pointer target running into the next packet is rewritten as far as this
+/// one holds it, its CRC left as it came, as it always was; one behind
+/// another section that runs on goes out as it came, as
+/// [`pat_section_offset`] passes it over: rewritten, its CRC, in the next
+/// packet, failed, and a PAT in force packed behind an announced one in a
+/// multiprogramme mux lost the program list for as long as the source
+/// announced. Returns the rewritten 188-byte packet, or `None` when the
+/// packet starts no PAT section: a packet starting no section (PUSI 0) goes
+/// out as it came, its first bytes the rest of a section, not a
+/// pointer_field.
 ///
 /// It rewrote only the section at the pointer target. A source announcing
 /// its next PAT may pack it ahead of the PAT in force, and
@@ -588,8 +593,9 @@ fn pat_version(pkt: &[u8], at: usize) -> Option<u8> {
 /// went out on the overridden one, and a receiver honouring the indicator
 /// lost the program (edge#212).
 fn rewrite_pat(pkt: &[u8], overrides: &TsPidOverridesMap) -> Option<Vec<u8>> {
+    let first = sections_in_packet(pkt).next()?.start;
     let mut buf: Option<Vec<u8>> = None;
-    for s in sections_in_packet(pkt).filter(|s| s.table_id == 0x00) {
+    for s in sections_in_packet(pkt).filter(|s| s.table_id == 0x00 && (s.complete || s.start == first)) {
         let buf = buf.get_or_insert_with(|| pkt.to_vec());
         rewrite_pat_section(buf, s.start, s.section_length, overrides);
     }
@@ -1105,6 +1111,39 @@ mod tests {
                 .collect();
             assert_eq!(announced, [vec![(1, 0x300), (2, 0x120)]], "{order}: the next PAT too");
         }
+    }
+
+    /// A PAT in force packed behind an announced one and running into the
+    /// next packet — a multiprogramme mux announcing its next PAT — goes out
+    /// as it came, CRC valid, as the PAT readers pass it over
+    /// (`pat_section_offset`). Rewritten as far as the first packet holds it,
+    /// its CRC, in the next packet, no longer matched, and receivers dropped
+    /// the PAT in force for as long as the source announced.
+    #[test]
+    fn a_pat_in_force_running_on_behind_an_announced_one_keeps_its_crc() {
+        use crate::engine::ts_parse::{announces_next, mpeg2_crc32};
+        use crate::engine::ts_test_fixtures::next_pat_then_pat_in_force_unit;
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { pmt_pid: Some(0x300), ..Default::default() });
+        let now: Vec<(u16, u16)> = (1..=20).map(|p| (p, 0x1000 + p)).collect();
+        let next: Vec<(u16, u16)> = (1..=20).map(|p| (p, 0x1100 + p)).collect();
+        let unit = next_pat_then_pat_in_force_unit(&next, &now, 0, 0);
+        assert_eq!(unit.len(), 2, "the PAT in force runs into a second packet");
+        let mut r = TsPidOverridesRewriter::new(&m);
+        let mut out = Vec::new();
+        for pkt in &unit {
+            r.process(pkt, &mut out);
+        }
+        let sections = sections_on(&out, PAT_PID);
+        assert_eq!(sections.len(), 2);
+        for s in &sections {
+            assert_eq!(mpeg2_crc32(s), 0, "every PAT section out keeps a valid CRC");
+        }
+        let in_force: Vec<_> = sections.iter().filter(|s| !announces_next(s, 0)).collect();
+        assert_eq!(in_force.len(), 1);
+        assert_eq!(parse_pat_programs_at(in_force[0], 0)[0], (1, 0x1001), "as it came");
+        let announced: Vec<_> = sections.iter().filter(|s| announces_next(s, 0)).collect();
+        assert_eq!(parse_pat_programs_at(announced[0], 0)[0], (1, 0x300), "the announced PAT, whole, rewritten");
     }
 
     /// A PAT packet starting no section (PUSI 0, the rest of a PAT spanning

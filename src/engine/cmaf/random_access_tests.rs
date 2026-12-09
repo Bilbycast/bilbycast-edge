@@ -1355,19 +1355,75 @@ async fn a_restart_with_the_old_audio_arriving_after_it_publishes_the_restarted_
     }
 }
 
+/// A restart under a mux sending its pictures 1.1 s ahead of their audio,
+/// as a hardware encoder does: the old timeline's audio goes on arriving
+/// for 1.1 s after the restart's picture, running a second and more past
+/// where the audio was when it came. The segments after the restart carry
+/// the restarted source's audio, every frame of it from the restart's first
+/// picture at its own time, and none of the old timeline's (each a segment
+/// late, as the audio arrives: the mux holds it more than a segment behind
+/// its pictures). The rule the restart arms was ended by that tail alone,
+/// taken for audio carrying on: the old audio went into the segments after
+/// the restart and the restarted audio, behind it, was dropped as an
+/// overlap — none of it published for four segments.
+#[tokio::test]
+async fn a_restart_under_a_video_lead_over_a_second_publishes_the_restarted_audio() {
+    const GOP: u64 = 100;
+    const LAG: u64 = 99_000;
+    const BACK: u64 = BASE + GOP * PIC_90K + 45_000;
+    let mut out = Direct::on_flow("edge212-restart-video-lead", Duration::from_secs(300)).await;
+    let mut n = 0;
+    for i in 0..2 * GOP {
+        let key = i % GOP == 0;
+        out.at(false, if key { cap_idr() } else { p() }, key, BASE + i * PIC_90K, None).await;
+        while n * AAC_90K + LAG <= i * PIC_90K {
+            out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+            n += 1;
+        }
+    }
+    let mut m = 0;
+    for k in 0..126 {
+        let key = k % 25 == 0;
+        out.pushed(if key { cap_idr() } else { p() }, key, BACK + k * PIC_90K).await;
+        // The old timeline's tail, two frames a picture, ahead of the
+        // restarted audio on the one PID.
+        for _ in 0..2 {
+            if n * AAC_90K < 2 * GOP * PIC_90K {
+                out.aac_pushed(A, n, BASE + n * AAC_90K);
+                n += 1;
+            }
+        }
+        while m * AAC_90K + LAG <= k * PIC_90K && n * AAC_90K >= 2 * GOP * PIC_90K {
+            out.aac_pushed(B, m, BACK + m * AAC_90K);
+            m += 1;
+        }
+    }
+    assert_eq!(out.state.restarts, 1);
+    let segs = published_runs(&out.origin);
+    assert_eq!(segs.len(), 7, "two before the restart, five after");
+    let after: Vec<_> = segs[2..].iter().flat_map(audio_frames).collect();
+    assert!(after.iter().all(|f| f.2 == B), "none of the old timeline's: {after:?}");
+    assert!(after.len() > 150, "{}", after.len());
+    for (i, f) in after.iter().enumerate() {
+        assert_eq!((f.0, f.3), (ts_48k(BACK) + i as u64 * 1_024, i as u32), "every restarted frame, at its own time");
+    }
+}
+
 /// The source at `pics` pictures 25 fps apart, through the output as it
 /// arrives, stamping only its random-access points (`gop` pictures apart)
-/// and stepping its clock back `back` at picture `at` on both tracks — the
-/// audio from the same instant of the source's, a frame every [`AAC_90K`]
-/// muxed `lead` ahead of its pictures (negative: behind), source A's up to
-/// the step and B's after it.
-async fn sparse_source(out: &mut Direct, gop: u64, pics: u64, at: u64, back: u64, lead: i64) {
+/// and stepping its clock `step` at picture `at` on both tracks (negative:
+/// back), behind a stream discontinuity there when `discontinuity` says so
+/// (an input switch) — the audio from the same instant of the source's, a
+/// frame every [`AAC_90K`] muxed `lead` ahead of its pictures (negative:
+/// behind), source A's up to the step and B's after it.
+async fn sparse_source(out: &mut Direct, gop: u64, pics: u64, at: u64, step: i64, lead: i64, discontinuity: bool) {
     let mut n = 0u64;
     let audio_upto = |n: &mut u64, upto: i64| {
         let mut frames = Vec::new();
         while (*n * AAC_90K) as i64 <= upto {
             let own = *n * AAC_90K;
-            let (source, pts) = if own >= at * PIC_90K { (B, BASE + own - back) } else { (A, BASE + own) };
+            let (source, pts) =
+                if own >= at * PIC_90K { (B, (BASE + own).wrapping_add_signed(step)) } else { (A, BASE + own) };
             frames.push(aac_frame(source, *n, pts));
             *n += 1;
         }
@@ -1380,9 +1436,12 @@ async fn sparse_source(out: &mut Direct, gop: u64, pics: u64, at: u64, back: u64
                 out.frame_in(frame).await;
             }
         }
+        if discontinuity && i == at {
+            out.frame_in(DemuxedFrame::Discontinuity).await;
+        }
         if i % gop == 0 {
-            let pts = BASE + i * PIC_90K - if i >= at { back } else { 0 };
-            out.at(false, cap_idr(), true, pts, None).await;
+            let pts = (BASE + i * PIC_90K).wrapping_add_signed(if i >= at { step } else { 0 });
+            out.at(false, from(i as u8, cap_idr()), true, pts, None).await;
         } else {
             out.frame_in(DemuxedFrame::H264 { nalus: p(), pts: 0, is_keyframe: false, pts_known: false, dts: None })
                 .await;
@@ -1421,7 +1480,7 @@ async fn a_sparsely_stamped_source_stepping_back_is_published_as_one_timeline() 
         (100, 100 * PIC_90K + 180_000, -27_000, "edge212-sparse-long-lag"),
     ] {
         let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
-        sparse_source(&mut out, gop, 6 * gop, 3 * gop, back, lead).await;
+        sparse_source(&mut out, gop, 6 * gop, 3 * gop, -(back as i64), lead, false).await;
         assert_eq!(out.state.restarts, 0, "{flow}");
         let (listed, _) = rows(playlists(&out.origin).last().unwrap());
         assert_eq!(listed.len(), 5, "{flow}: {listed:?}");
@@ -1441,6 +1500,61 @@ async fn a_sparsely_stamped_source_stepping_back_is_published_as_one_timeline() 
         assert!(frames.len() as u64 > 4 * gop * PIC_90K / AAC_90K, "{flow}: {}", frames.len());
         for (i, f) in frames.iter().enumerate() {
             assert_eq!((f.0, f.3), (ts_48k(BASE) + i as u64 * 1_024, i as u32), "{flow}: every frame, in step");
+        }
+    }
+}
+
+/// A source stamping only its random-access points whose clock jumps a
+/// second or more between two of them, on both tracks, is published with
+/// its audio and video in step after the jump, with and without a stream
+/// discontinuity at it (an input switch to a backup of the same encoder on
+/// another clock): 2 s forward and 1.5 s back on 2 s GOPs, 3 s back on 4 s
+/// GOPs, half a GOP in, the audio 300 ms ahead of its pictures in the mux
+/// or 300 ms behind. Every segment after the jump has its first picture and
+/// its first audio frame on one offset from the source, the source's own
+/// A/V relation, and no picture under a frame or over two. The span between
+/// the stamps either side of the jump showed a plausible frame — 80 ms, or
+/// 10 ms — which the output's timeline took, the GOP published stretched or
+/// squashed while the audio took the jump as one: every segment after it
+/// had its video two seconds ahead of its audio, or 1.5 or 3 behind, for
+/// good.
+#[tokio::test]
+async fn a_sparsely_stamped_source_jumping_between_its_stamps_is_published_in_step() {
+    for (gop, step, lead, flows) in [
+        (50u64, 180_000i64, -27_000i64, ["edge212-sparse-jump-fwd-lag", "edge212-sparse-switch-fwd-lag"]),
+        (50, 180_000, 27_000, ["edge212-sparse-jump-fwd-lead", "edge212-sparse-switch-fwd-lead"]),
+        (50, -135_000, -27_000, ["edge212-sparse-jump-back-lag", "edge212-sparse-switch-back-lag"]),
+        (50, -135_000, 27_000, ["edge212-sparse-jump-back-lead", "edge212-sparse-switch-back-lead"]),
+        (100, -270_000, -27_000, ["edge212-sparse-jump-long-lag", "edge212-sparse-switch-long-lag"]),
+        (100, -270_000, 27_000, ["edge212-sparse-jump-long-lead", "edge212-sparse-switch-long-lead"]),
+    ] {
+        for (discontinuity, flow) in [false, true].into_iter().zip(flows) {
+            let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+            let at = 3 * gop + gop / 2;
+            sparse_source(&mut out, gop, 8 * gop, at, step, lead, discontinuity).await;
+            let segs = published_runs(&out.origin);
+            let after: Vec<_> = segs.iter().filter(|seg| audio_frames(seg).iter().any(|f| f.2 == B)).collect();
+            assert!(after.len() >= 3, "{flow}: {} segments carry the source after the jump", after.len());
+            // From the first segment whose audio is all the source's after
+            // the jump on: its first picture and first audio frame on one
+            // offset from where the source had them before the jump.
+            for seg in after.iter().skip(1) {
+                let video = &seg[&fmp4::VIDEO_TRACK_ID];
+                let first = audio_frames(seg)[0];
+                assert_eq!(first.2, B, "{flow}");
+                let audio_off = first.0 as i64 - ts_48k(BASE + u64::from(first.3) * AAC_90K) as i64;
+                // The random-access point opening it: picture `m * gop`,
+                // marked with its number's low byte.
+                let mark = video_sources(seg)[0];
+                let pic = (0..8).map(|m| m * gop).find(|i| *i as u8 == mark).expect("a random-access point");
+                let video_off = ts_48k(video.base) as i64 - ts_48k(BASE + pic * PIC_90K) as i64;
+                assert!(
+                    (video_off - audio_off).abs() <= 1_024,
+                    "{flow}: picture {pic}: video {video_off}, audio {audio_off}"
+                );
+                let each: Vec<u32> = video.samples.iter().map(|s| s.0).collect();
+                assert!(each.iter().all(|d| (PIC_90K..=2 * PIC_90K).contains(&u64::from(*d))), "{flow}: {each:?}");
+            }
         }
     }
 }
@@ -2037,6 +2151,90 @@ async fn a_point_a_seams_wait_drops_does_not_end_a_reported_wait() {
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].0, "cmaf_random_access_found");
+}
+
+/// A seam's wait reported while it runs — the source's pictures arriving
+/// slower than they present, so the wait's video counts past the threshold
+/// before the seam's own limit on the source's decode time — says what ends
+/// it: a random-access point past the media the seam left, an H.264
+/// gradual-refresh recovery point past it, or any picture once the limit
+/// has run since the seam. It said "until one arrives", a random-access
+/// point alone, as of a switch's wait — which a switch's wait a seam met,
+/// giving way to nothing else, still says.
+#[tokio::test]
+async fn a_seams_wait_reported_says_what_ends_it() {
+    for switch in [false, true] {
+        let mut out = Direct::new().await;
+        out.config.low_latency = true;
+        out.config.chunk_duration_ms = 200;
+        let idr = |source| from(source, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+        out.at(false, idr(A), true, BASE, None).await;
+        for i in 1..50 {
+            out.at(false, from(A, p()), false, BASE + i * 3_600, None).await;
+        }
+        if switch {
+            out.frame_in(DemuxedFrame::Discontinuity).await;
+        }
+        // The encoder restarts ten pictures back, behind a published part.
+        out.at(false, idr(B), true, BASE + 40 * 3_600, None).await;
+        let seg = out.state.video_seg.as_ref().unwrap();
+        assert!(seg.awaiting_past_a_seam(), "switch {switch}");
+        assert_eq!(seg.awaiting_past_a_seam_alone(), !switch);
+        assert_eq!(random_access_events(&mut out.rx), []);
+        for i in 41..60 {
+            out.gap(Duration::from_millis(560));
+            out.at(false, from(B, p()), false, BASE + i * 3_600, None).await;
+        }
+        assert!(out.state.video_seg.as_ref().unwrap().awaiting_past_a_seam());
+        let raised = random_access_events(&mut out.rx);
+        assert_eq!(raised.len(), 1, "switch {switch}: {raised:?}");
+        let (code, details, message) = &raised[0];
+        assert_eq!(code, "cmaf_no_random_access");
+        assert_eq!(details["segment_open"], true);
+        assert!(message.contains("the open segment cannot close"), "{message}");
+        let gives_way = [
+            "past the media a seam left",
+            "gradual-refresh recovery point past it",
+            "once 10 s of the source's video has run since the seam",
+        ];
+        for words in gives_way {
+            assert_eq!(message.contains(words), !switch, "switch {switch}: {message}");
+        }
+        assert_eq!(message.contains("until one arrives"), switch, "switch {switch}: {message}");
+    }
+}
+
+/// After an input switch, a source whose random-access points come without
+/// the parameter sets a decoder starts from — the sets sent only at its
+/// start, or out of band — has its points dropped by the switch's wait, and
+/// the report says so: `no_parameter_sets`, counting them. It said the
+/// source had sent no IDR.
+#[tokio::test]
+async fn random_access_points_without_their_sets_are_reported_as_such() {
+    let mut out = Direct::new().await;
+    out.idr(vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]).await;
+    out.run(GOP as usize, |_| p()).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    for i in 0..PAST {
+        if i % GOP as usize == 0 {
+            out.idr(vec![AUD.to_vec(), idr_slice()]).await;
+        } else {
+            out.au(p()).await;
+        }
+    }
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_random_access());
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    let (code, details, message) = &raised[0];
+    assert_eq!(code, "cmaf_no_random_access");
+    assert_eq!(details["reason"], "no_parameter_sets");
+    let (access_units, _) = counted(details);
+    let points = access_units.div_ceil(GOP as usize);
+    assert!(
+        message.contains(&format!("its {points} random-access points came without the SPS / PPS")),
+        "{message}"
+    );
+    assert!(!message.contains("has sent no IDR"), "{message}");
 }
 
 /// A change of parameter sets asked for at a random-access point the

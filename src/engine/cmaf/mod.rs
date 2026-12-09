@@ -939,8 +939,8 @@ struct CmafState {
     /// a gap — the open-segment cap's, or a restart's ([`AudioFloor`]).
     audio_floor: Option<AudioFloor>,
     /// A restart of the source's video the audio has yet to show itself on
-    /// one side of: the newest audio buffered when it came
-    /// ([`arm_audio_restart`]).
+    /// one side of: the later of the newest audio buffered when it came and
+    /// the old timeline's last picture ([`arm_audio_restart`]).
     audio_restart: Option<u64>,
     /// An input switch the audio has yet to settle after
     /// ([`arm_audio_switch`]), what switches have done to the audio, and when
@@ -2737,6 +2737,12 @@ async fn handle_video(
         }
         _ => (false, false),
     };
+    // A random-access point the wait for one took as an ordinary access
+    // unit, its parameter sets not all come since the stream discontinuity
+    // (`passthrough_track_ready`): the source sends them, without the sets.
+    if random_access && taken == Some(false) {
+        state.random_access.note_without_sets();
+    }
     watch_random_access(
         state,
         codec,
@@ -2775,11 +2781,24 @@ fn watch_random_access(
     };
     match change {
         None => {}
-        Some(random_access::Change::Missing { waited, access_units, gradual_refresh }) => {
+        Some(random_access::Change::Missing { waited, access_units, gradual_refresh, without_sets }) => {
             let (reason, why) = if state.video_seg.is_none() {
                 (
                     "no_parameter_sets",
                     "the source has sent no SPS / PPS the track can be built from".to_string(),
+                )
+            } else if without_sets > 0 {
+                let sets = match codec {
+                    VideoCodec::H264 => "SPS / PPS",
+                    VideoCodec::H265 => "VPS / SPS / PPS",
+                };
+                (
+                    "no_parameter_sets",
+                    format!(
+                        "its {without_sets} random-access points came without the {sets} a \
+                         decoder starts from, which have not all arrived since the stream \
+                         discontinuity"
+                    ),
                 )
             } else if gradual_refresh > 0 {
                 (
@@ -2802,15 +2821,36 @@ fn watch_random_access(
             // switch — is open. Where the access units go into it (the
             // source's own, running on), a low-latency output publishes them
             // as its parts until the open-segment cap closes it
-            // (`VideoSegmenter::cap_open_segments`; the threshold is at most
-            // 30 s, so this comes first). Where a wait drops every one —
-            // after an input switch, or a seam whose overlap reached media
-            // already released — nothing is added to it and nothing is
-            // published, low-latency parts included, until the wait ends or
-            // the cap closes it, 60 s from its start.
+            // (`VideoSegmenter::cap_open_segments`): at 60 s, past the
+            // threshold (30 s at most), or at 48 MiB, which a source past
+            // about 13 Mbit/s (40 Mbit/s at the 10 s threshold) reaches
+            // first — the segment then closed, the video dropped until a
+            // random-access point, and no segment open here. Where a wait
+            // drops every one — after an input switch, or a seam whose
+            // overlap reached media already released — nothing is added to
+            // it and nothing is published, low-latency parts included, until
+            // the wait ends or the cap closes it, 60 s from its start; a
+            // seam's wait ends on a random-access point past the media the
+            // seam left, an H.264 gradual-refresh recovery point past it, or
+            // the first picture past it once the threshold's length of the
+            // source's video has run since the seam (`segmenter::WaitEnd`).
             let open = state.video_seg.as_ref().filter(|s| s.open_segment_base_dts_90k().is_some());
             let segment_open = open.is_some();
-            let msg = if open.is_some_and(|s| !s.awaiting_random_access()) {
+            let msg = if open.is_some_and(VideoSegmenter::awaiting_past_a_seam_alone) {
+                format!(
+                    "CMAF output '{}': the open segment cannot close after {:.0} s of video \
+                     ({access_units} access units) with no random-access point: {why}; the \
+                     video is dropped, nothing added to the open segment and no part or \
+                     segment published, until a random-access point past the media a seam \
+                     left arrives — or an H.264 gradual-refresh recovery point past it, or \
+                     the first picture past it once {:.0} s of the source's video has run \
+                     since the seam — or until the segment is closed {} s from its start",
+                    config.id,
+                    waited.as_secs_f64(),
+                    threshold.as_secs_f64(),
+                    segmenter::OPEN_SEGMENT_CAP_90K / 90_000,
+                )
+            } else if open.is_some_and(|s| !s.awaiting_random_access()) {
                 format!(
                     "CMAF output '{}': the open segment has had no random-access point to close \
                      on for {:.0} s ({access_units} access units): {why}; it is closed at {} s \
@@ -3027,8 +3067,8 @@ async fn push_video_sample(
     // fragment is built below (a low-latency fragment carries none).
     let audio_after_restart_close =
         outcome.restart.is_some() && outcome.completed_video.is_some() && !config.low_latency;
-    if outcome.restart.is_some() {
-        arm_audio_restart(state);
+    if let Some(restart) = outcome.restart {
+        arm_audio_restart(state, &restart);
     }
     // A segment with nothing before it to carry the audio buffered has
     // opened: the output's first, whose audio from before its first
@@ -3669,12 +3709,23 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
 /// picture ([`AudioFloor`]), the floor held while the arm is: old audio
 /// arriving late is past it.
 ///
+/// "Forward of where it was" is measured from the later of the newest audio
+/// buffered and the old timeline's last picture (`Restart::last_dts_90k`):
+/// a mux sending its pictures ahead of their audio — 1.1 s, a hardware
+/// encoder's — goes on sending the old timeline's audio up to that picture
+/// after the restart, and measured from the audio buffered alone, that
+/// tail ran a second forward of it and ended the arm: the old audio went
+/// into the segments after the restart, the restarted audio dropped behind
+/// it as an overlap.
+///
 /// Restarted audio that arrives ahead of the restart's first picture — a
 /// mux sending it ahead of its pictures — comes before the arm, and is
 /// dropped behind the old timeline's as an overlap: the segment after the
 /// restart opens without its first moments of audio.
-fn arm_audio_restart(state: &mut CmafState) {
-    state.audio_restart = state.last_audio_buffered_90k;
+fn arm_audio_restart(state: &mut CmafState, restart: &Restart) {
+    let old_end = restart.last_dts_90k & ((1 << 33) - 1);
+    state.audio_restart =
+        state.last_audio_buffered_90k.map(|a| if timeline::circ(old_end, a) > 0 { old_end } else { a });
 }
 
 /// Arm "the new source wins" for the audio at a stream discontinuity — the

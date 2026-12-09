@@ -837,6 +837,19 @@ impl VideoSegmenter {
         self.awaiting.as_ref().is_some_and(|w| w.past.is_some())
     }
 
+    /// True while the wait running is a seam's alone, which gives way past
+    /// the media the seam left to an H.264 gradual-refresh recovery point,
+    /// or to any picture once the seam's limit has run
+    /// (`RandomAccessWait::gives_way_at`) — not one a stream discontinuity
+    /// or a gap armed, nor while a rotation waits.
+    pub fn awaiting_past_a_seam_alone(&self) -> bool {
+        self.pending_track.is_none()
+            && self
+                .awaiting
+                .as_ref()
+                .is_some_and(|w| w.past.is_some() && !w.discontinuity && w.gap.is_none())
+    }
+
     /// Whether the segment open now is the first of its generation — the
     /// low-latency path advertises a segment before it closes, so it needs
     /// the answer `CompletedSegment` will carry before that exists.
