@@ -2779,6 +2779,64 @@ mod tests {
         then_stop(&fm, checks).await;
     }
 
+    /// A source that has its PCR on a PID of its own, end to end: what reaches
+    /// a UDP input — its PAT, a PMT naming PCR PID 0x1FE, the PCR there, the ES
+    /// on 256 and 257 — goes out of the assembled flow with the PCR on out_pid
+    /// 512, the PMT's PCR_PID (edge#233: none went out at all, and the PMT
+    /// named a PCR_PID without one). A swap that takes the plan off the input
+    /// lets go of its PCR PID.
+    #[tokio::test]
+    async fn an_assembled_program_carries_a_pcr_on_a_pid_of_its_own() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
+        use std::time::Duration;
+        let fm = make_fm();
+        let on = |id: &str| assembly_of(id, &[pid_source(id, 256), pid_source(id, 257)]);
+        let port = 42140;
+        let runtime = fm
+            .create_flow(assembled_flow(port, &["a", "b"], "a", &on("a")))
+            .await
+            .expect("create_flow");
+        let checks = {
+            let (bus, runtime) = (fm.node_es_bus(), runtime.clone());
+            let mut out = runtime.broadcast_tx.subscribe();
+            async move {
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                let pat = pat_section(&[(1, 0x1000)], 0);
+                let pmt = pmt_section(1, 0, 0x1FE, &[], &[(0x1B, 256, &[]), (0x0F, 257, &[])]);
+                let psi = packetize_sections(0, &[&pat], 0).into_iter().chain(packetize_sections(0x1000, &[&pmt], 0));
+                let psi: Vec<u8> = psi.flatten().collect();
+                let mut seen = Vec::new();
+                for i in 0..100u64 {
+                    let stamp = 900_000_000 + 3_600 * i;
+                    let mut datagram = psi.clone();
+                    for (pid, pcr) in [(0x1FE, true), (256, false), (257, false)] {
+                        datagram.extend_from_slice(&es_packet(pid, stamp, pcr).payload);
+                    }
+                    let _ = sock.send_to(&datagram, ("127.0.0.1", port));
+                    seen.extend(es_out(&mut out, &[512, 513], Duration::from_millis(40)).await);
+                    if seen.iter().filter(|s| s.0 == 512 && s.1.is_some()).count() >= 5 {
+                        break;
+                    }
+                }
+                let pcrs = seen.iter().filter(|s| s.0 == 512 && s.1.is_some()).count();
+                assert!(pcrs >= 5, "the source's PCR on the PCR_PID: {seen:?}");
+                assert!(seen.iter().any(|s| s.0 == 513 && s.2.is_some()), "and the ES: {seen:?}");
+                assert_eq!(pmt_pcr_pid(&mut out).await, 512);
+                assert_eq!(bus.sender_for("a", 0x1FE, 0).receiver_count(), 1);
+
+                runtime.replace_assembly(on("b"), None).await.expect("swap off the input");
+                for _ in 0..300 {
+                    if bus.sender_for("a", 0x1FE, 0).receiver_count() == 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("the PCR PID is still read");
+            }
+        };
+        then_stop(&fm, checks).await;
+    }
+
     /// An input an input-host flow owns, read by an assembled flow: the host,
     /// a passthrough flow, runs no demuxer, so the assembled flow holds the
     /// input's — at its start, and at a plan swap that brings the input,

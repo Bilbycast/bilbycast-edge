@@ -311,6 +311,14 @@ struct ClockAnchor {
     established: bool,
 }
 
+/// Whose stream a [`TsPtsRewriter`] rewrites, for the scope of its events.
+enum EventScope {
+    /// An input's.
+    Input(String),
+    /// A flow's assembled output.
+    Flow(String),
+}
+
 /// PCR + PES PTS/DTS rewriter — single instance per input, holds an
 /// `Arc<AvSyncPacer>` and a shared clock anchor.
 pub struct TsPtsRewriter {
@@ -382,8 +390,9 @@ pub struct TsPtsRewriter {
     clock_passthrough_unlearned: bool,
     /// One-shot DI=1 owed to the next emitted PCR (clock domain change).
     pending_di: bool,
-    /// Event sink for `clock_rewrite_pmt_not_learned`: `(sender, input_id)`.
-    event_sink: Option<(crate::manager::events::EventSender, String)>,
+    /// Event sink for `clock_rewrite_pmt_not_learned` and
+    /// `clock_rewrite_no_pcr`, and whose stream the events are about.
+    event_sink: Option<(crate::manager::events::EventSender, EventScope)>,
     /// Per-PID continuity counter the rewriter has emitted on PSI PIDs
     /// (PAT + every learned PMT PID). The rewriter takes ownership of
     /// CC on these PIDs so PSI_RR injection of cached PAT/PMT bytes
@@ -571,14 +580,47 @@ impl TsPtsRewriter {
     }
 
     /// Wire the manager event sender so the rewriter can report that it
-    /// fell back to the source clock because no PMT could be learned
-    /// (`clock_rewrite_pmt_not_learned`, input-scoped).
+    /// fell back to the source clock (`clock_rewrite_pmt_not_learned`,
+    /// `clock_rewrite_no_pcr`), input-scoped: the rewriter of an input.
     pub fn set_event_sink(
         &mut self,
         sender: crate::manager::events::EventSender,
         input_id: impl Into<String>,
     ) {
-        self.event_sink = Some((sender, input_id.into()));
+        self.event_sink = Some((sender, EventScope::Input(input_id.into())));
+    }
+
+    /// [`Self::set_event_sink`] for the rewriter of a flow's assembled
+    /// output (the PID-bus assembler's), whose events are the flow's: its
+    /// stream is no one input's.
+    pub fn set_flow_event_sink(
+        &mut self,
+        sender: crate::manager::events::EventSender,
+        flow_id: impl Into<String>,
+    ) {
+        self.event_sink = Some((sender, EventScope::Flow(flow_id.into())));
+    }
+
+    /// Raise a Warning in the event sink's scope, if it has one.
+    fn warn(&self, message: &str, details: serde_json::Value) {
+        use crate::manager::events::{EventSeverity, category};
+        match self.event_sink.as_ref() {
+            Some((sender, EventScope::Input(input_id))) => sender.emit_input_with_details(
+                EventSeverity::Warning,
+                category::FLOW,
+                format!("Input '{input_id}': {message}"),
+                input_id,
+                details,
+            ),
+            Some((sender, EventScope::Flow(flow_id))) => sender.emit_flow_with_details(
+                EventSeverity::Warning,
+                category::FLOW,
+                format!("Flow '{flow_id}': assembled output: {message}"),
+                flow_id,
+                details,
+            ),
+            None => {}
+        }
     }
 
     /// Attach the per-input edge-added A/V skew reporter. The rewriter
@@ -1119,19 +1161,14 @@ impl TsPtsRewriter {
             PES_HOLD_WINDOW_27MHZ / 27_000
         );
         tracing::warn!(?pcr_pids, error_code = "clock_rewrite_no_pcr", "ts_pts_rewriter: {message}");
-        if let Some((sender, input_id)) = self.event_sink.as_ref() {
-            sender.emit_input_with_details(
-                crate::manager::events::EventSeverity::Warning,
-                crate::manager::events::category::FLOW,
-                format!("Input '{input_id}': {message}"),
-                input_id,
-                serde_json::json!({
-                    "error_code": "clock_rewrite_no_pcr",
-                    "pcr_pids": pcr_pids,
-                    "waited_ms": PES_HOLD_WINDOW_27MHZ / 27_000,
-                }),
-            );
-        }
+        self.warn(
+            &message,
+            serde_json::json!({
+                "error_code": "clock_rewrite_no_pcr",
+                "pcr_pids": pcr_pids,
+                "waited_ms": PES_HOLD_WINDOW_27MHZ / 27_000,
+            }),
+        );
     }
 
     /// Anchor offset in 90 kHz ticks (= (anchor.out_27mhz -
@@ -1707,19 +1744,14 @@ impl TsPtsRewriter {
             ROLES_UNLEARNED_WINDOW_27MHZ / 27_000
         );
         tracing::warn!(?pmt_pids, error_code = "clock_rewrite_pmt_not_learned", "ts_pts_rewriter: {message}");
-        if let Some((sender, input_id)) = self.event_sink.as_ref() {
-            sender.emit_input_with_details(
-                crate::manager::events::EventSeverity::Warning,
-                crate::manager::events::category::FLOW,
-                format!("Input '{input_id}': {message}"),
-                input_id,
-                serde_json::json!({
-                    "error_code": "clock_rewrite_pmt_not_learned",
-                    "pmt_pids": pmt_pids,
-                    "waited_ms": ROLES_UNLEARNED_WINDOW_27MHZ / 27_000,
-                }),
-            );
-        }
+        self.warn(
+            &message,
+            serde_json::json!({
+                "error_code": "clock_rewrite_pmt_not_learned",
+                "pmt_pids": pmt_pids,
+                "waited_ms": ROLES_UNLEARNED_WINDOW_27MHZ / 27_000,
+            }),
+        );
     }
 }
 
