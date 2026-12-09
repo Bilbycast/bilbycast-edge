@@ -7,13 +7,13 @@
 //! A segment starts, and the open one closes, only on one: an H.264 IDR, an
 //! H.264 intra picture carrying a recovery point with `recovery_frame_cnt`
 //! 0, or an HEVC IRAP. A source with none of those — gradual decoding
-//! refresh alone, intra pictures with no recovery-point message, or a feed
-//! whose random-access points are further apart than a player waits —
-//! publishes `init.mp4` and no segment, or holds open the segment its last
-//! one opened, and until edge#212 it did either without a word. H.264
-//! sources whose only random-access points were recovery points (IDR-less
-//! DVB) were the common case, and they now start segments; what is left is
-//! reported.
+//! refresh alone, intra pictures with no recovery-point message — publishes
+//! `init.mp4` and no segment, or holds open the segment its last one opened,
+//! and until edge#212 it did either without a word; a feed whose
+//! random-access points are further apart than the wait below publishes
+//! segments as long as its GOP. H.264 sources whose only random-access points
+//! were recovery points (IDR-less DVB) were the common case, and they now
+//! start segments; what is left is reported.
 //!
 //! [`RandomAccessWatch`] times a **wait**: the video arriving since the last
 //! random-access point the segmenter took, or since the output started. A

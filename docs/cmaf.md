@@ -289,12 +289,16 @@ HEVC source with CRAs:
 A source that still gives the segmenter nowhere to start or close a
 segment — gradual decoding refresh alone (an intra-refresh encoder, whether
 joined after its one IDR or caught at it), intra pictures with no recovery
-point, random-access points further apart than the wait below, or no
-parameter sets at all — publishes nothing, as before: no segment at all, or
-none after the one its last random-access point opened, which standard mode
-then holds in memory, unpublished, for as long as the source runs (a
-low-latency output keeps publishing that segment's parts, and its playlist
-keeps advertising them). What changed is that it is reported.
+point, or no parameter sets at all — publishes nothing, as before: no
+segment at all, or none after the one its last random-access point opened,
+which standard mode then holds in memory, unpublished, for as long as the
+source runs (a low-latency output keeps publishing that segment's parts, and
+its playlist lists every one of them, growing with each; see [Known
+limitations](#known-limitations)). A source whose random-access points are
+further apart than the wait below does publish segments: each random-access
+point at or past the target closes the open one, so its segments are as long
+as its GOP, longer than `segment_duration_secs`. What changed is that both
+are reported.
 
 Each passthrough output times a **wait**: the video that has arrived since
 the last random-access point the segmenter took, or since the output
@@ -1980,11 +1984,15 @@ backward decode steps to none.
   at or past the target closes it. A source that sends none after the one
   that opened it — an intra-refresh encoder caught at its one IDR, or an
   input switch to a source with none — grows it, unpublished, for as long as
-  it runs: about 3.6 GB an hour at 8 Mb/s. It is reported, as Warning
+  it runs: about 3.6 GB an hour at 8 Mb/s. A low-latency output sends the
+  segment's samples out as parts as they come, so the samples do not pile up
+  there, but its list of the open segment's parts does: every part stays
+  listed in the playlist, which is rebuilt and PUT after each part — after an
+  hour of 500 ms parts, some 7,200 `#EXT-X-PART` rows, a playlist of about
+  400 KB PUT twice a second, and still growing. Either is reported, as Warning
   `cmaf_no_random_access` with `segment_open: true` after max(10 s, three
   segments) (see [Random-access points](#random-access-points)), not
-  bounded. A low-latency output sends the segment's samples out as parts as
-  they come, so they do not pile up there.
+  bounded.
 - **A source with several SPS: `avcC` and `@codecs` read the lowest-id
   one.** The `avcC` profile, compatibility and level bytes and the DASH
   `@codecs` string are read from the lowest-id SPS — for `avcC`, what FFmpeg
