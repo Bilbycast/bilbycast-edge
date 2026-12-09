@@ -767,18 +767,22 @@ new id, as above).
   not, the last of an id winning. A set replaced under its id with new bytes
   always wins, and a random-access point's own sets — the latest in decode
   order — win over what was sent before it.
-- **An access unit carrying an SPS or VPS the table does not hold byte for
+- **An access unit bringing an SPS or VPS the table does not hold byte for
   byte** — a new id, or other bytes under a held one — starts a new coded
-  sequence, a random-access point or not, and from there the table records
-  which ids of each kind arrive. While a sequence waits for its
-  random-access point, another such access unit starts it again only if it
-  is itself a random-access point, or carries a set of any kind that
-  replaces, with other bytes, one that sequence sent; otherwise it joins it.
-  A source that sends its sets ahead of its IDR, each in an access unit of
-  its own or riding pictures, two SPS ids among them, is one sequence, not a
-  run of them each dropping the last; and a random-access point bringing a
-  new SPS or VPS leaves each kind it carries at exactly its own sets, as
-  every random-access point carrying a kind did before edge#212.
+  sequence where it is a random-access point, or where it replaces, with
+  other bytes, a set the table holds under that id (the SPS or VPS itself,
+  or a PPS beside it), and from there the table records which ids of each
+  kind arrive. One bringing only new ids between random-access points,
+  replacing nothing, starts nothing: its sets are merged in like a PPS sent
+  there, so a source that adds an SPS id mid-stream, or sends two each
+  riding pictures in turn, keeps every one. While a sequence waits for its
+  random-access point, another access unit that would start one starts it
+  again only if it replaces, with other bytes, a set of any kind that the
+  sequence sent; otherwise it joins it. So a random-access point bringing a
+  new SPS or VPS with no sequence open leaves each kind it carries at
+  exactly its own sets, as every random-access point carrying a kind did
+  before edge#212, and a source whose changed sets come ahead of its IDR,
+  set by set, is one sequence, the IDR adding its own.
 - **At the first random-access point** (one a segment can start on, as
   [Random-access points](#random-access-points) says) at or after that start,
   each kind the new sequence has sent is cut down to exactly the ids it sent,
@@ -816,29 +820,32 @@ its predecessor's extra ids go. So:
   [Known limitations](#known-limitations).
 - A source that changes underneath drops its predecessor's extra ids at its
   first random-access point, whether its new sets ride that point or come in
-  an access unit ahead of it. A new source whose SPS (and VPS) is byte for
-  byte the old one's is the same sequence: the old extra ids stay, and parse
-  against that same SPS.
+  an access unit ahead of it replacing a set the table holds — as they do
+  from an encoder that numbers its sets from 0 like its predecessor. A new
+  source whose SPS (and VPS) is byte for byte the old one's is the same
+  sequence: the old extra ids stay, and parse against that same SPS. New
+  sets sent ahead of the random-access point under ids none of the old sets
+  have, replacing nothing, are merged in beside them, since nothing tells
+  them from one source adding an SPS id: the old extra ids stay, as they did
+  before edge#212, when a random-access point carrying no sets cut nothing.
 - Every stream discontinuity starts the table again, dropping what the old
   source sent before the switch. Until the next sets arrive the table is
   incomplete and the track stays as it is. It is not a clean cut: on a
   switch that keeps the video PID and codec, the old source's last picture
   is still being reassembled when the switch is seen, and reaches the table
   after the reset — a picture, or a PES of its parameter sets alone. If it
-  carries parameter sets they are in the new table. They open a sequence
-  only if they include an SPS or VPS, and the new source's first SPS or VPS
-  the table does not hold byte for byte starts it again where it rides the
-  new source's random-access point, or comes with a set replacing, with
-  other bytes, one the old unit sent — as it does when both sources number
-  from 0 (SPS0, PPS0); if they are PPSs alone, the new source's first SPS
-  starts the sequence, being new to the fresh table whatever its bytes.
-  Either way the new source's first random-access point drops the old unit's
-  extra ids. They stay in two cases: the old unit carried the new source's
-  SPS (and VPS) byte for byte — the same sequence, and they parse against
-  it; or the new source sends its sets ahead of its random-access point
-  under ids none of the old unit's sets have, which nothing in the table
-  tells from one source sending two SPS ids (they stayed then before
-  edge#212 too: a random-access point carrying no sets cut nothing).
+  carries parameter sets they are in the new table, as new ids that replace
+  nothing, so they open no sequence. The new source's SPS or VPS starts one
+  where it rides the new source's random-access point, or where its sets
+  come ahead of that point replacing one of the old unit's with other bytes
+  — as they do when both sources number from 0 (SPS0, PPS0) — and the new
+  source's first random-access point drops the old unit's extra ids. They
+  stay in two cases: the old unit carried the new source's SPS (and VPS)
+  byte for byte — the same sequence, and they parse against it; or the new
+  source sends its sets ahead of its random-access point under ids none of
+  the old unit's sets have, which nothing in the table tells from one source
+  adding an SPS id (they stayed then before edge#212 too: a random-access
+  point carrying no sets cut nothing).
 
 A parameter set is stored under the id it names. One that names none — cut
 short (a PES truncated by loss can end on a one-byte NAL), an id out of the
@@ -2030,7 +2037,17 @@ backward decode steps to none.
   own PPS rather than the demuxer's look-ahead. A source that changes the
   bytes of an id it sends only between random-access points, GOP after GOP,
   rotates at each random-access point after a change (a short segment, an
-  `#EXT-X-DISCONTINUITY` and a new init each time). Following all of this
+  `#EXT-X-DISCONTINUITY` and a new init each time). Two shapes the table
+  cannot tell from a switch's keep the rule from before edge#212. A
+  random-access point bringing an SPS id the table does not hold defines
+  each kind it carries, so a source sending SPS0 and PPS0 in a PES of their
+  own ahead of each IDR, the IDR carrying SPS1 and PPS1, loses SPS0 and
+  PPS0 at the first IDR after an output's start or a switch from another
+  source: the pictures naming PPS0 in that GOP do not decode, and the next
+  GOP's sets bring them back in one more generation (before edge#212 they
+  never came back). And new sets sent ahead of a random-access point under
+  ids none of the held sets have — an encoder changed underneath that
+  renumbers its sets — stay beside the old ones. Following all of this
   exactly needs in-band parameter sets (`avc3` / `hev1` sample entries),
   which iOS Safari refuses for HEVC (see [HEVC `hvc1` vs `hev1`](#hevc-hvc1-vs-hev1)).
 - **A segment that opens on an open-GOP picture is still called

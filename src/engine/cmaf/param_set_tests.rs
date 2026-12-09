@@ -495,11 +495,15 @@ async fn the_old_sources_last_picture_after_a_discontinuity() {
 /// The same switch where what reaches the fresh table from the old source is
 /// a PES of its parameter sets alone — the old source sends them ahead of
 /// each IDR — and the new source numbers its SPS otherwise: SPS1, with a PPS0
-/// naming it, on its IDR. The new SPS on a random-access point starts the
-/// sequence the old sets opened again, so that point leaves each kind at the
-/// new source's sets: the old SPS0 — the lowest id, which would drive the
-/// `avcC` profile, level and dimensions — and PPS1 go. While a new SPS joined
-/// an open sequence until a picture had gone by in it, they stayed.
+/// naming it, on its IDR. The old sets are new ids in the fresh table and
+/// replace nothing, so they open no sequence; the new SPS on a random-access
+/// point starts one, and that point leaves each kind at the new source's
+/// sets: the old SPS0 — the lowest id, which would drive the `avcC` profile,
+/// level and dimensions — and PPS1 go. While the old sets opened a sequence
+/// that a new SPS joined until a picture had gone by in it, they stayed. A
+/// single source sending its own lead-in of sets ahead of an IDR that brings
+/// another SPS id has this shape too, and pays for it
+/// (`a_lead_in_with_another_sps_id_than_its_idr_loses_its_first_gop`).
 #[tokio::test]
 async fn the_old_sources_last_parameter_sets_after_a_discontinuity() {
     let a = [h264_sps(0, 0xA1), h264_pps(0, 0xA1), h264_pps(1, 0xA1)];
@@ -663,6 +667,125 @@ fn an_unrelated_rotation_keeps_a_sporadic_pps() {
     let pps: Vec<&Vec<u8>> = out.track().param_sets.pps.iter().map(|p| &p.nal).collect();
     assert_eq!(pps, vec![&h264_pps(0, 2), &h264_pps(1, 1)]);
     assert!(out.undecodable().iter().all(|b| b.0 == 1), "GOP 3's PPS1 pictures decode");
+}
+
+/// A source whose IDRs carry no parameter sets, sending {SPS0, PPS0} riding
+/// a picture in even GOPs and {SPS1, PPS1} in odd ones, its pictures naming
+/// PPS0 and PPS1 in turn: one rotation, at the IDR after SPS1 first came,
+/// and the init holds both SPS and both PPS from there on. Each new SPS id
+/// used to start a sequence and the next IDR cut the table down to it, so
+/// the init swung between the two — a new generation, a
+/// `#EXT-X-DISCONTINUITY` and a GOP of undecodable pictures nearly every
+/// GOP, for as long as the source ran (edge#212).
+#[test]
+fn two_sps_ids_sent_between_idrs_in_turn_rotate_once() {
+    let mut out = Out::new(VideoCodec::H264);
+    for gop in 0..12u32 {
+        out.feed(vec![h264_slice(true, 0)], true);
+        for i in 1..25u32 {
+            let mut au = Vec::new();
+            let mut name = i % 2;
+            if i == 10 {
+                name = gop % 2;
+                au.extend([h264_sps(name, 1), h264_pps(name, 1)]);
+            }
+            au.push(h264_slice(false, name));
+            out.feed(au, false);
+        }
+    }
+    out.feed(vec![h264_slice(true, 0)], true);
+    assert_eq!(out.run.inits, vec![(0, vec![0]), (1, vec![0, 1])], "one rotation, over twelve GOPs");
+    let ids = |list: &[ParamSet]| list.iter().map(|p| p.id).collect::<Vec<u32>>();
+    assert_eq!(ids(&out.track().param_sets.sps), vec![0, 1]);
+    let bad = out.undecodable();
+    assert!(!bad.is_empty() && bad.iter().all(|b| b.0 == 0), "only the first GOP's PPS1 pictures: {bad:?}");
+}
+
+/// A source that sent its sets once, on its first IDR, and adds SPS1 and
+/// PPS1 riding a picture later, every IDR bare: one rotation, and the init
+/// keeps SPS0 and PPS0 beside the new pair. The new SPS id used to start a
+/// sequence that the next IDR cut down to it, so the init lost SPS0 and PPS0
+/// for good and every picture naming PPS0 from then on failed (edge#212).
+#[test]
+fn an_sps_id_added_mid_stream_keeps_the_first() {
+    let mut out = Out::new(VideoCodec::H264);
+    for gop in 0..6u32 {
+        let mut idr = Vec::new();
+        if gop == 0 {
+            idr.extend([h264_sps(0, 1), h264_pps(0, 1)]);
+        }
+        idr.push(h264_slice(true, 0));
+        out.feed(idr, true);
+        for i in 1..25u32 {
+            let mut au = Vec::new();
+            let name = u32::from(gop >= 2 && i % 3 == 0);
+            if gop == 2 && i == 3 {
+                au.extend([h264_sps(1, 1), h264_pps(1, 1)]);
+            }
+            au.push(h264_slice(false, name));
+            out.feed(au, false);
+        }
+    }
+    out.feed(vec![h264_slice(true, 0)], true);
+    assert_eq!(out.run.inits, vec![(0, vec![0]), (1, vec![0, 1])]);
+    let ids = |list: &[ParamSet]| list.iter().map(|p| p.id).collect::<Vec<u32>>();
+    assert_eq!(ids(&out.track().param_sets.sps), vec![0, 1]);
+    let bad = out.undecodable();
+    assert!(!bad.is_empty() && bad.iter().all(|b| b.0 == 2), "only GOP 2's PPS1 pictures: {bad:?}");
+}
+
+/// What the rule gives up (`param_sets`, module docs). A source sending
+/// {SPS0, PPS0} in a PES of their own ahead of each IDR, the IDR carrying
+/// {SPS1, PPS1}, its pictures naming PPS0 and PPS1 in turn. At the output's
+/// start the lead-in's sets are new ids replacing nothing, so they open no
+/// sequence, and the IDR, bringing an SPS the table does not hold, defines
+/// each kind it carries: SPS0 and PPS0 go. The first GOP's PPS0 pictures
+/// decode against an init without PPS0, and the next lead-in brings them
+/// back in one more generation. A switch from another source costs the same
+/// again; a discontinuity under which this source carries on costs nothing,
+/// since its init already holds both. The table cannot tell the lead-in from
+/// the old source's last access unit reaching it after a switch
+/// (`the_old_sources_last_parameter_sets_after_a_discontinuity`), whose sets
+/// the new source's IDR has to drop.
+#[tokio::test]
+async fn a_lead_in_with_another_sps_id_than_its_idr_loses_its_first_gop() {
+    let gop = |out: &mut Out| {
+        out.feed(vec![h264_sps(0, 1), h264_pps(0, 1)], false);
+        out.feed(vec![h264_sps(1, 1), h264_pps(1, 1), h264_slice(true, 1)], true);
+        for i in 1..25u32 {
+            out.feed(vec![h264_slice(false, i % 2)], false);
+        }
+    };
+    let mut out = Out::new(VideoCodec::H264);
+    for _ in 0..3 {
+        gop(&mut out);
+    }
+    assert_eq!(out.run.inits, vec![(0, vec![0]), (1, vec![1]), (2, vec![0, 1])]);
+    assert_eq!(out.undecodable(), vec![(0, 1, 0); 12], "the first GOP's PPS0 pictures");
+
+    // The same source under a discontinuity: the init holds both already.
+    discontinuity(&mut out).await;
+    for _ in 0..2 {
+        gop(&mut out);
+    }
+    assert_eq!(out.generation(), 2, "no rotation");
+    assert_eq!(out.undecodable().len(), 12, "nothing more undecodable");
+
+    // A switch from another source: the first GOP after it again.
+    let mut out = Out::new(VideoCodec::H264);
+    for _ in 0..2 {
+        out.feed(vec![h264_sps(0, 0xB2), h264_pps(0, 0xB2), h264_slice(true, 0)], true);
+        for _ in 1..25 {
+            out.feed(vec![h264_slice(false, 0)], false);
+        }
+    }
+    discontinuity(&mut out).await;
+    for _ in 0..3 {
+        gop(&mut out);
+    }
+    out.feed(vec![h264_slice(true, 1)], true);
+    assert_eq!(out.run.inits, vec![(0, vec![0]), (1, vec![1]), (2, vec![0, 1])]);
+    assert_eq!(out.undecodable(), vec![(2, 1, 0); 12], "the first GOP's PPS0 pictures after the switch");
 }
 
 /// An encoder changing underneath with no discontinuity, its sets in an
