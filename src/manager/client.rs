@@ -1371,6 +1371,12 @@ pub fn edge_capabilities() -> Vec<&'static str> {
         // clocks. Older edges judged every leg as if all of them played
         // at once and refused such a plan; the manager gates on this.
         "pid_bus_switch_clocks",
+        // An assembled program carries the PCR its input sends on a PID of
+        // its own, which no slot reads, on its PCR_PID, and a Take or a plan
+        // swap to such an input waits for that PCR (edge#233). Older edges
+        // sent such a program with no PCR, and a Take to it held the program
+        // off air: the manager's warning of that is for them alone.
+        "pid_bus_pcr_feed",
         // PES Switch redesign Phase 3: the elementary-stream bus is
         // node-wide (Phase 1) and accepts cross-flow assembly slot
         // references (Phase 2.1+); foreign-input Essence slots resolve
@@ -11319,6 +11325,14 @@ mod multiviewer_capability_gate {
     fn switch_clocks_are_advertised() {
         let caps = super::edge_capabilities();
         assert!(caps.contains(&"pid_bus_switch_clocks"), "caps = {caps:?}");
+    }
+
+    /// The manager warns of a Take to an input whose PCR rides a PID of its
+    /// own only for an edge that does not say this, on every build.
+    #[test]
+    fn pcr_feeds_are_advertised() {
+        let caps = super::edge_capabilities();
+        assert!(caps.contains(&"pid_bus_pcr_feed"), "caps = {caps:?}");
     }
 
     #[cfg(feature = "multiviewer")]
