@@ -1,0 +1,498 @@
+// Copyright (c) 2026 Softside Tech Pty Ltd. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! An H.264 source with no IDR at all, through CMAF passthrough
+//! (bilbycast-edge#212): its random-access points are intra pictures
+//! carrying a recovery-point SEI, as an IDR-less DVB feed sends them, and the
+//! output used to publish `init.mp4` and no segment, ever, and say nothing.
+//!
+//! The access units are real bitstream: the parameter sets of a broadcast
+//! capture (the sky-witness SPS / PPS `param_sets` reads), its recovery-point
+//! SEI as measured (`nalu`), and slices whose headers carry real
+//! `first_mb_in_slice` / `slice_type` / `pic_parameter_set_id` ahead of
+//! filler. A gradual-decoding-refresh message is the same SEI with
+//! `recovery_frame_cnt` 4.
+//!
+//! One test drives the whole output from a flow's broadcast to an origin of
+//! its own, TS muxed and demuxed, and reads back what it published. The
+//! others drive [`handle_frame`] as the output loop does, setting
+//! `intake_wait` — how long a packet waited in the intake — so the arrival
+//! clock the random-access watch times its wait by runs twenty seconds in a
+//! moment.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use super::param_sets::tests::{Bits, h264_pps, h264_sps, hx};
+use super::*;
+use crate::engine::rtmp::ts_mux::TsMuxer;
+use crate::manager::events::Event;
+use crate::stats::collector::FlowStatsAccumulator;
+
+/// 24 fps, and a 24-picture GOP: with one-second segments, segment `n` is
+/// GOP `n`.
+const FRAME: u64 = 3_750;
+const GOP: i64 = 24;
+/// Far enough in that the GOP before the first is not below zero.
+const BASE: u64 = 9_000_000;
+
+/// The SEI of broadcast-spts-h264-1080p25-ac3.ts at each random-access
+/// point: buffering_period, recovery_point (count 0), pic_timing.
+const SEI_RP: &[u8] = &[0x06, 0x00, 0x01, 0xC0, 0x06, 0x01, 0x84, 0x01, 0x01, 0x32, 0x80];
+/// A recovery point with `recovery_frame_cnt` 4: gradual decoding refresh.
+const SEI_GDR: &[u8] = &[0x06, 0x06, 0x02, 0x28, 0x40, 0x80];
+const AUD: &[u8] = &[0x09, 0xF0];
+
+fn sky_sps() -> Vec<u8> {
+    hx(concat!(
+        "67640028ad843588742050b041074421ac47361882a210ffa69a4d5a31526c862c92c8a431cb10",
+        "4111251c28c716161d1e09050b05d06d087fd7af93f11fd7e6f8af0870d608a0a0b290078044fd",
+        "e036a020202800000300080000030194a0",
+    ))
+}
+
+fn sky_pps() -> Vec<u8> {
+    hx("68ef3cb0")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pic {
+    I,
+    P,
+    B,
+}
+
+/// A non-IDR slice of `pic`'s type naming PPS 0, filler behind its header.
+fn slice(pic: Pic) -> Vec<u8> {
+    let (header, slice_type) = match pic {
+        Pic::I => (0x41, 7),
+        Pic::P => (0x41, 5),
+        Pic::B => (0x01, 6),
+    };
+    let mut nal = Bits::new(&[header]).ue(0).ue(slice_type).ue(0).put(0x5A, 8).done();
+    nal.extend((0..200u32).map(|i| (i as u8) | 1));
+    nal
+}
+
+/// An open GOP, M = 3, in decode order: the I picture first, presenting
+/// third, then the two leading B pictures presenting before it (they
+/// reference the GOP before), then P and two B pictures at a time. Decode
+/// position `d` of GOP `g`: the picture, its PTS and DTS.
+fn open_gop(g: i64, d: i64) -> (Pic, u64, u64) {
+    let (pic, p) = match d {
+        0 => (Pic::I, 2),
+        1 | 2 => (Pic::B, d - 1),
+        _ if d % 3 == 0 => (Pic::P, d + 2),
+        _ => (Pic::B, d - 1),
+    };
+    let at = |i: i64| (BASE as i64 + (g * GOP + i) * FRAME as i64) as u64;
+    (pic, at(p), at(d - 2))
+}
+
+/// The access unit for `pic`: the I picture carries the parameter sets and
+/// `sei`, as a DVB encoder sends them at each random-access point.
+fn access_unit(pic: Pic, sei: &[u8]) -> Vec<Vec<u8>> {
+    match pic {
+        Pic::I => vec![AUD.to_vec(), sky_sps(), sky_pps(), sei.to_vec(), slice(Pic::I)],
+        _ => vec![AUD.to_vec(), slice(pic)],
+    }
+}
+
+fn annex_b(nalus: &[Vec<u8>]) -> Vec<u8> {
+    nalus.iter().flat_map(|n| [0, 0, 0, 1].iter().chain(n.iter()).copied()).collect()
+}
+
+/// An origin that takes every PUT and answers anything else 404: a fresh
+/// stream with no window to restore and no clip queue.
+#[derive(Default)]
+struct Origin {
+    puts: Mutex<Vec<(String, Bytes)>>,
+}
+
+async fn serve(State(origin): State<Arc<Origin>>, method: Method, uri: Uri, body: Bytes) -> StatusCode {
+    if method != Method::PUT {
+        return StatusCode::NOT_FOUND;
+    }
+    origin.puts.lock().unwrap().push((uri.path().to_string(), body));
+    StatusCode::OK
+}
+
+/// A running origin and its `ingest_url`.
+async fn origin() -> (Arc<Origin>, String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = Arc::new(Origin::default());
+    let app = axum::Router::new().fallback(serve).with_state(origin.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, format!("http://{addr}/live"), server)
+}
+
+fn config(ingest_url: &str) -> CmafOutputConfig {
+    serde_json::from_value(serde_json::json!({
+        "id": "o",
+        "name": "o",
+        "ingest_url": ingest_url,
+        "segment_duration_secs": 1.0,
+        "max_segments": 60,
+        "manifests": ["hls"],
+    }))
+    .unwrap()
+}
+
+/// What a published video segment holds.
+struct Fragment {
+    base_dts: u64,
+    /// `tfhd`'s default sample flags, which every sample but the first takes.
+    default_flags: u32,
+    first_flags: u32,
+    /// Each sample: its duration, composition offset and NAL units.
+    samples: Vec<(u32, i32, Vec<Vec<u8>>)>,
+}
+
+/// The boxes directly inside `buf`, each with its body.
+fn boxes(buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 8 <= buf.len() {
+        let size = u32::from_be_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+        out.push((buf[at + 4..at + 8].try_into().unwrap(), &buf[at + 8..at + size]));
+        at += size;
+    }
+    out
+}
+
+fn child<'a>(buf: &'a [u8], fourcc: &[u8; 4]) -> &'a [u8] {
+    boxes(buf).into_iter().find(|(t, _)| t == fourcc).map(|(_, b)| b).expect("box")
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+/// Read back a segment `fmp4::build_media_segment` wrote: `tfhd` with
+/// default sample flags, a version-1 `tfdt`, and a `trun` carrying a data
+/// offset, first-sample flags, and each sample's duration, size and
+/// composition offset.
+fn fragment(seg: &[u8]) -> Fragment {
+    let traf = child(child(seg, b"moof"), b"traf");
+    let tfhd = child(traf, b"tfhd");
+    let tfdt = child(traf, b"tfdt");
+    let trun = child(traf, b"trun");
+    let mut mdat = child(seg, b"mdat");
+    let count = u32_at(trun, 4) as usize;
+    let mut samples = Vec::new();
+    for i in 0..count {
+        let at = 16 + 12 * i;
+        let (duration, size) = (u32_at(trun, at), u32_at(trun, at + 4) as usize);
+        let cto = u32_at(trun, at + 8) as i32;
+        let (body, rest) = mdat.split_at(size);
+        mdat = rest;
+        let mut nalus = Vec::new();
+        let mut off = 0;
+        while off + 4 <= body.len() {
+            let len = u32_at(body, off) as usize;
+            nalus.push(body[off + 4..off + 4 + len].to_vec());
+            off += 4 + len;
+        }
+        samples.push((duration, cto, nalus));
+    }
+    Fragment {
+        base_dts: u64::from_be_bytes(tfdt[4..12].try_into().unwrap()),
+        default_flags: u32_at(tfhd, 8),
+        first_flags: u32_at(trun, 12),
+        samples,
+    }
+}
+
+/// The random-access events raised: each one's `error_code` and details.
+fn random_access_events(rx: &mut mpsc::Receiver<Event>) -> Vec<(String, serde_json::Value)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|e| {
+            let details = e.details?;
+            let code = details["error_code"].as_str()?.to_string();
+            code.contains("random_access").then_some((code, details))
+        })
+        .collect()
+}
+
+/// The whole output: an IDR-less source, muxed to TS onto a flow's
+/// broadcast, publishes a segment per GOP, each opening on the
+/// recovery-point I picture flagged as the fragment's sync sample, with
+/// the GOP's leading pictures after it. It joins mid-GOP, so the pictures
+/// before its first recovery point are dropped. On the code before this
+/// fix nothing was published but the init.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idr_less_source_publishes_segments_from_its_recovery_points() {
+    let (origin, ingest_url, server) = origin().await;
+    let (tx, _) = broadcast::channel::<RtpPacket>(1024);
+    let stats = Arc::new(OutputStatsAccumulator::new("o".into(), "o".into(), "cmaf".into()));
+    let flow_id = "edge212-idr-less";
+    let flow_stats = Arc::new(FlowStatsAccumulator::new(flow_id.into(), flow_id.into(), "test".into()));
+    let (events, mut events_rx) = crate::manager::events::event_channel();
+    let cancel = CancellationToken::new();
+    let output = spawn_cmaf_output(
+        config(&ingest_url),
+        &tx,
+        stats,
+        cancel.clone(),
+        events,
+        flow_id.to_string(),
+        flow_stats,
+    );
+
+    // The last half of a GOP, then five whole ones.
+    let feed = (GOP / 2..GOP).map(|d| (-1, d)).chain((0..5).flat_map(|g| (0..GOP).map(move |d| (g, d))));
+    let mut muxer = TsMuxer::new();
+    for (i, (g, d)) in feed.enumerate() {
+        let (pic, pts, dts) = open_gop(g, d);
+        let packets = muxer.mux_video(&annex_b(&access_unit(pic, SEI_RP)), pts, dts, pic == Pic::I);
+        tx.send(RtpPacket {
+            data: packets.iter().flat_map(|p| p.iter().copied()).collect::<Vec<u8>>().into(),
+            sequence_number: i as u16,
+            rtp_timestamp: 0,
+            recv_time_us: 0,
+            is_raw_ts: true,
+            upstream_seq: None,
+            upstream_leg_id: None,
+            sender_timestamp_us: None,
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Segment n closes at GOP n + 1's recovery point: 0 to 3.
+    let segment = |puts: &[(String, Bytes)], n: u64| {
+        let path = format!("/live/seg-{n:05}.m4s");
+        puts.iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone())
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while segment(&origin.puts.lock().unwrap(), 3).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), output).await.unwrap().unwrap();
+    server.abort();
+
+    let puts = origin.puts.lock().unwrap().clone();
+    let mut bases = Vec::new();
+    for n in 0..4 {
+        let seg = segment(&puts, n).unwrap_or_else(|| panic!("segment {n} was not published"));
+        let f = fragment(&seg);
+        assert_eq!(f.samples.len(), GOP as usize, "segment {n}: one GOP");
+        assert_eq!(f.first_flags, 0x0200_0000, "segment {n}: the first sample is a sync sample");
+        assert_eq!(f.default_flags, 0x0101_0000, "segment {n}: the rest are not");
+        let (_, cto, nalus) = &f.samples[0];
+        assert_eq!(nalus, &[SEI_RP.to_vec(), slice(Pic::I)], "segment {n}: opens on the recovery point");
+        assert_eq!(*cto, 4 * FRAME as i32, "segment {n}: the I picture presents two frames on");
+        for (i, (duration, _, nalus)) in f.samples.iter().enumerate() {
+            assert_eq!(*duration, FRAME as u32, "segment {n} sample {i}");
+            let pic = open_gop(0, i as i64).0;
+            assert_eq!(nalus.last(), Some(&slice(pic)), "segment {n} sample {i}: decode order");
+        }
+        // The leading pictures follow it, presenting before it.
+        assert_eq!(f.samples[1].1, FRAME as i32);
+        assert_eq!(f.samples[2].1, FRAME as i32);
+        bases.push(f.base_dts);
+    }
+    assert!(
+        bases.windows(2).all(|w| w[1] - w[0] == GOP as u64 * FRAME),
+        "each segment one GOP on: {bases:?}"
+    );
+    let raised = random_access_events(&mut events_rx);
+    assert!(raised.is_empty(), "{raised:?}");
+}
+
+/// [`handle_frame`] fed as the output loop feeds it, one H.264 access unit
+/// at a time, with what each waited in the intake.
+struct Direct {
+    state: CmafState,
+    demuxer: TsDemuxer,
+    config: CmafOutputConfig,
+    base_url: String,
+    stats: OutputStatsAccumulator,
+    events: EventSender,
+    rx: mpsc::Receiver<Event>,
+    frame: u64,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+impl Direct {
+    async fn new() -> Self {
+        let (_, ingest_url, server) = origin().await;
+        let (events, rx) = crate::manager::events::event_channel();
+        Self {
+            state: CmafState::new(),
+            demuxer: TsDemuxer::new(None),
+            config: config(&ingest_url),
+            base_url: ingest_url,
+            stats: OutputStatsAccumulator::new("o".into(), "o".into(), "cmaf".into()),
+            events,
+            rx,
+            frame: 0,
+            _server: server,
+        }
+    }
+
+    /// The next access unit, 25 fps apart, which waited `waited` in the
+    /// intake: arrived that long before it is handled.
+    async fn au(&mut self, nalus: Vec<Vec<u8>>, waited: Duration) {
+        let pts = BASE + self.frame * 3_600;
+        self.frame += 1;
+        let frame = DemuxedFrame::H264 { nalus, pts, is_keyframe: false, pts_known: true, dts: None };
+        self.frame_in(frame, waited).await;
+    }
+
+    async fn frame_in(&mut self, frame: DemuxedFrame, waited: Duration) {
+        self.state.intake_wait = waited;
+        let base = self.base_url.clone();
+        handle_frame(
+            frame,
+            &mut self.state,
+            &mut self.demuxer,
+            &self.config,
+            &base,
+            &format!("{base}/init.mp4"),
+            "init.mp4",
+            &format!("{base}/manifest.m3u8"),
+            &format!("{base}/manifest.mpd"),
+            true,
+            false,
+            &self.stats,
+            &self.events,
+            "edge212-direct",
+            0,
+        )
+        .await;
+    }
+
+    fn segment_open(&self) -> bool {
+        self.state.video_seg.as_ref().is_some_and(|s| s.open_segment_base_dts_90k().is_some())
+    }
+}
+
+const NOW: Duration = Duration::ZERO;
+/// Past the threshold for one-second segments, ten seconds.
+const LONG_AGO: Duration = Duration::from_secs(20);
+
+/// A source whose only recovery points are gradual decoding refresh starts
+/// no segment, and is reported once, as such; the first recovery point with
+/// a count of 0 starts one and ends the report. A stream discontinuity
+/// arms the watch again, and a new source with no random access at all is
+/// reported again. Before this fix nothing was ever reported.
+#[tokio::test]
+async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
+    let mut out = Direct::new().await;
+    // The first access unit arrived twenty seconds before the second.
+    out.au(access_unit(Pic::I, SEI_GDR), LONG_AGO).await;
+    for i in 1..3 * GOP {
+        let pic = if i % GOP == 0 { Pic::I } else { Pic::P };
+        out.au(access_unit(pic, SEI_GDR), NOW).await;
+    }
+    assert!(!out.segment_open(), "gradual decoding refresh starts no segment");
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    let (code, details) = &raised[0];
+    assert_eq!(code, "cmaf_no_random_access");
+    assert_eq!(details["reason"], "gradual_refresh_only");
+    assert_eq!(details["access_units"], 2);
+    assert_eq!(details["gradual_refresh_points"], 1);
+    assert!(details["waited_secs"].as_f64().unwrap() >= 20.0);
+    assert_eq!(details["flow_id"], "edge212-direct");
+
+    // A recovery point with a count of 0 opens a segment and ends the wait.
+    out.au(access_unit(Pic::I, SEI_RP), NOW).await;
+    assert!(out.segment_open());
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].0, "cmaf_random_access_found");
+    assert!(raised[0].1["waited_secs"].as_f64().unwrap() >= 20.0);
+    for _ in 0..GOP {
+        out.au(access_unit(Pic::P, SEI_RP), NOW).await;
+    }
+    assert!(random_access_events(&mut out.rx).is_empty());
+
+    // An input switch to a source of P pictures alone.
+    out.frame_in(DemuxedFrame::Discontinuity, NOW).await;
+    let p = || vec![AUD.to_vec(), slice(Pic::P)];
+    out.au(p(), LONG_AGO).await;
+    out.au(p(), NOW).await;
+    out.au(p(), NOW).await;
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].0, "cmaf_no_random_access");
+    assert_eq!(raised[0].1["reason"], "no_random_access_point");
+    assert_eq!(raised[0].1["access_units"], 2);
+}
+
+/// An intra-refresh encoder joined after its one IDR: its recovery points
+/// ride P pictures, which is gradual decoding refresh too.
+#[tokio::test]
+async fn an_intra_refresh_source_is_reported_as_gradual_refresh() {
+    let mut out = Direct::new().await;
+    out.au(vec![sky_sps(), sky_pps(), SEI_RP.to_vec(), slice(Pic::P)], LONG_AGO).await;
+    out.au(vec![SEI_RP.to_vec(), slice(Pic::P)], NOW).await;
+    assert!(!out.segment_open());
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].1["reason"], "gradual_refresh_only");
+    assert_eq!(raised[0].1["gradual_refresh_points"], 2);
+}
+
+/// A source with no parameter sets at all is reported as that.
+#[tokio::test]
+async fn a_source_with_no_parameter_sets_is_reported_as_such() {
+    let mut out = Direct::new().await;
+    out.au(vec![SEI_RP.to_vec(), slice(Pic::I)], LONG_AGO).await;
+    out.au(vec![slice(Pic::P)], NOW).await;
+    let raised = random_access_events(&mut out.rx);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].1["reason"], "no_parameter_sets");
+}
+
+/// A recovery point with a count of 0 is the random-access point the wait
+/// is for: a source joined mid-GOP whose first one comes twenty seconds
+/// after its first picture is not reported, and its segment opens there.
+/// Judged by the IDR alone, the recovery point would have been one more
+/// picture past the threshold.
+#[tokio::test]
+async fn a_recovery_point_ends_the_wait_unreported() {
+    let mut out = Direct::new().await;
+    out.au(vec![AUD.to_vec(), slice(Pic::P)], LONG_AGO).await;
+    out.au(access_unit(Pic::I, SEI_RP), NOW).await;
+    assert!(out.segment_open());
+    let base = out.state.video_seg.as_ref().unwrap().open_segment_base_pts_90k();
+    assert_eq!(base, Some(BASE + 3_600), "the segment opens on the recovery point");
+    for _ in 0..GOP {
+        out.au(vec![AUD.to_vec(), slice(Pic::P)], NOW).await;
+    }
+    let raised = random_access_events(&mut out.rx);
+    assert!(raised.is_empty(), "{raised:?}");
+}
+
+/// The parameter-set rule at a recovery point is an IDR's: one carrying a
+/// changed SPS opens a new init generation there, cutting the open segment
+/// at it, and one re-sending the same sets changes nothing.
+#[tokio::test]
+async fn a_recovery_point_with_new_parameter_sets_opens_a_generation_there() {
+    let mut out = Direct::new().await;
+    let rp = |tag: u8| vec![h264_sps(0, tag), h264_pps(0, 1), SEI_RP.to_vec(), slice(Pic::I)];
+    let p = || vec![slice(Pic::P)];
+    for gop in 0..3 {
+        out.au(rp(1), NOW).await;
+        for _ in 1..25 {
+            out.au(p(), NOW).await;
+        }
+        assert_eq!(out.state.video_seg.as_ref().unwrap().generation(), 0, "GOP {gop}");
+    }
+    let at = BASE + out.frame * 3_600;
+    out.au(rp(2), NOW).await;
+    let seg = out.state.video_seg.as_ref().unwrap();
+    assert_eq!(seg.generation(), 1, "a new generation at the recovery point");
+    assert_eq!(seg.open_segment_base_pts_90k(), Some(at), "its segment opens there");
+    assert!(seg.open_segment_first_of_generation());
+}

@@ -207,6 +207,7 @@ pub fn parse_sps_resolution(sps: &[u8]) -> Option<(u32, u32)> {
 /// dimensions, by the `hvcC` header reader below, by `param_sets` to read
 /// each parameter set's id, and by `nalu` to read slice headers and SEI
 /// messages.
+#[derive(Clone)]
 pub(super) struct BitReader<'a> {
     data: &'a [u8],
     /// Index of the next raw (pre-EPB-stripping) byte in `data`.

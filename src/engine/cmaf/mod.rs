@@ -41,6 +41,9 @@ pub(crate) mod nalu;
 pub(crate) mod param_sets;
 #[cfg(test)]
 mod param_set_tests;
+mod random_access;
+#[cfg(test)]
+mod random_access_tests;
 mod segmenter;
 // The thumbnail track reuses the replay filmstrip's capture and JPEG
 // encoding rather than duplicating them, so it exists only when `replay` does.
@@ -938,6 +941,9 @@ struct CmafState {
     /// How long the packet being processed waited in the intake — how far
     /// behind its feed this output is. See [`CmafState::arrival_now`].
     intake_wait: std::time::Duration,
+    /// Passthrough's wait for a random-access point to start a segment on
+    /// (`cmaf_no_random_access`, edge#212).
+    random_access: random_access::RandomAccessWatch,
 }
 
 struct CencRuntime {
@@ -1403,6 +1409,7 @@ impl CmafState {
             mpeg2_warned: false,
             audio_needs_encode_warned: false,
             intake_wait: std::time::Duration::ZERO,
+            random_access: random_access::RandomAccessWatch::new(),
         }
     }
 
@@ -1420,6 +1427,13 @@ impl CmafState {
     fn arrival_now(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::Utc::now()
             - chrono::Duration::from_std(self.intake_wait).unwrap_or(chrono::Duration::zero())
+    }
+
+    /// [`Self::arrival_now`] on the monotonic clock, for what times a wait
+    /// rather than dates a segment.
+    fn arrival_instant(&self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        now.checked_sub(self.intake_wait).unwrap_or(now)
     }
 
     /// A source timestamp of `track` on this output's timeline
@@ -2126,8 +2140,12 @@ async fn handle_frame(
         // old picture's, as it would have with no reset at all. The demuxer
         // ordering this rests on is pinned by
         // `ts_demux::tests::old_source_last_picture_follows_the_discontinuity`.
+        //
+        // The new source must bring a random-access point of its own, so the
+        // wait for one starts again (`random_access`).
         DemuxedFrame::Discontinuity => {
             state.source_params = ParamSetCollector::default();
+            state.random_access.rearm();
         }
         DemuxedFrame::Scte35(_) => {}
     }
@@ -2371,12 +2389,6 @@ async fn handle_video(
         }
         return;
     }
-    if state.video_reencoder.is_none()
-        && !passthrough_track_ready(state, codec, &nalus, is_keyframe, config)
-    {
-        return;
-    }
-
     // Phase 3: video_encode hooks here. For passthrough we forward the
     // NALs directly to the segmenter; with `video_encode`, we run them
     // through the re-encoder (block_in_place around the codec call) and
@@ -2413,16 +2425,138 @@ async fn handle_video(
         }
         return;
     }
-    // Passthrough keeps the source's decode order: each picture goes in at
-    // its DTS with its presentation offset. A picture whose PES carried no
-    // PTS is placed one frame after the last (`VideoSegmenter::push`); fed
-    // its 0 it used to become a sample stepping back to the epoch.
-    push_video_sample(
-        state, codec, nalus, pts_known.then_some(pts), composition_offset_90k, is_keyframe,
-        config, base_url, init_url, init_name, m3u8_url, mpd_url, publish_hls, publish_dash,
-        stats, event_sender, flow_id, recv_time_us,
-    )
-    .await;
+    // Passthrough starts segments on random-access points. The demuxer's
+    // flag is an IDR for H.264 and any IRAP for HEVC, but an H.264 source
+    // need not send an IDR at all: an IDR-less DVB feed's only random-access
+    // points are intra pictures carrying a recovery-point SEI, and with
+    // nothing else to start on such a source published `init.mp4` and no
+    // segment, ever (edge#212). One whose `recovery_frame_cnt` is 0 is taken
+    // like an HEVC CRA — the parameter-set rule, the check for a change of
+    // sets, the segment it may start and its sample's sync flag. A count
+    // above 0 is gradual decoding refresh, pictures after it not yet right,
+    // and is not (`nalu::h264_recovery_frame_cnt`).
+    let recovery = match codec {
+        VideoCodec::H264 if !is_keyframe => nalu::h264_recovery_frame_cnt(&nalus),
+        _ => None,
+    };
+    let random_access = is_keyframe || recovery == Some(0);
+    // Asked only while the output waits for one, to say why none comes.
+    let gradual_refresh = codec == VideoCodec::H264
+        && !random_access
+        && state.random_access.waiting()
+        && nalu::h264_is_gradual_refresh(&nalus);
+    let ready = passthrough_track_ready(state, codec, &nalus, random_access, config);
+    if ready {
+        // Passthrough keeps the source's decode order: each picture goes in
+        // at its DTS with its presentation offset. A picture whose PES
+        // carried no PTS is placed one frame after the last
+        // (`VideoSegmenter::push`); fed its 0 it used to become a sample
+        // stepping back to the epoch.
+        push_video_sample(
+            state, codec, nalus, pts_known.then_some(pts), composition_offset_90k, random_access,
+            config, base_url, init_url, init_name, m3u8_url, mpd_url, publish_hls, publish_dash,
+            stats, event_sender, flow_id, recv_time_us,
+        )
+        .await;
+    }
+    let took_random_access = ready
+        && random_access
+        && state.video_seg.as_ref().is_some_and(|s| s.open_segment_base_dts_90k().is_some());
+    watch_random_access(
+        state,
+        codec,
+        took_random_access,
+        gradual_refresh,
+        config,
+        event_sender,
+        flow_id,
+    );
+}
+
+/// One passthrough access unit into the output's wait for a random-access
+/// point (`random_access`), and what the wait has come to reported:
+/// Warning `cmaf_no_random_access` once a wait passes its threshold, Info
+/// `cmaf_random_access_found` when a random-access point ends a wait that
+/// was reported.
+fn watch_random_access(
+    state: &mut CmafState,
+    codec: VideoCodec,
+    took_random_access: bool,
+    gradual_refresh: bool,
+    config: &CmafOutputConfig,
+    event_sender: &EventSender,
+    flow_id: &str,
+) {
+    let at = state.arrival_instant();
+    let threshold = random_access::threshold(config.segment_duration_secs);
+    match state.random_access.access_unit(at, took_random_access, gradual_refresh, threshold) {
+        None => {}
+        Some(random_access::Change::Missing { waited, access_units, gradual_refresh }) => {
+            let (reason, why) = if state.video_seg.is_none() {
+                (
+                    "no_parameter_sets",
+                    "the source has sent no SPS / PPS the track can be built from".to_string(),
+                )
+            } else if gradual_refresh > 0 {
+                (
+                    "gradual_refresh_only",
+                    format!(
+                        "its {gradual_refresh} H.264 recovery points are gradual decoding \
+                         refresh (on a P or B picture, or with recovery_frame_cnt above 0), \
+                         which no segment starts on"
+                    ),
+                )
+            } else {
+                let none = match codec {
+                    VideoCodec::H264 => "no IDR and no intra picture with a recovery point",
+                    VideoCodec::H265 => "no IRAP picture",
+                };
+                ("no_random_access_point", format!("the source has sent {none}"))
+            };
+            let msg = format!(
+                "CMAF output '{}': no segment can start after {:.0} s of video \
+                 ({access_units} access units): {why}; nothing is published until a \
+                 random-access point arrives",
+                config.id,
+                waited.as_secs_f64(),
+            );
+            tracing::warn!("{msg}");
+            event_sender.emit_output_with_details(
+                EventSeverity::Warning,
+                category::CMAF,
+                msg,
+                &config.id,
+                serde_json::json!({
+                    "error_code": "cmaf_no_random_access",
+                    "reason": reason,
+                    "waited_secs": waited.as_secs_f64(),
+                    "access_units": access_units,
+                    "gradual_refresh_points": gradual_refresh,
+                    "flow_id": flow_id,
+                }),
+            );
+        }
+        Some(random_access::Change::Found { waited }) => {
+            let msg = format!(
+                "CMAF output '{}': a random-access point arrived after {:.0} s; segments \
+                 start from it",
+                config.id,
+                waited.as_secs_f64(),
+            );
+            tracing::info!("{msg}");
+            event_sender.emit_output_with_details(
+                EventSeverity::Info,
+                category::CMAF,
+                msg,
+                &config.id,
+                serde_json::json!({
+                    "error_code": "cmaf_random_access_found",
+                    "waited_secs": waited.as_secs_f64(),
+                    "flow_id": flow_id,
+                }),
+            );
+        }
+    }
 }
 
 /// A picture's composition offset — PTS − DTS, on the 33-bit 90 kHz clock —

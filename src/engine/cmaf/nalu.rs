@@ -139,21 +139,75 @@ pub fn h264_has_idr(nalus: &[Vec<u8>]) -> bool {
 /// and `recovery_frame_cnt` 0, so requiring an exact match would key nothing,
 /// and FFmpeg's parser keys on the message whatever its count. A payloadSize
 /// of 0 is malformed — `recovery_point()` is at least 5 bits — and does not
-/// count.
+/// count. CMAF passthrough reads the count, and starts segments only where it
+/// is 0: see [`h264_recovery_frame_cnt`].
 ///
 /// Every read is bounds-checked, so it never panics on what comes off the
 /// wire. The intra check runs first: a P or B picture costs one slice header
 /// (two Exp-Golomb reads, no allocation), and the SEI walk runs only on an
 /// intra first picture (edge#211).
 pub fn h264_is_sei_recovery_point(nalus: &[Vec<u8>]) -> bool {
+    h264_recovery_point(nalus).is_some()
+}
+
+/// The `recovery_frame_cnt` of the recovery point that makes an access unit a
+/// random-access point by [`h264_is_sei_recovery_point`]'s rule: how many
+/// frames on, in output order, decoded pictures are right again (H.264
+/// §D.2.8). `None` when the access unit is not one, or when the count does
+/// not fit inside its message.
+///
+/// 0 is an open-GOP I picture: it and every picture presenting after it
+/// decode right from it, and only pictures that decode after it but present
+/// before it — leading pictures — may need the GOP before. That is a stream
+/// access point of type 3 (ISO/IEC 14496-12 Annex I), an HEVC CRA's kind. A
+/// count above 0 says pictures presenting *after* it are wrong until it runs
+/// out — type 4, gradual decoding refresh — which CMAF passthrough does not
+/// start a segment on (edge#212).
+pub fn h264_recovery_frame_cnt(nalus: &[Vec<u8>]) -> Option<u32> {
+    let (mut payload, size) = h264_recovery_point(nalus)?;
+    let cnt = payload.ue()?;
+    // ue(v) codes `cnt` in 2 * floor(log2(cnt + 1)) + 1 bits. `ue` answers
+    // at most 2^32 - 2, so `cnt + 1` does not overflow.
+    let bits = 2 * (cnt + 1).ilog2() as usize + 1;
+    (bits <= size.saturating_mul(8)).then_some(cnt)
+}
+
+/// Whether an access unit carries a recovery point that CMAF passthrough
+/// does not start a segment on: gradual decoding refresh, on a P or B picture
+/// (an intra-refresh encoder's) or on an intra picture with a count other
+/// than 0. Asked only while an output waits for a random-access point, to say
+/// why none came (`cmaf_no_random_access`, edge#212), so the SEI walk it runs
+/// on every picture costs nothing once the wait is over.
+pub fn h264_is_gradual_refresh(nalus: &[Vec<u8>]) -> bool {
     let Some(first) = nalus.iter().position(|n| matches!(h264_nal_type(n), 1..=5)) else {
         return false;
     };
+    h264_nal_type(&nalus[first]) != H264_NAL_SLICE_IDR
+        && h264_leading_recovery_point(&nalus[..first]).is_some()
+        && h264_recovery_frame_cnt(nalus) != Some(0)
+}
+
+/// The recovery-point message that makes `nalus` a random-access point (see
+/// [`h264_is_sei_recovery_point`]): a reader at its payload, and the
+/// payload's size in RBSP bytes.
+fn h264_recovery_point(nalus: &[Vec<u8>]) -> Option<(BitReader<'_>, usize)> {
+    let first = nalus.iter().position(|n| matches!(h264_nal_type(n), 1..=5))?;
     let (ahead, picture) = nalus.split_at(first);
+    if !h264_picture_is_intra(picture) {
+        return None;
+    }
+    h264_leading_recovery_point(ahead)
+}
+
+/// The first recovery-point message among `ahead`, the NALs before an access
+/// unit's first picture, past its last AUD.
+fn h264_leading_recovery_point(ahead: &[Vec<u8>]) -> Option<(BitReader<'_>, usize)> {
     // An AUD opens an access unit: an SEI before it belongs to another.
     let ahead = &ahead[ahead.iter().rposition(|n| h264_nal_type(n) == H264_NAL_AUD).unwrap_or(0)..];
-    h264_picture_is_intra(picture)
-        && ahead.iter().any(|n| h264_nal_type(n) == H264_NAL_SEI && h264_sei_has_recovery_point(n))
+    ahead
+        .iter()
+        .filter(|n| h264_nal_type(n) == H264_NAL_SEI)
+        .find_map(|n| h264_sei_recovery_point(n))
 }
 
 /// Whether the first picture of `nalus` (which starts at its first VCL NAL)
@@ -199,28 +253,25 @@ fn h264_slice_head(nal: &[u8]) -> Option<(u32, u32)> {
     (slice_type <= 9).then_some((first_mb, slice_type))
 }
 
-/// Whether an SEI NAL holds a complete recovery-point message (H.264
-/// §7.3.2.3.1). Each message's type and size are a run of 0xFF bytes plus a
-/// final byte, and payloadSize counts RBSP bytes, so the walk skips payloads
-/// with the emulation-prevention bytes taken out. A message counts only once
-/// all of it is there. The trailing `0x80` reads as type 128 with no size
-/// after it, which ends the walk; each pass consumes at least two bytes, so
-/// the walk is bounded by the NAL's length.
-fn h264_sei_has_recovery_point(nal: &[u8]) -> bool {
-    fn walk(r: &mut BitReader<'_>) -> Option<()> {
-        loop {
-            let payload_type = sei_value(r)?;
-            let size = sei_value(r)?;
-            r.skip_bytes(size)?;
-            if payload_type == SEI_RECOVERY_POINT && size >= 1 {
-                return Some(());
-            }
+/// The first complete recovery-point message of an SEI NAL (H.264
+/// §7.3.2.3.1): a reader at its payload, and the payload's size. Each
+/// message's type and size are a run of 0xFF bytes plus a final byte, and
+/// payloadSize counts RBSP bytes, so the walk skips payloads with the
+/// emulation-prevention bytes taken out. A message counts only once all of it
+/// is there. The trailing `0x80` reads as type 128 with no size after it,
+/// which ends the walk; each pass consumes at least two bytes, so the walk is
+/// bounded by the NAL's length.
+fn h264_sei_recovery_point(nal: &[u8]) -> Option<(BitReader<'_>, usize)> {
+    let mut r = BitReader::new(nal.get(1..)?);
+    loop {
+        let payload_type = sei_value(&mut r)?;
+        let size = sei_value(&mut r)?;
+        let payload = r.clone();
+        r.skip_bytes(size)?;
+        if payload_type == SEI_RECOVERY_POINT && size >= 1 {
+            return Some((payload, size));
         }
     }
-    let Some(body) = nal.get(1..) else {
-        return false;
-    };
-    walk(&mut BitReader::new(body)).is_some()
 }
 
 /// One SEI payloadType or payloadSize: 0xFF bytes each adding 255, then a
@@ -420,6 +471,63 @@ mod tests {
                 let _ = h264_is_sei_recovery_point(&nals);
             }
         }
+    }
+
+    // ── edge#212: the recovery point's count ─────────────────────────────
+
+    fn count(nals: &[&[u8]]) -> Option<u32> {
+        h264_recovery_frame_cnt(&nals.iter().map(|n| n.to_vec()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_recovery_frame_count_is_read_from_the_message() {
+        assert_eq!(count(&[AUD, SPS, PPS, SEI_RP, I_SLICE]), Some(0), "the measured access unit");
+        // recovery_frame_cnt 1: 010, then exact_match 0, broken_link 0,
+        // changing_slice_group_idc 00 and the alignment bit: 0100_0001.
+        assert_eq!(count(&[&[0x06, 0x06, 0x01, 0x41, 0x80], I_SLICE]), Some(1));
+        // 4: 00101 0 0 00, aligned: 0010_1000 0100_0000.
+        assert_eq!(count(&[&[0x06, 0x06, 0x02, 0x28, 0x40, 0x80], I_SLICE]), Some(4));
+        // After another message, as measured.
+        assert_eq!(count(&[&[0x06, 0x00, 0x01, 0xC0, 0x06, 0x01, 0x41, 0x80], I_SLICE]), Some(1));
+    }
+
+    #[test]
+    fn no_count_without_a_random_access_point() {
+        assert_eq!(count(&[AUD, SPS, PPS, SEI_PT, I_SLICE]), None);
+        assert_eq!(count(&[SEI_RP, P_SLICE]), None);
+        assert_eq!(count(&[SPS, PPS, SEI_RP, IDR]), None);
+        assert_eq!(count(&[]), None);
+    }
+
+    /// The count must lie inside its message: a one-byte payload of
+    /// `0000_0001` reads on into the next byte, 15 bits for 127.
+    #[test]
+    fn a_count_running_past_its_message_is_none() {
+        let past: &[u8] = &[0x06, 0x06, 0x01, 0x01, 0x01, 0x80];
+        assert!(rp(&[past, I_SLICE]), "still a recovery point by the RTMP rule");
+        assert_eq!(count(&[past, I_SLICE]), None);
+        assert_eq!(count(&[&[0x06, 0x06, 0x01, 0x00, 0x80], I_SLICE]), None, "runs off the NAL");
+        // Every prefix of the measured access unit's SEI, without panicking.
+        for len in 0..=SEI_RP.len() {
+            let _ = count(&[&SEI_RP[..len], I_SLICE]);
+        }
+    }
+
+    #[test]
+    fn gradual_refresh_is_a_recovery_point_that_starts_no_segment() {
+        let gdr = |nals: &[&[u8]]| {
+            h264_is_gradual_refresh(&nals.iter().map(|n| n.to_vec()).collect::<Vec<_>>())
+        };
+        let count_4: &[u8] = &[0x06, 0x06, 0x02, 0x28, 0x40, 0x80];
+        assert!(gdr(&[AUD, count_4, I_SLICE]), "a count above 0 on an I picture");
+        assert!(gdr(&[AUD, SEI_RP, P_SLICE]), "an intra-refresh encoder's, on a P picture");
+        assert!(gdr(&[count_4, B_SLICE]));
+        assert!(!gdr(&[AUD, SPS, PPS, SEI_RP, I_SLICE]), "count 0 on an I picture is random access");
+        assert!(!gdr(&[SPS, PPS, count_4, IDR]), "an IDR is random access whatever its SEI");
+        assert!(!gdr(&[AUD, SEI_PT, P_SLICE]), "no recovery point");
+        assert!(!gdr(&[SEI_RP, AUD, SEI_PT, P_SLICE]), "one before the access unit's AUD");
+        assert!(!gdr(&[]));
+        assert!(!gdr(&[SEI_RP]), "no picture");
     }
 
     #[test]
