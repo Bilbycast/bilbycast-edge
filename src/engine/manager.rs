@@ -2482,6 +2482,26 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), pmt).await.expect("a PMT")
     }
 
+    /// Waits for a PMT on PID 4096 of `out` that names `pcr_pid` as its
+    /// PCR_PID. A receiver subscribed just after a plan swap can still read
+    /// the PMT the last PSI tick put in the assembler's bundle before the
+    /// swap, so the first PMT it sees may name the old plan's PCR_PID.
+    async fn awaits_pmt_pcr_pid(out: &mut broadcast::Receiver<RtpPacket>, pcr_pid: u16) {
+        let mut seen = Vec::new();
+        let named = async {
+            loop {
+                let pid = pmt_pcr_pid(out).await;
+                if pid == pcr_pid {
+                    return;
+                }
+                seen.push(pid);
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(5), named).await.is_err() {
+            panic!("no PMT named PCR_PID {pcr_pid}; seen {seen:?}");
+        }
+    }
+
     /// The details of the `pid_bus_master_clock_mismatch` events raised, all
     /// Critical, with their text.
     fn mismatches(
@@ -2644,7 +2664,7 @@ mod tests {
                         .await
                         .expect("a PCR source on a leg that is not on air");
                     let mut out = runtime.broadcast_tx.subscribe();
-                    assert_eq!(pmt_pcr_pid(&mut out).await, pcr_out_pid);
+                    awaits_pmt_pcr_pid(&mut out, pcr_out_pid).await;
                 }
                 assert!(mismatches(&mut events).is_empty());
             }
