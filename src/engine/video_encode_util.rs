@@ -1288,6 +1288,65 @@ impl<D> LazyDecoder<D> {
     }
 }
 
+// ───────────────────── Scaler cache ─────────────────────
+
+/// A scaler kept for the source it was built for: width, height **and**
+/// pixel format.
+///
+/// libswscale reads every frame with the plane geometry its context was
+/// built for, and `VideoScaler::scale` hands it the frame's planes without
+/// checking them against that, so a frame of another size or another pixel
+/// format needs a context of its own. The pixel format alone can change
+/// under a running decoder: a Take between a 4:2:2 10-bit and a 4:2:0 8-bit
+/// feed of one size, or a source that changes chroma or bit depth
+/// in-stream. Keyed on the size alone, the warm thumbnail decoder went on
+/// scaling with the old context; the ST 2110-20 / -23 and MXL egress workers
+/// kept theirs, whatever the frame, until their decoder was re-opened.
+pub struct SourceScaler<S> {
+    cached: Option<((u32, u32, i32), S)>,
+}
+
+impl<S> Default for SourceScaler<S> {
+    fn default() -> Self {
+        Self { cached: None }
+    }
+}
+
+impl<S> SourceScaler<S> {
+    /// The scaler for a `width` x `height` frame of `pix_fmt`: the one kept
+    /// when it was built for that source, else what `build` makes for it.
+    /// A scaler for another source is dropped before `build` runs, and a
+    /// failed build leaves none.
+    pub fn for_source<E>(
+        &mut self,
+        width: u32,
+        height: u32,
+        pix_fmt: i32,
+        build: impl FnOnce() -> Result<S, E>,
+    ) -> Result<&S, E> {
+        let source = (width, height, pix_fmt);
+        let scaler = match self.cached.take() {
+            Some((built_for, scaler)) if built_for == source => scaler,
+            stale => {
+                drop(stale);
+                build()?
+            }
+        };
+        Ok(&self.cached.insert((source, scaler)).1)
+    }
+
+    /// Drop the scaler: the next frame builds one.
+    pub fn clear(&mut self) {
+        self.cached = None;
+    }
+
+    /// The width, height and pixel format the kept scaler was built for.
+    #[cfg(test)]
+    pub fn source(&self) -> Option<(u32, u32, i32)> {
+        self.cached.as_ref().map(|(source, _)| *source)
+    }
+}
+
 // ───────────────────── Sample aspect ratio ─────────────────────
 
 /// Largest term the H.264 / HEVC VUI can carry for `sar_width` /
@@ -3172,6 +3231,48 @@ mod lazy_decoder_tests {
         assert_eq!(open(P_PICTURE, &mut lazy), None, "a re-open waits for the SPS again");
         assert_eq!(open(WITH_SPS, &mut lazy), Some(true));
         assert_eq!(opens, 2);
+    }
+}
+
+#[cfg(test)]
+mod source_scaler_tests {
+    use super::SourceScaler;
+    use video_codec::VideoChroma;
+
+    /// A real libswscale context for each source: 176x144 4:2:2 10-bit,
+    /// then 4:2:0 8-bit at the same size, then back. Each change of format
+    /// builds a context of its own; the same source again builds none.
+    #[test]
+    fn a_pixel_format_change_at_one_size_builds_a_new_scaler() {
+        let ten_bit_422 = video_engine::av_pix_fmt_for_yuv(VideoChroma::Yuv422, 10).unwrap();
+        let eight_bit_420 = video_engine::av_pix_fmt_for_yuv(VideoChroma::Yuv420, 8).unwrap();
+        let mut cache = SourceScaler::default();
+        let mut builds = Vec::new();
+        for pix_fmt in [ten_bit_422, ten_bit_422, eight_bit_420, eight_bit_420, ten_bit_422] {
+            cache
+                .for_source(176, 144, pix_fmt, || {
+                    builds.push(pix_fmt);
+                    video_engine::VideoScaler::new(176, 144, pix_fmt, 88, 72)
+                })
+                .expect("scaler");
+            assert_eq!(cache.source(), Some((176, 144, pix_fmt)));
+        }
+        assert_eq!(builds, vec![ten_bit_422, eight_bit_420, ten_bit_422]);
+    }
+
+    /// A size change builds one too; a failed build leaves no scaler, and
+    /// the next frame builds again.
+    #[test]
+    fn a_size_change_builds_and_a_failed_build_keeps_none() {
+        let mut cache: SourceScaler<u32> = SourceScaler::default();
+        assert_eq!(cache.for_source(1920, 1080, 0, || Ok::<_, ()>(1)), Ok(&1));
+        assert_eq!(cache.for_source(1920, 1080, 0, || Ok::<_, ()>(2)), Ok(&1), "kept");
+        assert_eq!(cache.for_source(1280, 720, 0, || Ok::<_, ()>(3)), Ok(&3));
+        assert_eq!(cache.for_source(1920, 1080, 0, || Err("refused")), Err("refused"));
+        assert_eq!(cache.source(), None, "the 720p scaler is not left in place");
+        assert_eq!(cache.for_source(1920, 1080, 0, || Ok::<_, ()>(4)), Ok(&4));
+        cache.clear();
+        assert_eq!(cache.for_source(1920, 1080, 0, || Ok::<_, ()>(5)), Ok(&5), "cleared");
     }
 }
 

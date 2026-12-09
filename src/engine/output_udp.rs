@@ -486,7 +486,7 @@ async fn udp_output_loop(
                 match result {
                     Ok(packet) => {
                         if let Some(ref mut db) = delay_buf {
-                            db.push(packet);
+                            db.push_for_output(packet, now_us(), &stats, events, &config.id);
                         } else {
                             packets_to_send.push(packet);
                         }

@@ -761,7 +761,7 @@ async fn srt_output_listener_loop(
         spawn_srt_stats_poller(socket.clone(), stats.srt_stats_cache.clone(), None, poller_cancel.clone());
 
         let sink = SrtSendSink::Socket(socket.clone());
-        let forward = srt_output_forward_loop(config, &mut rx, &stats, &cancel, &sink, &mut program_filter, &mut pid_remapper, &mut pid_overrides_rewriter, &mut transcode_chain, input_format, compressed_audio_input, frame_rate_rx.clone(), keepalive_gate);
+        let forward = srt_output_forward_loop(config, &mut rx, &stats, &cancel, events, &sink, &mut program_filter, &mut pid_remapper, &mut pid_overrides_rewriter, &mut transcode_chain, input_format, compressed_audio_input, frame_rate_rx.clone(), keepalive_gate);
         tokio::pin!(forward);
         // `None`: the caller left the forward loop's first sends
         // unacknowledged — the probe's stale verdict, on an output the
@@ -954,7 +954,7 @@ async fn srt_output_caller_loop(
         spawn_srt_stats_poller(socket.clone(), stats.srt_stats_cache.clone(), None, poller_cancel.clone());
 
         let sink = SrtSendSink::Socket(socket.clone());
-        let disconnected = srt_output_forward_loop(config, &mut rx, &stats, &cancel, &sink, &mut program_filter, &mut pid_remapper, &mut pid_overrides_rewriter, &mut transcode_chain, input_format, compressed_audio_input, frame_rate_rx.clone(), KeepaliveGate::default()).await?;
+        let disconnected = srt_output_forward_loop(config, &mut rx, &stats, &cancel, events, &sink, &mut program_filter, &mut pid_remapper, &mut pid_overrides_rewriter, &mut transcode_chain, input_format, compressed_audio_input, frame_rate_rx.clone(), KeepaliveGate::default()).await?;
         poller_cancel.cancel();
         let _ = socket.close().await;
 
@@ -1381,6 +1381,7 @@ async fn srt_output_forward_loop(
     rx: &mut broadcast::Receiver<RtpPacket>,
     stats: &Arc<OutputStatsAccumulator>,
     cancel: &CancellationToken,
+    events: &EventSender,
     sink: &SrtSendSink,
     program_filter: &mut Option<TsProgramFilter>,
     pid_remapper: &mut Option<TsPidRemapper>,
@@ -1761,16 +1762,22 @@ async fn srt_output_forward_loop(
                         };
 
                         if let Some(ref mut db) = delay_buf {
-                            db.push(RtpPacket {
-                                data: payload,
-                                sequence_number: packet.sequence_number,
-                                rtp_timestamp: packet.rtp_timestamp,
-                                recv_time_us: packet.recv_time_us,
-                                is_raw_ts: packet.is_raw_ts,
-                                upstream_seq: None,
-                                upstream_leg_id: None,
-                                sender_timestamp_us: None,
-                            });
+                            db.push_for_output(
+                                RtpPacket {
+                                    data: payload,
+                                    sequence_number: packet.sequence_number,
+                                    rtp_timestamp: packet.rtp_timestamp,
+                                    recv_time_us: packet.recv_time_us,
+                                    is_raw_ts: packet.is_raw_ts,
+                                    upstream_seq: None,
+                                    upstream_leg_id: None,
+                                    sender_timestamp_us: None,
+                                },
+                                now_us(),
+                                stats,
+                                events,
+                                &config.id,
+                            );
                         } else {
                             payloads_to_send.push((payload, packet.recv_time_us));
                         }
@@ -2660,16 +2667,22 @@ async fn srt_output_redundant_loop(
                         };
 
                         if let Some(ref mut db) = delay_buf {
-                            db.push(RtpPacket {
-                                data: payload,
-                                sequence_number: packet.sequence_number,
-                                rtp_timestamp: packet.rtp_timestamp,
-                                recv_time_us: packet.recv_time_us,
-                                is_raw_ts: packet.is_raw_ts,
-                                upstream_seq: None,
-                                upstream_leg_id: None,
-                                sender_timestamp_us: None,
-                            });
+                            db.push_for_output(
+                                RtpPacket {
+                                    data: payload,
+                                    sequence_number: packet.sequence_number,
+                                    rtp_timestamp: packet.rtp_timestamp,
+                                    recv_time_us: packet.recv_time_us,
+                                    is_raw_ts: packet.is_raw_ts,
+                                    upstream_seq: None,
+                                    upstream_leg_id: None,
+                                    sender_timestamp_us: None,
+                                },
+                                now_us(),
+                                &stats,
+                                events,
+                                &config.id,
+                            );
                         } else {
                             payloads_to_send.push((payload, recv_time_us));
                         }
@@ -3114,7 +3127,7 @@ async fn srt_output_bonded_loop(
                 let mut rx = broadcast_tx.subscribe();
                 let sink = SrtSendSink::Socket(socket.clone());
                 let disconnected = srt_output_forward_loop(
-                    config, &mut rx, &stats, &cancel, &sink,
+                    config, &mut rx, &stats, &cancel, events, &sink,
                     &mut program_filter, &mut pid_remapper, &mut pid_overrides_rewriter,
                     &mut transcode_chain,
                     input_format, compressed_audio_input, frame_rate_rx.clone(),
@@ -3226,7 +3239,7 @@ async fn srt_output_bonded_loop(
                 let mut rx = broadcast_tx.subscribe();
                 let sink = SrtSendSink::Group(group.clone());
                 let disconnected = srt_output_forward_loop(
-                    config, &mut rx, &stats, &cancel, &sink,
+                    config, &mut rx, &stats, &cancel, events, &sink,
                     &mut program_filter, &mut pid_remapper, &mut pid_overrides_rewriter,
                     &mut transcode_chain,
                     input_format, compressed_audio_input, frame_rate_rx.clone(),

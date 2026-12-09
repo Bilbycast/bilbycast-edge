@@ -263,8 +263,9 @@ impl IngressPublisher {
 
 /// Fixed-delay drainer task that owns the `DelayBuffer` and the broadcast
 /// sender. Periodically wakes to release any packets whose
-/// `recv_time_us + delay_us` has passed, forwarding each to the
-/// broadcast channel. (Jitter absorption is the separate
+/// `recv_time_us + delay_us` has passed (counted from the take for the
+/// RTMP input, whose stamps are on the wall clock: `DelayBuffer::push`),
+/// forwarding each to the broadcast channel. (Jitter absorption is the separate
 /// [`crate::engine::ingress_dejitter`] servo drainer; this one only delays.)
 async fn run_drainer(
     mut rx: mpsc::Receiver<RtpPacket>,
@@ -274,10 +275,8 @@ async fn run_drainer(
     cancel: CancellationToken,
 ) {
     let delay_us = delay_ms as u64 * 1000;
-    // DelayBuffer auto-capacity rule: 2 000 pkt/s × (delay + 2 s)
-    // headroom. Same heuristic the per-output delay buffer uses.
-    let max_capacity = DelayBuffer::auto_capacity(delay_ms as u64);
-    let mut buffer = DelayBuffer::new(delay_ms as u64, max_capacity);
+    // Bounded by bytes, as the per-output delay buffer is.
+    let mut buffer = DelayBuffer::new(delay_ms as u64);
     let release_sleep = tokio::time::sleep(std::time::Duration::from_secs(86400));
     tokio::pin!(release_sleep);
     loop {
@@ -302,7 +301,9 @@ async fn run_drainer(
                 break;
             }
             r = rx.recv() => match r {
-                Some(p) => buffer.push(p),
+                Some(p) => {
+                    buffer.push(p, now_us());
+                }
                 None => {
                     // All senders dropped — flush remaining and exit.
                     for p in buffer.drain_ready(u64::MAX) {

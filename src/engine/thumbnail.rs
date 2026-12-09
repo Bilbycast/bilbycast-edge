@@ -75,6 +75,8 @@ use super::packet::RtpPacket;
 use super::ts_parse::strip_rtp_header;
 #[cfg(feature = "media-codecs")]
 use super::ts_demux::{DemuxedFrame, TsDemuxer};
+#[cfg(feature = "media-codecs")]
+use super::video_encode_util::SourceScaler;
 
 /// Default thumbnail cadence (seconds) when a flow doesn't override it via
 /// `FlowConfig.thumbnail_interval_secs`.
@@ -909,8 +911,9 @@ fn warm_decode_loop(
             },
         )
     };
-    // Scaler cached by source dims; rebuilt on a resolution change.
-    let mut scaler: Option<(video_engine::VideoScaler, u32, u32)> = None;
+    // Scaler kept for the source it was built for; rebuilt on a change of
+    // size or pixel format.
+    let mut scaler = SourceScaler::default();
     let encoder = video_engine::JpegEncoder::new(cfg.quality);
     let mut last_encode: Option<std::time::Instant> = None;
     // The warm decoder is persistent for the whole flow, but a media-player
@@ -975,7 +978,7 @@ fn warm_decode_loop(
                     Ok(d) => {
                         decoder = Some(d);
                         current_codec = frame_codec;
-                        scaler = None;
+                        scaler.clear();
                         last_encode = None;
                     }
                     Err(e) => {
@@ -1013,25 +1016,20 @@ fn warm_decode_loop(
 #[cfg(feature = "media-codecs")]
 fn warm_scale_encode(
     frame: &video_engine::DecodedFrame,
-    scaler: &mut Option<(video_engine::VideoScaler, u32, u32)>,
+    scaler: &mut SourceScaler<video_engine::VideoScaler>,
     encoder: &video_engine::JpegEncoder,
     cfg: &video_codec::ThumbnailConfig,
 ) -> Option<InternalThumbnailResult> {
-    let (sw, sh) = (frame.width(), frame.height());
+    let (sw, sh, fmt) = (frame.width(), frame.height(), frame.pixel_format());
     if sw == 0 || sh == 0 {
         return None;
     }
-    let need_new = !matches!(scaler, Some((_, w, h)) if *w == sw && *h == sh);
-    if need_new {
-        match video_engine::VideoScaler::new(sw, sh, frame.pixel_format(), cfg.width, cfg.height) {
-            Ok(s) => *scaler = Some((s, sw, sh)),
-            Err(e) => {
-                tracing::debug!("Warm thumbnail scaler init failed: {e}");
-                return None;
-            }
-        }
-    }
-    let (s, _, _) = scaler.as_ref()?;
+    let s = scaler
+        .for_source(sw, sh, fmt, || {
+            video_engine::VideoScaler::new(sw, sh, fmt, cfg.width, cfg.height)
+        })
+        .inspect_err(|e| tracing::debug!("Warm thumbnail scaler init failed: {e}"))
+        .ok()?;
     let scaled = s.scale(frame).ok()?;
     let jpeg = encoder.encode(&scaled).ok()?;
     Some(InternalThumbnailResult {
@@ -1135,7 +1133,8 @@ fn note_capture_error(
 enum AnchorKind {
     /// Codec-defined random-access point — H.264 IDR (NAL 5), HEVC
     /// NAL 19/20/21 (IDR_W_RADL / IDR_N_LP / CRA_NUT), MPEG-2
-    /// I-picture. The decoder can start cold from this AU.
+    /// I-picture whose AU opens with a sequence_header
+    /// ([`mpeg2_anchor`]). The decoder can start cold from this AU.
     Idr,
     /// Parameter-set-only marker — H.264 SPS (NAL 7), HEVC
     /// VPS/SPS/PPS (NAL 32/33/34), MPEG-2 sequence_header. Open-GOP
@@ -1254,20 +1253,7 @@ impl LiveState {
                     ..
                 } => {
                     self.codec = Some(video_codec::VideoCodec::Mpeg2);
-                    // MPEG-2: an AU opening with `sequence_header`
-                    // (0x000001B3) is a random-access point with the
-                    // I-picture inside the same AU. Prefer the codec-
-                    // defined I-picture flag (`is_keyframe`); fall back
-                    // to sequence_header for streams that don't surface
-                    // it through `is_keyframe`.
-                    let has_seq = mpeg2_starts_with_sequence_header(&es);
-                    let anchor = if is_keyframe {
-                        AnchorKind::Idr
-                    } else if has_seq {
-                        AnchorKind::ParamSet
-                    } else {
-                        AnchorKind::None
-                    };
+                    let anchor = mpeg2_anchor(&es, is_keyframe);
                     self.push_frame(es, pts, anchor);
                 }
                 // Audio variants are not consumed for thumbnails — drop them.
@@ -1397,6 +1383,23 @@ fn h265_nal_type(nalu: &[u8]) -> u8 {
         0xFF
     } else {
         (nalu[0] >> 1) & 0x3F
+    }
+}
+
+/// An MPEG-2 access unit's [`AnchorKind`]. A cold decoder starts only on an
+/// I-picture whose access unit opens with a `sequence_header`, because
+/// [`build_headers`] has none to inject for MPEG-2: that is `Idr`. One that
+/// opens with a sequence header but whose picture is not flagged an
+/// I-picture is `ParamSet`. An I-picture without one is no anchor: an
+/// I-frame-only stream, or an encoder that repeats the sequence header only
+/// every few GOPs, sends many, and anchored on the newest of them a fresh
+/// decoder decodes nothing.
+#[cfg(feature = "media-codecs")]
+fn mpeg2_anchor(es: &[u8], is_keyframe: bool) -> AnchorKind {
+    match (mpeg2_starts_with_sequence_header(es), is_keyframe) {
+        (true, true) => AnchorKind::Idr,
+        (true, false) => AnchorKind::ParamSet,
+        (false, _) => AnchorKind::None,
     }
 }
 
@@ -1938,6 +1941,56 @@ mod tests {
         assert_ne!(stats.current_alarm(), Some("frozen".to_string()));
     }
 
+    /// The first picture a fresh `codec` decoder makes of `es`.
+    fn first_picture(codec: video_codec::VideoCodec, es: &[u8]) -> video_engine::DecodedFrame {
+        let mut decoder = video_engine::VideoDecoder::open(codec).unwrap();
+        decoder.send_packet(es).unwrap();
+        decoder.send_flush().unwrap();
+        decoder.receive_frame().expect("a picture")
+    }
+
+    /// Two feeds of one size a Take can switch between: a 4:2:2 10-bit one
+    /// (`h264_176x144_422p10_1f.h264`, one frame of `testsrc` from libx264
+    /// High 4:2:2, made with `ffmpeg -f lavfi -i
+    /// testsrc=size=176x144:rate=25 -frames:v 1 -c:v libx264 -profile:v
+    /// high422 -pix_fmt yuv422p10le -preset veryfast -crf 35 -bsf:v
+    /// filter_units=remove_types=6 -f h264`) and a 4:2:0 8-bit one (the
+    /// vendored MPEG-2 stream's first picture). The warm scaler is built
+    /// for each frame's own pixel format; keyed on the size alone it kept
+    /// the 4:2:2 10-bit context for the 4:2:0 8-bit picture.
+    #[test]
+    fn a_pixel_format_change_at_one_size_rebuilds_the_warm_scaler() {
+        use video_codec::{VideoChroma, VideoCodec};
+        video_engine::silence_ffmpeg_logs();
+        let ten_bit = first_picture(VideoCodec::H264, include_bytes!("testdata/h264_176x144_422p10_1f.h264"));
+        let m2v: &[u8] = include_bytes!("testdata/mpeg2_176x144_25p_40f.m2v");
+        let second_picture = (4..m2v.len() - 4).find(|&i| m2v[i..i + 4] == [0, 0, 1, 0]).unwrap();
+        let second_picture = (second_picture + 4..m2v.len() - 4)
+            .find(|&i| m2v[i..i + 4] == [0, 0, 1, 0])
+            .unwrap();
+        let eight_bit = first_picture(VideoCodec::Mpeg2, &m2v[..second_picture]);
+        assert_eq!((ten_bit.width(), ten_bit.height()), (176, 144));
+        assert_eq!((eight_bit.width(), eight_bit.height()), (176, 144));
+        assert_eq!(Some(ten_bit.pixel_format()), video_engine::av_pix_fmt_for_yuv(VideoChroma::Yuv422, 10));
+        assert_eq!(Some(eight_bit.pixel_format()), video_engine::av_pix_fmt_for_yuv(VideoChroma::Yuv420, 8));
+
+        let cfg = video_codec::ThumbnailConfig {
+            width: THUMBNAIL_WIDTH,
+            height: THUMBNAIL_HEIGHT,
+            quality: 5,
+        };
+        let encoder = video_engine::JpegEncoder::new(cfg.quality);
+        let mut scaler = SourceScaler::default();
+        for frame in [&ten_bit, &eight_bit, &ten_bit] {
+            assert!(warm_scale_encode(frame, &mut scaler, &encoder, &cfg).is_some());
+            assert_eq!(
+                scaler.source(),
+                Some((176, 144, frame.pixel_format())),
+                "a scaler built for this frame's own pixel format"
+            );
+        }
+    }
+
     /// Read the committed long-GOP asset (22 s keyframe interval), or None to
     /// skip when it isn't present (fresh checkout without the testbed asset).
     fn load_long_gop_asset() -> Option<Vec<u8>> {
@@ -1991,7 +2044,7 @@ mod tests {
         let mut warm_hashes: HashSet<u64> = HashSet::new();
         let mut demuxer = TsDemuxer::new(None);
         let mut decoder = video_engine::VideoDecoder::open(video_codec::VideoCodec::H264).unwrap();
-        let mut scaler: Option<(video_engine::VideoScaler, u32, u32)> = None;
+        let mut scaler = SourceScaler::default();
         let encoder = video_engine::JpegEncoder::new(cfg.quality);
         let mut frame_no = 0u32;
         for chunk in ts.chunks(188 * 7) {
@@ -2150,6 +2203,35 @@ mod tests {
         let (_headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
         // Must anchor at index 5 (the IDR), not at 18 (latest ParamSet).
         assert_eq!(packets[0].1, 5);
+    }
+
+    /// An I-frame-only MPEG-2 feed whose encoder repeats the sequence header
+    /// on every other picture: the newest I-picture has none, and a fresh
+    /// decoder started on it decodes nothing. The anchor is the newest
+    /// I-picture that opens with one.
+    #[test]
+    fn mpeg2_anchors_on_an_i_picture_that_carries_a_sequence_header() {
+        let with_seq = [0x00, 0x00, 0x01, 0xB3, 0x2D, 0x00, 0x00, 0x01, 0x00];
+        let without = [0x00, 0x00, 0x01, 0x00, 0x00, 0x08];
+        assert_eq!(mpeg2_anchor(&with_seq, true), AnchorKind::Idr);
+        assert_eq!(mpeg2_anchor(&with_seq, false), AnchorKind::ParamSet);
+        assert_eq!(mpeg2_anchor(&without, true), AnchorKind::None);
+        assert_eq!(mpeg2_anchor(&without, false), AnchorKind::None);
+
+        let mut state = LiveState::new(None);
+        state.codec = Some(video_codec::VideoCodec::Mpeg2);
+        for pts in 0..9i64 {
+            let es = if pts % 2 == 0 { with_seq.to_vec() } else { without.to_vec() };
+            let anchor = mpeg2_anchor(&es, true);
+            state.push_frame(es, pts as u64, anchor);
+        }
+        let (headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
+        assert!(headers.is_empty(), "nothing to inject for MPEG-2");
+        assert_eq!(packets[0].1, 8, "the newest I-picture with a sequence header");
+        state.push_frame(without.to_vec(), 9, mpeg2_anchor(&without, true));
+        let (_headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
+        assert_eq!(packets[0].1, 8, "not the newer one without");
+        assert_eq!(packets.len(), 2);
     }
 
     #[test]
