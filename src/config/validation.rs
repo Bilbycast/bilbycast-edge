@@ -7585,10 +7585,9 @@ pub(crate) const BOND_RIST_LEG_UNENCRYPTED: &str = "bond_rist_leg_unencrypted";
 /// Refuse a bond whose `encryption_key` is set and that has a RIST leg.
 ///
 /// The bond key seals the `0xBD` ChaCha20-Poly1305 envelope on the UDP and
-/// relay legs only: `bonding-transport` builds a RIST path without it. A RIST
-/// leg of a keyed bond therefore carries the bond's media in the clear, and
-/// the keyed bonded input takes datagrams on it with nothing to authenticate
-/// them. A keyed bond takes UDP, relay and QUIC (TLS) legs.
+/// relay legs only: `bonding-transport` builds a RIST path without it, so the
+/// key does not cover a RIST leg. A keyed bond takes UDP, relay and QUIC
+/// (TLS) legs.
 ///
 /// Called by the write routes — [`validate_input_edit`],
 /// [`validate_output_edit`] and, for a whole config,

@@ -263,9 +263,7 @@ they never emit 403 from any path.
 Releases up to 0.118.0 put the node's JWT check in front of these routes
 whatever the flow carried, so on an auth-on node a flow with its own
 `bearer_token` could not be used at all (the token is not a JWT, and a JWT
-then failed the offer's token comparison); and the two `DELETE`s checked no
-per-flow token, so with auth off any caller who knew a session id could end
-that session.
+then failed the offer's token comparison).
 
 **How RBAC works internally:**
 

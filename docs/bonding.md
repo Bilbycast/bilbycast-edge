@@ -745,10 +745,10 @@ ride `media`, and the shared-leg broker's `bond_leg_oversubscribed` /
   output routes, REST and WS, and a whole config for the bonded inputs and
   outputs it adds or changes), and one a config already holds does not
   start — it raises a Critical `bond_rist_leg_unencrypted` and the rest of
-  the flow runs. Releases up to 0.118.0 started such a bond and sent its
-  RIST legs in the clear. For confidentiality either set
-  `encryption_key` with UDP, relay and QUIC legs, use QUIC for all legs,
-  or wrap an already-encrypted inner protocol (SRT-with-passphrase TS).
+  the flow runs. Releases up to 0.118.0 started such a bond. For
+  confidentiality either set `encryption_key` with UDP, relay and QUIC
+  legs, use QUIC for all legs, or wrap an already-encrypted inner
+  protocol (SRT-with-passphrase TS).
   An unkeyed bond with UDP or RIST legs raises the startup warning
   `bond_legs_unencrypted` on the output, counting each (`udp_legs`,
   `rist_legs`); up to 0.118.0 it counted UDP legs only, so an unkeyed
