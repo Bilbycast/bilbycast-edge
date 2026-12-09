@@ -2134,9 +2134,11 @@ async fn handle_frame(
         //
         // The re-encoder decodes the old source's pictures it still holds
         // and waits for the new source's random-access point the same
-        // way, to open its decoder afresh (`VideoReencoder::on_discontinuity`);
-        // its encoder runs on, so the segments are cut on its own IDRs as
-        // before.
+        // way, to open its decoder afresh (`VideoReencoder::on_discontinuity`)
+        // — an H.264 gradual-refresh recovery point ends its wait too, and
+        // past `random_access::threshold` it opens on the next access unit
+        // with its parameter sets, as at its start; its encoder runs on, so
+        // the segments are cut on its own IDRs as before.
         DemuxedFrame::Discontinuity => {
             state.source_params = ParamSetCollector::default();
             state.random_access.discontinuity();
@@ -2421,12 +2423,18 @@ async fn handle_video(
     // with the access unit being fed dated every picture by the one the
     // decoder was reading at the time: a pipeline's depth late, and out of
     // order on a source with B-frames. The random-access flag is what the
-    // re-encoder's wait after an input switch opens on.
+    // re-encoder's wait after an input switch opens on — there, an H.264
+    // gradual-refresh recovery point too: an intra-refresh encoder sends
+    // nothing else after its first IDR, and a fresh decoder's pictures come
+    // right within its refresh period, as at the output's start. Waited on
+    // for a random-access point alone, its video stopped for good.
     if let Some(reenc) = state.video_reencoder.as_mut() {
+        let opens = random_access
+            || (reenc.awaiting_random_access() && ends_reencode_wait(codec, &nalus));
         let recoded = crate::timed_block_in_place!(
             "cmaf.video_reencoder",
             crate::engine::perf::TRANSCODE_BLOCK_WARN_MS,
-            { reenc.encode_frame(&nalus, pts_known.then_some(pts), random_access, codec) }
+            { reenc.encode_frame(&nalus, pts_known.then_some(pts), opens, codec) }
         );
         push_reencoded(
             state, codec, recoded, pts_known.then_some(pts), config, base_url, init_url, init_name,
@@ -2593,6 +2601,17 @@ pub(crate) fn composition_offset_90k(pts: u64, dts: u64) -> u64 {
     const MASK_33: u64 = (1 << 33) - 1;
     let offset = pts.wrapping_sub(dts) & MASK_33;
     if offset > MAX_COMPOSITION_OFFSET_90K { 0 } else { offset }
+}
+
+/// Whether an access unit that is not a random-access point still ends the
+/// `video_encode` re-encoder's wait after an input switch
+/// (`VideoReencoder::on_discontinuity`): an H.264 gradual-refresh recovery
+/// point — on a P or B picture, or with a count above 0 — which starts no
+/// passthrough segment, but is where a fresh decoder starts on an
+/// intra-refresh source, its pictures right once the count runs out. Such a
+/// source sends no other random-access point after its first IDR.
+fn ends_reencode_wait(codec: VideoCodec, nalus: &[Vec<u8>]) -> bool {
+    codec == VideoCodec::H264 && nalu::h264_is_gradual_refresh(nalus)
 }
 
 /// The codec family the `video_encode` re-encoder emits — H.264 when the

@@ -90,12 +90,15 @@ pub fn set_discontinuity_indicator(pkt: &mut [u8]) -> bool {
 
 /// Whether a TS packet's adaptation field ends in stuffing: bytes past the
 /// fields its flags announce (PCR, OPCR, splice countdown, private data, the
-/// extension), or a zero-length field, whose length byte is itself the one
-/// byte of stuffing. A muxer pads the last packet of a PES this way when the
-/// PES does not fill it — a packet carrying a PES's continuation is full of
-/// payload — so a payload packet that ends in stuffing ends its PES
-/// (`ts_demux`, at an input switch). `false` for a packet with no adaptation
-/// field, or one whose fields run past its declared length.
+/// extension), a zero-length field, whose length byte is itself the one
+/// byte of stuffing, or a field of a flags byte with no flag set, there for
+/// nothing but the two bytes of padding it takes (ffmpeg's `mpegtsenc` and
+/// the edge's own `rtmp::ts_mux` pad two bytes so). A muxer pads the last
+/// packet of a PES this way when the PES does not fill it — a packet
+/// carrying a PES's continuation is full of payload — so a payload packet
+/// that ends in stuffing ends its PES (`ts_demux`, at an input switch).
+/// `false` for a packet with no adaptation field, or one whose fields run
+/// past its declared length.
 pub fn ts_af_has_stuffing(pkt: &[u8]) -> bool {
     if pkt.len() < TS_PACKET_SIZE || !ts_has_adaptation(pkt) {
         return false;
@@ -109,6 +112,9 @@ pub fn ts_af_has_stuffing(pkt: &[u8]) -> bool {
     }
     // The flags byte, then the fields it announces, counted from it.
     let flags = pkt[5];
+    if flags == 0 {
+        return true;
+    }
     let mut used = 1;
     if flags & 0x10 != 0 {
         used += 6; // PCR
@@ -1776,7 +1782,11 @@ mod tests {
         padded.extend([0xFF; 20]);
         assert!(ts_af_has_stuffing(&packet(&padded)), "a PCR, then stuffing");
         assert!(ts_af_has_stuffing(&packet(&[0x00, 0xFF, 0xFF])), "flags, then stuffing");
-        assert!(!ts_af_has_stuffing(&packet(&[0x00])), "the flags byte alone");
+        // Two bytes of padding: a flags byte with no flag set, and nothing
+        // after it — how ffmpeg and `rtmp::ts_mux` pad two bytes.
+        assert!(ts_af_has_stuffing(&packet(&[0x00])), "the flags byte alone, no flag set");
+        assert!(!ts_af_has_stuffing(&packet(&[0x40])), "a random-access indicator alone");
+        assert!(ts_af_has_stuffing(&packet(&[0x40, 0xFF])), "a random-access indicator, then stuffing");
         // Private data of three bytes, exactly: none left over.
         assert!(!ts_af_has_stuffing(&packet(&[0x02, 3, 7, 7, 7])));
         assert!(ts_af_has_stuffing(&packet(&[0x02, 3, 7, 7, 7, 0xFF])));

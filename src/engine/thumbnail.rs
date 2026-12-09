@@ -1223,8 +1223,18 @@ impl LiveState {
                     } else {
                         AnchorKind::None
                     };
-                    let annex_b = build_annex_b(&nalus);
-                    self.push_frame(annex_b, pts, anchor);
+                    // An IDR-less source's random-access points are intra
+                    // pictures carrying a recovery point, with their SPS:
+                    // `ParamSet` anchors that end a wait after a switch,
+                    // where a mid-GOP SPS does not.
+                    let random_access = anchor == AnchorKind::Idr
+                        || (anchor == AnchorKind::ParamSet
+                            && self.awaiting_anchor
+                            && crate::engine::cmaf::nalu::h264_is_sei_recovery_point(&nalus));
+                    if self.takes(random_access) {
+                        let annex_b = build_annex_b(&nalus);
+                        self.push_frame(annex_b, pts, anchor);
+                    }
                 }
                 DemuxedFrame::H265 {
                     nalus,
@@ -1248,8 +1258,10 @@ impl LiveState {
                     } else {
                         AnchorKind::None
                     };
-                    let annex_b = build_annex_b(&nalus);
-                    self.push_frame(annex_b, pts, anchor);
+                    if self.takes(anchor == AnchorKind::Idr) {
+                        let annex_b = build_annex_b(&nalus);
+                        self.push_frame(annex_b, pts, anchor);
+                    }
                 }
                 DemuxedFrame::Mpeg2 {
                     es,
@@ -1259,7 +1271,9 @@ impl LiveState {
                 } => {
                     self.codec = Some(video_codec::VideoCodec::Mpeg2);
                     let anchor = mpeg2_anchor(&es, is_keyframe);
-                    self.push_frame(es, pts, anchor);
+                    if self.takes(anchor == AnchorKind::Idr) {
+                        self.push_frame(es, pts, anchor);
+                    }
                 }
                 // Audio variants are not consumed for thumbnails — drop them.
                 DemuxedFrame::Opus { .. }
@@ -1283,15 +1297,28 @@ impl LiveState {
         }
     }
 
+    /// Whether an access unit goes into the ring: always, but while a
+    /// stream discontinuity has the ring waiting for the new source's first
+    /// anchor, only a `random_access` one — an IDR / IRAP / MPEG-2 I picture
+    /// with its sequence header, or an H.264 intra picture carrying a
+    /// recovery point with its SPS — which ends the wait. A `ParamSet` anchor
+    /// that is not one (an SPS re-sent mid-GOP, which some broadcast encoders
+    /// do) used to end it, and a capture anchored there decoded P pictures
+    /// from nothing: the green, pixelated frame the anchor rules exist to
+    /// avoid, published until the source's next random-access point.
+    fn takes(&mut self, random_access: bool) -> bool {
+        if self.awaiting_anchor {
+            if !random_access {
+                return false;
+            }
+            self.awaiting_anchor = false;
+        }
+        true
+    }
+
     fn push_frame(&mut self, annex_b: Vec<u8>, pts: u64, anchor: AnchorKind) {
         if annex_b.is_empty() {
             return;
-        }
-        if self.awaiting_anchor {
-            if anchor == AnchorKind::None {
-                return;
-            }
-            self.awaiting_anchor = false;
         }
         let bytes = annex_b.len();
         // PTS in the source is unsigned 33-bit; cast to i64 is lossless.
@@ -2191,6 +2218,66 @@ mod tests {
         let pts: Vec<i64> = packets.iter().map(|p| p.1).collect();
         assert_eq!(pts, [5_010_800, 5_014_400], "from the new source's IDR");
         assert!(packets.iter().all(|p| *p.0.last().unwrap() == 0xB2), "the new source's alone");
+    }
+
+    /// A P picture carrying an SPS — which some broadcast encoders re-send
+    /// mid-GOP — does not end the wait after a switch, whose capture would
+    /// decode P pictures from nothing; the new source's first random-access
+    /// point does: an IDR, or, from an IDR-less source, an intra picture
+    /// carrying a recovery point with its SPS.
+    #[test]
+    fn a_mid_gop_sps_does_not_end_the_wait_for_the_new_anchor() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pes_packets, pmt_section};
+        const SPS: &[u8] = &[0x67, 0x64, 0x00, 0x28, 0xAD];
+        const PPS: &[u8] = &[0x68, 0xEE, 0x3C, 0x80];
+        const SEI_RP: &[u8] = &[0x06, 0x00, 0x01, 0xC0, 0x06, 0x01, 0x84, 0x01, 0x01, 0x32, 0x80];
+        const I_SLICE: &[u8] = &[0x41, 0x88, 0xB8, 0xA4];
+        const P_SLICE: &[u8] = &[0x41, 0x9A, 0xF0, 0x98];
+        let au = |nals: &[&[u8]], tag: u8| {
+            let mut au = Vec::new();
+            for nal in nals {
+                au.extend([0, 0, 0, 1]);
+                au.extend(*nal);
+            }
+            au.resize(au.len() + 300, tag);
+            au
+        };
+        let pmt = |version: u8| {
+            let section = pmt_section(1, version, 0x200, &[], &[(0x1B, 0x200, &[])]);
+            packetize_sections(0x100, &[&section], version)[0]
+        };
+        for idr_less in [false, true] {
+            let mut state = LiveState::new(None);
+            let mut cc = 0;
+            let mut ts = pat_packet(&[(1, 0x100)], 0, 0).to_vec();
+            ts.extend(pmt(0));
+            ts.extend(pes_packets(0x200, 0xE0, &au(&[SPS, PPS, &[0x65, 0x88]], 0xA1), 900_000, &mut cc));
+            ts.extend(pes_packets(0x200, 0xE0, &au(&[P_SLICE], 0xA1), 903_600, &mut cc));
+            ts.extend(pmt(1));
+            // The new source's pictures before its anchor: an SPS on a P
+            // picture (behind a recovery point: gradual refresh), and one
+            // without.
+            let mid_gop = au(&[SPS, PPS, SEI_RP, P_SLICE], 0xB2);
+            ts.extend(pes_packets(0x200, 0xE0, &mid_gop, 5_000_000, &mut cc));
+            ts.extend(pes_packets(0x200, 0xE0, &au(&[P_SLICE], 0xB2), 5_003_600, &mut cc));
+            ts.extend(pes_packets(0x200, 0xE0, &au(&[P_SLICE], 0xB2), 5_007_200, &mut cc));
+            state.ingest(&ts);
+            assert!(state.snapshot_for_decode(MAX_DECODE_FRAMES).is_none(), "idr_less {idr_less}");
+
+            let anchor = match idr_less {
+                true => au(&[SPS, PPS, SEI_RP, I_SLICE], 0xB2),
+                false => au(&[SPS, PPS, &[0x65, 0x88]], 0xB2),
+            };
+            let mut ts = pes_packets(0x200, 0xE0, &anchor, 5_010_800, &mut cc);
+            for i in 1..3 {
+                ts.extend(pes_packets(0x200, 0xE0, &au(&[P_SLICE], 0xB2), 5_010_800 + i * 3_600, &mut cc));
+            }
+            state.ingest(&ts);
+            let (_headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
+            // The last picture waits in the demuxer for the next PES start.
+            let pts: Vec<i64> = packets.iter().map(|p| p.1).collect();
+            assert_eq!(pts, [5_010_800, 5_014_400], "idr_less {idr_less}: from the new source's anchor");
+        }
     }
 
     #[test]

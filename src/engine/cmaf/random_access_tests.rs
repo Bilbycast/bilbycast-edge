@@ -816,6 +816,59 @@ async fn leading_pictures_after_a_switch_are_not_published() {
     }
 }
 
+/// An H.264 leading picture that is a reference picture — the middle B of a
+/// B-pyramid ahead of an open-GOP recovery point — is dropped after a switch
+/// like the others: it references the new source's pictures before the
+/// switch, so published it would show the old source's, or nothing, in their
+/// place. Its `frame_num` is then missing from the stream, the next
+/// reference picture's one past the gap; a decoder fills it with a
+/// "non-existing" frame (H.264 §8.2.5.2, which FFmpeg applies whatever
+/// `gaps_in_frame_num_value_allowed_flag` says), as it does at the switch's
+/// recovery point itself, whose `frame_num` follows nothing the old source
+/// sent. No picture presenting at or after a recovery point of count 0
+/// references a leading picture that does not decode, so nothing else is
+/// decoded wrong for it.
+#[tokio::test]
+async fn a_reference_leading_picture_after_a_switch_is_dropped_too() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    let at = |i: i64| (BASE as i64 + (38 + i) * 3_600) as u64;
+    let reference_b = || {
+        let mut nal = slice(Pic::B);
+        nal[0] = 0x21; // nal_ref_idc 1
+        vec![AUD.to_vec(), nal]
+    };
+    for d in 0..=30i64 {
+        let (au, pts) = match d {
+            0 | 30 => (access_unit(Pic::I, SEI_RP), d + 2),
+            1 => (reference_b(), d),
+            2 => (access_unit(Pic::B, SEI_RP), d - 2),
+            _ if d % 3 == 0 => (access_unit(Pic::P, SEI_RP), d + 2),
+            _ => (access_unit(Pic::B, SEI_RP), d - 1),
+        };
+        out.at(false, from(B, au), false, at(pts), Some(at(d - 2))).await;
+    }
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 3);
+    assert_eq!(sources(&segs[1]), [A; 11]);
+    assert_eq!(sources(&segs[2]), [B; 28], "the GOP but its two leading pictures, the reference one too");
+}
+
+/// While the `video_encode` re-encoder waits after a switch, an H.264
+/// gradual-refresh recovery point ends its wait as a random-access point
+/// does: an intra-refresh encoder sends nothing else after its first IDR,
+/// and waited on for a random-access point alone its video stopped for good.
+/// Nothing else does, nor does any HEVC picture.
+#[test]
+fn a_gradual_refresh_point_ends_the_re_encoders_wait() {
+    let au = |sei: &[u8], pic: Pic| vec![AUD.to_vec(), sei.to_vec(), slice(pic)];
+    assert!(ends_reencode_wait(VideoCodec::H264, &au(SEI_RP, Pic::P)), "on a P picture");
+    assert!(ends_reencode_wait(VideoCodec::H264, &au(SEI_GDR, Pic::I)), "a count above 0");
+    assert!(!ends_reencode_wait(VideoCodec::H264, &p()), "no recovery point");
+    assert!(!ends_reencode_wait(VideoCodec::H265, &au(SEI_RP, Pic::P)));
+}
+
 /// A random-access point whose parameter sets have not all arrived since the
 /// switch does not end the wait — no decoder could start on it — and the
 /// next one that brings them does.

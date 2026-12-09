@@ -79,6 +79,16 @@ pub(super) fn threshold(segment_duration_secs: f64) -> Duration {
 /// next random-access point (edge#212). A random-access point taken in the
 /// ordinary run of a stream starts no such rule: what its leading pictures
 /// reference is in the media before it, which was not dropped.
+///
+/// An H.264 leading picture may itself be a reference picture (the middle B
+/// of a B-pyramid), and dropping it leaves a gap in `frame_num`. That is
+/// deliberate: a decoder fills the gap with "non-existing" frames (§8.2.5.2;
+/// FFmpeg does whatever `gaps_in_frame_num_value_allowed_flag` says), as it
+/// does at the recovery point itself, whose `frame_num` follows nothing the
+/// old source sent, and no picture presenting at or after a recovery point
+/// of count 0 references a leading picture — what references one presents
+/// before the point and is dropped with it. Kept, the picture would show the
+/// old source's pictures, or nothing, in place of the new one's.
 #[derive(Default)]
 pub(super) struct LeadingPictures {
     /// The presentation time (90 kHz) of the random-access point a wait

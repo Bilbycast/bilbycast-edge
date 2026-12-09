@@ -252,7 +252,11 @@ broadcast IRDs) do not lose lock during a switch:
    time. It also advances unconditionally on a switch to a dead input (one
    with no cached PSI and no phantom emitted), so the next real switch still
    gets a fresh stamp. Wraps at 32; each consecutive switch is still
-   different from the previous.
+   different from the previous. A stamp also skips every version a PAT or
+   PMT last went out with (`TsContinuityFixer::fresh_version`): the first
+   switch of a flow whose input sent its PMT at version 1 would otherwise
+   stamp 1, the version downstream already holds, and a receiver keyed on
+   the version change would miss the switch.
 
    **The new input's own PSI carries the same stamp** (edge#212). A few
    milliseconds after the injected PAT / PMT, the input sends its own, at
@@ -267,9 +271,11 @@ broadcast IRDs) do not lose lock during a switch:
    (`TsContinuityFixer::process_packet`). A table whose version the input
    itself changes since — the source really changed its PSI — takes a fresh
    version from the counter, so downstream still sees that change; the next
-   switch stamps past it. Two exceptions: a section that continues into
+   switch stamps past it. Three exceptions: a section that continues into
    another packet (a PMT over 183 bytes) goes out as it came, still a second
-   change; and nothing is restamped before the flow's first switch, so a
+   change; a section whose CRC fails goes out as it came, its version
+   unread, since restamped it would leave with a valid CRC over damaged
+   bytes; and nothing is restamped before the flow's first switch, so a
    flow that never switches sends its source's PSI byte for byte. Where one
    edge feeds another, upgrade the upstream edge first: an older one still
    sends two version changes per switch.

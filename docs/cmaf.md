@@ -372,7 +372,12 @@ published until a decoder could start on it:
 - **Its leading pictures are dropped**: every picture after it presenting
   before it, until the next random-access point — HEVC RASL and RADL
   pictures, H.264 open-GOP B pictures ahead of a recovery-point I. The GOP
-  they reference was never sent, or was the old source's.
+  they reference was never sent, or was the old source's. An H.264 leading
+  picture that is a reference picture (the middle B of a B-pyramid) goes
+  too, leaving a gap in `frame_num` that a decoder fills with "non-existing"
+  frames, as it does at the recovery point itself, whose `frame_num`
+  follows nothing the old source sent; nothing presenting at or after a
+  recovery point of count 0 references a leading picture.
 - **The wait is watched.** Every access unit dropped still counts towards
   the [wait for a random-access point](#random-access-points), which the
   discontinuity may start again, so a new source with none is reported as
@@ -384,8 +389,20 @@ published until a decoder could start on it:
   first random-access point whose parameter sets have all arrived (an MPEG-2
   I picture with a sequence header), where a decoder opens afresh — for
   another source codec too, which used to fail every access unit until the
-  flow restarted. That point's leading pictures are dropped. The encoder runs
-  on, so its GOP and the segments it feeds are not cut.
+  flow restarted. That point's leading pictures are dropped. An H.264
+  gradual-refresh recovery point (on a P or B picture, or with a count above
+  0) ends the wait too, since an intra-refresh encoder sends nothing else
+  after its first IDR: the decoder starts there and its pictures come right
+  as the refresh runs. A new source with neither — an HEVC intra-refresh
+  encoder, one sending no recovery-point messages — has its decoder opened
+  once the wait has run max(10 s, 3 × `segment_duration_secs`), as at the
+  output's start, on the next access unit with its parameter sets complete,
+  with a Warning log line; the decoder brings pictures out from wherever they
+  decode. Waited on for a random-access point alone, such a source's video
+  stopped for good. The parameter sets held from access units the wait
+  dropped go in ahead of the opening one's slices, VPS, SPS then PPS, in
+  place of its own copies. The encoder runs on, so its GOP and the segments
+  it feeds are not cut.
 
 A log line, not an event, says how many access units each wait dropped. The
 cost is the new source's pictures up to its first random-access point, as

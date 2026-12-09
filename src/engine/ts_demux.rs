@@ -2396,19 +2396,27 @@ mod tests {
 
     /// What a cut keeps: a PES that reached its `PES_packet_length`, or
     /// whose last packet was padded, as a muxer pads the last packet of a
-    /// PES. One with no length that exactly fills its last packet cannot be
-    /// told from one cut short, and is dropped.
+    /// PES — two bytes of padding included, an adaptation field of a flags
+    /// byte with no flag set, which was taken for no padding and cost the
+    /// picture. One with no length that exactly fills its last packet
+    /// cannot be told from one cut short, and is dropped.
     #[test]
     fn a_length_bounded_pes_is_complete_at_the_cut() {
         use crate::engine::ts_test_fixtures::pes_packets;
-        // A 14-byte PES header, so 354 bytes of ES fill two packets exactly.
-        for (es_len, bounded, kept) in [(354, true, true), (300, false, true), (354, false, false)] {
+        // A 14-byte PES header, so 354 bytes of ES fill two packets exactly,
+        // and 352 leave two bytes of padding.
+        for (es_len, bounded, kept) in
+            [(354, true, true), (300, false, true), (352, false, true), (354, false, false)]
+        {
             let mut cc = 0;
             let mut ts = build_pat(0x100).to_vec();
             ts.extend(build_pmt(0x100, 0x200, 0x300, 0));
             ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x11), 900_000, &mut cc));
             let mut last = pes_packets(0x200, 0xE0, &idr_au(es_len, 0x22), 903_600, &mut cc);
             assert_eq!(last.len(), 2 * TS_PACKET_SIZE);
+            if es_len == 352 {
+                assert_eq!(&last[188 + 4..188 + 6], &[1, 0], "af_len 1, flags 0: two bytes of padding");
+            }
             if !bounded {
                 last[8..10].copy_from_slice(&[0, 0]); // PES_packet_length 0
             }

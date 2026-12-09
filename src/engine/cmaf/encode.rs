@@ -871,14 +871,27 @@ pub struct VideoReencoder {
     /// Where `video_encode_interlace_unavailable` goes (the live output);
     /// `None` (clip export) leaves it to the log line.
     events: Option<crate::manager::events::EventSender>,
-    /// After an input switch ([`Self::on_discontinuity`]): how many access
-    /// units have been dropped waiting for the new source's first
-    /// random-access point; `None` when not waiting.
-    switch_wait: Option<u32>,
+    /// After an input switch ([`Self::on_discontinuity`]): the wait for the
+    /// new source's first random-access point; `None` when not waiting.
+    switch_wait: Option<SwitchWait>,
+    /// How long that wait runs before the decoder opens on whatever access
+    /// unit comes with its parameter sets, as at the output's start:
+    /// [`super::random_access::threshold`] of the segment duration.
+    switch_wait_limit: std::time::Duration,
     /// The parameter sets the new source has sent during that wait.
     held_sets: super::param_sets::ParamSetCollector,
     /// The leading pictures of the random-access point the wait ended on.
     leading: super::random_access::LeadingPictures,
+}
+
+/// A [`VideoReencoder`]'s wait for a random-access point after an input
+/// switch.
+#[cfg(feature = "media-codecs")]
+struct SwitchWait {
+    /// When it began.
+    since: std::time::Instant,
+    /// The access units it has dropped.
+    dropped: u32,
 }
 
 #[cfg(not(feature = "media-codecs"))]
@@ -1012,6 +1025,7 @@ impl VideoReencoder {
             sps_gate: crate::engine::video_encode_util::SpsOpenGate::new(),
             events: None,
             switch_wait: None,
+            switch_wait_limit: super::random_access::threshold(segment_secs.unwrap_or(0.0)),
             held_sets: Default::default(),
             leading: Default::default(),
         })
@@ -1030,9 +1044,10 @@ impl VideoReencoder {
     /// carrying its own picture's source PTS.
     ///
     /// `random_access` is the access unit's random-access flag (an H.264
-    /// IDR or recovery point of count 0, an HEVC IRAP): what a wait after an
-    /// input switch opens on ([`Self::on_discontinuity`]). Nothing else
-    /// reads it.
+    /// IDR or recovery point of count 0, an HEVC IRAP) — or, while
+    /// [`Self::awaiting_random_access`], an H.264 gradual-refresh recovery
+    /// point too: what a wait after an input switch opens on
+    /// ([`Self::on_discontinuity`]). Nothing else reads it.
     pub fn encode_frame(
         &mut self,
         nalus: &[Vec<u8>],
@@ -1044,34 +1059,36 @@ impl VideoReencoder {
         // `nalus` has start codes already stripped, so we re-prepend
         // 0x00000001.
         self.annex_b_scratch.clear();
-        if self.switch_wait.is_some() {
+        if let Some(wait) = &self.switch_wait {
             self.held_sets.observe(codec, nalus, random_access);
-            let held = if random_access { self.held_sets.complete_sets(codec) } else { None };
+            let expired = wait.since.elapsed() >= self.switch_wait_limit;
+            let held =
+                if random_access || expired { self.held_sets.complete_sets(codec) } else { None };
             let Some(held) = held else {
                 return Ok(self.wait_drops());
             };
             // The decoder opens afresh on this access unit, so it carries
-            // every set the new source sent for it: those it sent ahead of
-            // it in access units the wait dropped go in front of its own
-            // (after its access unit delimiter, which comes first).
+            // every set the new source sent for it, in the order a decoder
+            // reads them: its access unit delimiter first, then every VPS,
+            // SPS and PPS held — those it sent ahead of it in access units
+            // the wait dropped, and its own — then the rest of it. A PPS
+            // names its SPS, which a decoder must have read first: the held
+            // sets used to go in ahead of its own, so a held PPS came before
+            // the SPS it carried, and the decoder refused the PPS and then
+            // every slice naming it.
             let is_aud = |n: &[u8]| match codec {
                 CmafVideoCodec::H264 => n.first().is_some_and(|b| b & 0x1F == 9),
                 CmafVideoCodec::H265 => n.first().is_some_and(|b| (b >> 1) & 0x3F == 35),
             };
             let aud = nalus.first().filter(|n| is_aud(n));
-            let missing = held
-                .vps
-                .iter()
-                .chain(&held.sps)
-                .chain(&held.pps)
-                .filter(|set| !nalus.contains(&set.nal))
-                .map(|set| &set.nal);
-            let rest = nalus.iter().skip(aud.is_some() as usize);
-            for nalu in aud.into_iter().chain(missing).chain(rest) {
+            let sets: Vec<&Vec<u8>> =
+                held.vps.iter().chain(&held.sps).chain(&held.pps).map(|set| &set.nal).collect();
+            let rest = nalus.iter().skip(aud.is_some() as usize).filter(|n| !sets.contains(n));
+            for nalu in aud.into_iter().chain(sets.iter().copied()).chain(rest) {
                 self.annex_b_scratch.extend_from_slice(&[0, 0, 0, 1]);
                 self.annex_b_scratch.extend_from_slice(nalu);
             }
-            self.end_switch_wait(pts);
+            self.end_switch_wait(pts, random_access);
         } else {
             if self.leading.drops(random_access, pts) {
                 return Ok(Vec::new());
@@ -1100,12 +1117,13 @@ impl VideoReencoder {
         pts: Option<u64>,
         random_access: bool,
     ) -> Result<Vec<VideoOutFrame>> {
-        if self.switch_wait.is_some() {
+        if let Some(wait) = &self.switch_wait {
+            let expired = wait.since.elapsed() >= self.switch_wait_limit;
             let sequence_header = es.windows(4).any(|w| w == [0, 0, 1, 0xB3]);
-            if !(random_access && sequence_header) {
+            if !((random_access || expired) && sequence_header) {
                 return Ok(self.wait_drops());
             }
-            self.end_switch_wait(pts);
+            self.end_switch_wait(pts, random_access);
         } else if self.leading.drops(random_access, pts) {
             return Ok(Vec::new());
         }
@@ -1122,6 +1140,18 @@ impl VideoReencoder {
     /// I picture with a sequence header), where a decoder opens afresh for
     /// it — on another codec too — and that point's leading pictures are
     /// dropped ([`super::random_access::LeadingPictures`]).
+    ///
+    /// An H.264 gradual-refresh recovery point ends the wait too (the
+    /// caller flags it, see [`Self::encode_frame`]): an intra-refresh
+    /// encoder sends no other random-access point after its first, and its
+    /// pictures come right within the refresh period, as at the output's
+    /// start. A source that sends no point at all — an HEVC or MPEG-2
+    /// intra-refresh encoder, or one sending no recovery-point message —
+    /// has the decoder opened as at the output's start once the wait has
+    /// run [`super::random_access::threshold`] of the segment duration, on
+    /// the next access unit that comes with its parameter sets (an MPEG-2
+    /// sequence header), with a warning. Waited on for a random-access point
+    /// alone, such a source's video stopped for good, with nothing said.
     ///
     /// The decoder used to run straight on into the new source: its
     /// pictures before their first random-access point decoded against the
@@ -1140,7 +1170,7 @@ impl VideoReencoder {
         }
         self.sps_gate = crate::engine::video_encode_util::SpsOpenGate::new();
         self.source_codec = None;
-        self.switch_wait = Some(0);
+        self.switch_wait = Some(SwitchWait { since: std::time::Instant::now(), dropped: 0 });
         self.held_sets = Default::default();
         self.leading = Default::default();
         let mut out = Vec::new();
@@ -1150,24 +1180,45 @@ impl VideoReencoder {
         Ok(out)
     }
 
+    /// Whether an input switch has the re-encoder waiting for the new
+    /// source's first random-access point ([`Self::on_discontinuity`]).
+    pub fn awaiting_random_access(&self) -> bool {
+        self.switch_wait.is_some()
+    }
+
     /// An access unit the wait after an input switch drops.
     fn wait_drops(&mut self) -> Vec<VideoOutFrame> {
-        if let Some(dropped) = self.switch_wait.as_mut() {
-            *dropped = dropped.saturating_add(1);
+        if let Some(wait) = self.switch_wait.as_mut() {
+            wait.dropped = wait.dropped.saturating_add(1);
         }
         Vec::new()
     }
 
-    /// The wait after an input switch ends on a random-access point
-    /// presenting at `pts`.
-    fn end_switch_wait(&mut self, pts: Option<u64>) {
-        if let Some(dropped) = self.switch_wait.take() {
-            tracing::info!(
-                "CMAF output '{}': video re-encode resumes on the new source's first \
-                 random-access point after a stream discontinuity; {dropped} access units \
-                 before it were dropped",
-                self.output_id,
-            );
+    /// The wait after an input switch ends on an access unit presenting at
+    /// `pts`: a random-access point (or gradual-refresh recovery point) when
+    /// `random_access`, else one the wait gave up on.
+    fn end_switch_wait(&mut self, pts: Option<u64>, random_access: bool) {
+        if let Some(wait) = self.switch_wait.take() {
+            if random_access {
+                tracing::info!(
+                    "CMAF output '{}': video re-encode resumes on the new source's first \
+                     random-access point after a stream discontinuity; {} access units \
+                     before it were dropped",
+                    self.output_id,
+                    wait.dropped,
+                );
+            } else {
+                tracing::warn!(
+                    "CMAF output '{}': no random-access point from the new source {:.0} s \
+                     after a stream discontinuity ({} access units dropped); video re-encode \
+                     resumes on the next access unit with its parameter sets, as at the \
+                     output's start, and its pictures may be wrong until the source's \
+                     pictures refresh",
+                    self.output_id,
+                    wait.since.elapsed().as_secs_f64(),
+                    wait.dropped,
+                );
+            }
         }
         if let Some(pts) = pts {
             self.leading.start(pts);
@@ -1382,6 +1433,10 @@ impl VideoReencoder {
 
     pub fn on_discontinuity(&mut self) -> Result<Vec<VideoOutFrame>> {
         Ok(Vec::new())
+    }
+
+    pub fn awaiting_random_access(&self) -> bool {
+        false
     }
 
     pub fn set_event_sender(&mut self, _events: crate::manager::events::EventSender) {}
@@ -2261,6 +2316,93 @@ mod flush_tests {
         let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
         let want: Vec<Option<u64>> = (0..10).chain(11..31).map(|i| Some(i * 3_600)).collect();
         assert_eq!(pts, want);
+    }
+
+    /// A random-access point that carries its SPS but not its PPS, which the
+    /// new source sent ahead of it in an access unit the wait dropped: the
+    /// held PPS goes in after the SPS, which it names. It used to go in
+    /// ahead of the point's own sets, and a fresh decoder, not knowing the
+    /// SPS yet, refused the PPS and then every slice naming it — none of
+    /// the new source's pictures came out.
+    #[test]
+    fn a_held_pps_goes_in_after_the_sps_of_the_random_access_point() {
+        let a = x264_source(0, 10, 10, 0);
+        let b = x264_source(1, 20, 25, 0);
+        let mut re = pinned_reencoder();
+        let mut out = Vec::new();
+        let nalus_of = |au: &video_codec::EncodedVideoFrame| {
+            let mut nalus = Vec::new();
+            split_annex_b_to_nalus(&au.data, &mut nalus);
+            nalus
+        };
+        for au in &a {
+            let pts = Some(au.pts as u64 * 3_600);
+            out.extend(re.encode_frame(&nalus_of(au), pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        out.extend(re.on_discontinuity().unwrap());
+        let (pps, idr): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            nalus_of(&b[0]).into_iter().partition(|n| n[0] & 0x1F == 8);
+        assert_eq!(pps.len(), 1);
+        assert!(idr.iter().any(|n| n[0] & 0x1F == 7), "the IDR carries its SPS");
+        let dropped = re.encode_frame(&pps, Some(10 * 3_600), false, CmafVideoCodec::H264).unwrap();
+        assert!(dropped.is_empty());
+        out.extend(re.encode_frame(&idr, Some(11 * 3_600), true, CmafVideoCodec::H264).unwrap());
+        for au in &b[1..] {
+            let pts = Some((11 + au.pts as u64) * 3_600);
+            out.extend(re.encode_frame(&nalus_of(au), pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        out.extend(re.flush().unwrap());
+        let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
+        let want: Vec<Option<u64>> = (0..10).chain(11..31).map(|i| Some(i * 3_600)).collect();
+        assert_eq!(pts, want);
+    }
+
+    /// A new source that sends no random-access point the wait can end on —
+    /// an intra-refresh encoder without recovery-point messages, an HEVC
+    /// one — has its decoder opened as at the output's start once the wait
+    /// has run its limit, on the next access unit with its parameter sets
+    /// complete; the decoder brings its pictures out from wherever they come
+    /// right (here, the source's next IDR). Waited on for a random-access
+    /// point alone, its video stopped for good.
+    #[test]
+    fn the_wait_after_a_switch_gives_up_at_its_limit() {
+        let a = x264_source(0, 10, 10, 0);
+        let b = x264_source(1, 40, 25, 0);
+        let mut re = pinned_reencoder();
+        assert_eq!(re.switch_wait_limit, super::super::random_access::threshold(0.0));
+        let mut out = Vec::new();
+        let nalus_of = |au: &video_codec::EncodedVideoFrame| {
+            let mut nalus = Vec::new();
+            split_annex_b_to_nalus(&au.data, &mut nalus);
+            nalus
+        };
+        for au in &a {
+            let pts = Some(au.pts as u64 * 3_600);
+            out.extend(re.encode_frame(&nalus_of(au), pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        out.extend(re.on_discontinuity().unwrap());
+        let sets: Vec<Vec<u8>> =
+            nalus_of(&b[0]).into_iter().filter(|n| matches!(n[0] & 0x1F, 7 | 8)).collect();
+        for (i, au) in b.iter().enumerate().skip(3) {
+            let mut nalus = nalus_of(au);
+            if i == 3 {
+                nalus.splice(0..0, sets.iter().cloned());
+            }
+            if i == 8 {
+                // The wait has run its limit.
+                re.switch_wait_limit = std::time::Duration::ZERO;
+            }
+            let pts = Some((30 + au.pts as u64) * 3_600);
+            out.extend(re.encode_frame(&nalus, pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+            assert_eq!(re.awaiting_random_access(), i < 8, "AU {i}");
+            assert_eq!(re.decoder.is_none(), i < 8, "AU {i}: opened on a P picture, with the held sets");
+        }
+        out.extend(re.flush().unwrap());
+        let pts: Vec<u64> = out.iter().filter_map(|f| f.pts).collect();
+        assert_eq!(&pts[..10], (0..10).map(|i| i * 3_600).collect::<Vec<_>>());
+        for i in 55..70 {
+            assert!(pts.contains(&(i * 3_600)), "B's picture {} from its IDR on", i - 30);
+        }
     }
 
     /// A switch to a source of another codec opens a decoder for it: the
