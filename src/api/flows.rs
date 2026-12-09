@@ -861,7 +861,8 @@ pub async fn replace_config(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     crate::config::validation::validate_changed_bond_legs(&config, &new_config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    validate_changed_tunnels(&config.tunnels, &new_config.tunnels)?;
+    crate::config::validation::validate_changed_tunnels(&config.tunnels, &new_config.tunnels)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     repairs.report(state.flow_manager.event_sender());
     aac_repairs.report(state.flow_manager.event_sender());
     rtsp_repairs.report(state.flow_manager.event_sender());
@@ -897,28 +898,6 @@ pub async fn replace_config(
     let mut safe_config = new_config;
     safe_config.mask_secrets();
     Ok(Json(ApiResponse::ok(safe_config)))
-}
-
-/// Hold every tunnel a whole config adds or changes to what
-/// `POST /api/v1/tunnels` holds it to, so a `PUT` cannot leave one that will
-/// not start or that crosses a relay unencrypted: a `null` on a relay
-/// tunnel's `tunnel_encryption_key` (`forget_nulled`) used to be saved, and
-/// the next start forwarded its media in the clear.
-///
-/// A direct tunnel without its `tunnel_psk` is refused here as on the route
-/// (`validate_tunnel_write`), not in `validate_tunnel`. A tunnel the body
-/// leaves as it runs is not checked:
-/// `validate_config` does not run these rules either, since it is also the
-/// boot gate, so a node may hold a tunnel they refuse, and refusing it here
-/// would refuse every edit put back around it.
-fn validate_changed_tunnels(
-    running: &[crate::tunnel::TunnelConfig],
-    new: &[crate::tunnel::TunnelConfig],
-) -> Result<(), ApiError> {
-    for tunnel in new.iter().filter(|t| !running.contains(t)) {
-        crate::config::validation::validate_tunnel_write(tunnel).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    }
-    Ok(())
 }
 
 /// `POST /api/v1/config/reload` -- Reload configuration from disk.

@@ -9250,12 +9250,35 @@ fn validate_ip_addr(addr: &str, context: &str) -> Result<()> {
 /// (`TunnelConfig::require_direct_psk`), without which neither direct start
 /// path starts it. `POST /api/v1/tunnels` and WS `create_tunnel` apply it
 /// after keeping the secrets of the tunnel they replace
-/// (`TunnelConfig::keep_held_secrets`), and `PUT /api/v1/config` to each
-/// tunnel the body adds or changes. The load does not, so a node holding a
+/// (`TunnelConfig::keep_held_secrets`), and `PUT /api/v1/config` and WS
+/// `update_config` to each tunnel the config adds or changes
+/// ([`validate_changed_tunnels`]). The load does not, so a node holding a
 /// tunnel it refuses still boots.
 pub fn validate_tunnel_write(tunnel: &crate::tunnel::TunnelConfig) -> Result<()> {
     validate_tunnel(tunnel)?;
     tunnel.require_direct_psk()
+}
+
+/// Hold every tunnel a whole config adds or changes to
+/// [`validate_tunnel_write`], as `POST /api/v1/tunnels` holds it, once the
+/// node's secrets are back in it (`SecretsConfig::merge_into`): on
+/// `PUT /api/v1/config` and WS `update_config`. Neither may leave a tunnel
+/// that will not start, since a changed tunnel is torn down before its new
+/// definition starts, or that crosses a relay unencrypted — a `null` on a
+/// relay tunnel's `tunnel_encryption_key` (`forget_nulled`) is refused.
+///
+/// A tunnel the config holds as it runs is not checked: `validate_config`
+/// does not run these rules, since it is also the boot gate, so a node may
+/// hold a tunnel they refuse, and refusing it here would refuse every edit
+/// put back around it.
+pub fn validate_changed_tunnels(
+    old: &[crate::tunnel::TunnelConfig],
+    new: &[crate::tunnel::TunnelConfig],
+) -> Result<()> {
+    for tunnel in new.iter().filter(|t| !old.contains(t)) {
+        validate_tunnel_write(tunnel)?;
+    }
+    Ok(())
 }
 
 /// Validates a tunnel configuration.

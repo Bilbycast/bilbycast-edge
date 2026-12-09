@@ -54,7 +54,7 @@ When the manager sends an `update_config` or `update_flow` command:
      (`flow_fields_requiring_restart`). Metadata — `name`, `media_analysis`, `thumbnail`,
      `thumbnail_interval_secs` — never restarts anything: it is persisted and binds at the
      next flow start
-4. **Tunnels** are compared similarly — only changed tunnels are restarted
+4. **Tunnels** are compared similarly — only changed tunnels are restarted. Each tunnel the push adds or changes is first held to what `create_tunnel` holds it to (a relay tunnel needs its `tunnel_encryption_key`, a direct one its `tunnel_psk`, both after the node's own are merged back), and a push carrying one that fails is refused whole with `error_code: "validation_error"` before anything is stopped, as `PUT /api/v1/config` refuses it. A tunnel the push leaves as the node holds it is not checked
 5. **Outputs** within a flow are diffed by ID:
    - Removed outputs → hot-removed (other outputs unaffected)
    - Added outputs → hot-added (subscribes to existing broadcast channel)

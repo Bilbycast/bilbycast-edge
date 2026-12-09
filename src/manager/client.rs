@@ -4165,6 +4165,11 @@ async fn execute_command(
                 .map_err(|e| CommandError::with_code(format!("Invalid config: {e}"), PsiTooLarge::CODE))?;
             crate::config::validation::validate_changed_bond_legs(&old_config, &new_config)
                 .map_err(|e| CommandError::from_validation("Invalid config", e))?;
+            // A tunnel the push adds or changes is held to what
+            // `create_tunnel` holds it to, before the diff below tears a
+            // changed one down to start its new definition.
+            crate::config::validation::validate_changed_tunnels(&old_config.tunnels, &new_config.tunnels)
+                .map_err(|e| CommandError::from_validation("Invalid config", e))?;
             hitless_repairs.report(flow_manager.event_sender());
             aac_repairs.report(flow_manager.event_sender());
             rtsp_repairs.report(flow_manager.event_sender());
@@ -11084,9 +11089,13 @@ mod create_tunnel_psk_tests {
         }
 
         async fn create_tunnel(&self, tunnel: &TunnelConfig) -> Result<Option<serde_json::Value>, CommandError> {
+            self.command("create_tunnel", serde_json::json!({ "tunnel": tunnel })).await
+        }
+
+        async fn command(&self, action: &str, payload: serde_json::Value) -> Result<Option<serde_json::Value>, CommandError> {
             execute_command(
-                "create_tunnel",
-                &serde_json::json!({ "tunnel": tunnel }),
+                action,
+                &payload,
                 &self.fm,
                 &self.tm,
                 &self.cfg,
@@ -11137,6 +11146,40 @@ mod create_tunnel_psk_tests {
         let status = node.tm.tunnel_status(&id).expect("the tunnel still runs");
         assert_eq!((status.mode.as_str(), status.name.as_str()), ("relay", "relayed"));
         assert_eq!(node.cfg.read().await.tunnels, vec![relay(&id, &local)]);
+        node.tm.stop_all().await;
+    }
+
+    /// A whole-config push that makes a running tunnel direct with no PSK is
+    /// refused with a validation error before anything is torn down, and the
+    /// tunnel runs on as it was; one that renames it, its secrets left out,
+    /// is taken.
+    #[tokio::test]
+    async fn update_config_making_a_tunnel_direct_with_no_psk_leaves_it_running() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let local = free_addr();
+        let node = Node::running(relay(&id, &local)).await;
+        let push = |tunnel: TunnelConfig| {
+            let config = AppConfig { tunnels: vec![tunnel], ..Default::default() };
+            serde_json::json!({ "config": config })
+        };
+
+        let err = node
+            .command("update_config", push(direct(&id, &local, "after", None)))
+            .await
+            .expect_err("no PSK to keep");
+        assert_eq!(err.code.as_deref(), Some("validation_error"));
+        assert!(err.message.contains("tunnel_psk is required for direct mode"), "{}", err.message);
+        let status = node.tm.tunnel_status(&id).expect("the tunnel still runs");
+        assert_eq!((status.mode.as_str(), status.name.as_str()), ("relay", "relayed"));
+        assert_eq!(node.cfg.read().await.tunnels, vec![relay(&id, &local)]);
+
+        let mut renamed = relay(&id, &local);
+        renamed.name = "renamed".to_string();
+        renamed.tunnel_encryption_key = None;
+        node.command("update_config", push(renamed))
+            .await
+            .expect("the node's key is put back, and the tunnel is valid");
+        assert_eq!(node.tm.tunnel_status(&id).expect("the tunnel runs").name, "renamed");
         node.tm.stop_all().await;
     }
 }
