@@ -231,11 +231,14 @@ fn newest_of(newest: Option<u64>, now: u64) -> u64 {
 
 /// The frame step learned from the source's own stamps is believed between
 /// these (200 fps to 5 fps); outside them it is a gap, a splice or a restart,
-/// and an unstamped picture placed by it would land seconds away.
+/// and an unstamped picture placed by it would land seconds away. So too the
+/// spacing of pictures placed between two stamps
+/// ([`VideoSegmenter::push`]).
 const PLAUSIBLE_FRAME_STEP_90K: std::ops::RangeInclusive<u64> = 450..=18_000;
 
 /// Where an unstamped picture goes before the source has shown a frame step:
-/// one frame at 29.97 fps.
+/// one frame at 29.97 fps. Only for now: the source's next stamp places it
+/// again, between the stamps either side of it ([`VideoSegmenter::push`]).
 const NOMINAL_FRAME_STEP_90K: u64 = 3_003;
 
 /// One completed media segment to upload.
@@ -264,11 +267,12 @@ pub struct CompletedSegment {
     /// is a decode discontinuity whatever the clock says, and the row that
     /// lists it has to say so.
     pub first_of_generation: bool,
-    /// True for the segment a random-access point opened after the
-    /// open-segment cap closed the one before it and video was dropped
-    /// until then ([`VideoSegmenter::cap_open_segments`]): its media does
-    /// not follow on from the last segment's, and the row that lists it has
-    /// to say so.
+    /// True for the segment a random-access point opened after a [`Gap`]:
+    /// the open-segment cap closed the one before it and video was dropped
+    /// until then ([`VideoSegmenter::cap_open_segments`]), or the source
+    /// restarted below its old timeline ([`Restart`]). Its media does not
+    /// follow on from the last segment's, and the row that lists it has to
+    /// say so.
     pub after_gap: bool,
     /// The codec the samples were filtered and must be encrypted under —
     /// the track's at the cut, which a rotation applied by the same push
@@ -320,25 +324,36 @@ pub struct VideoSegmenter {
     /// The newest presentation timestamp pushed, whether or not a segment is
     /// open — where the picture is (see [`Self::newest_pts_90k`]).
     newest_pts: Option<u64>,
-    /// The decode time of the last sample pushed, and whether it was the
-    /// source's own (stamped, and not held): where a picture whose PES
-    /// carried no timestamp goes, and whether the next step can teach the
-    /// frame step.
+    /// The decode time of the last sample pushed: where a picture whose PES
+    /// carried no timestamp goes, a frame on.
     last_decode: Option<u64>,
-    last_decode_stamped: bool,
+    /// The last decode time the source stamped that moved its own forward,
+    /// and the access units since: what the next such stamp learns the
+    /// frame step from ([`Self::push`]). `None` after a wait, a seam or a
+    /// restart, whose step from the last stamp spans what was dropped, or
+    /// another source's or timeline's.
+    stamp_anchor: Option<StampAnchor>,
     /// The newest decode and presentation times the source stamped itself:
     /// of pictures whose PES carried a timestamp, as it carried them, before
     /// any hold. A seam is judged against these ([`Self::seam_step`]), not
     /// against a picture placed without one, which is only where the
     /// segmenter guessed it to be: before a frame step has been learned it
     /// is placed the nominal frame on, ahead of a faster source's own frames
-    /// (a 50 fps source stamping every third picture), and judged against
-    /// such pictures the source's next random-access point would step back
-    /// at every GOP and the source's own pictures be dropped as overlap.
+    /// (a 50 fps source stamping every third picture), and where a placed
+    /// picture can no longer be placed again — drained as a low-latency
+    /// part — and the source's frame rate has changed, at the learned step,
+    /// which may run ahead of the source too. Judged against such pictures,
+    /// the source's next random-access point would step back at every GOP
+    /// and the source's own pictures be dropped as overlap.
     stamped_decode: Option<u64>,
     stamped_pts: Option<u64>,
-    /// One frame, learned from consecutive stamped decode times — never
-    /// from a placed or held one, which would teach it what it placed.
+    /// One frame of the source, learned from its own stamps: the span
+    /// between two stamped decode times over the pictures it covers, so a
+    /// source stamping one picture in a few, or only its random-access
+    /// points, teaches it as one stamping every picture does — never from a
+    /// placed or held decode time, which would teach it what it placed.
+    /// Forgotten where a stream discontinuity's wait ends and at a restart,
+    /// which may bring another frame rate.
     frame_step: Option<u64>,
     /// Set while every access unit is dropped until a random-access point
     /// ([`Self::await_random_access`], or a seam whose overlap reaches
@@ -368,8 +383,10 @@ pub struct VideoSegmenter {
     /// The part of `open_bytes` from the last random-access point on: at
     /// the next one, the GOP just ended.
     gop_bytes: u64,
-    /// Set when a wait the cap armed ends on the random-access point that
-    /// opens the segment, carried onto it as `open_first_of_generation` is.
+    /// Set when the random-access point that opens the segment follows a
+    /// [`Gap`] — it ended a wait the cap or a restart armed, or a restart
+    /// closed the segment before it — carried onto it as
+    /// `open_first_of_generation` is.
     open_after_gap: bool,
     /// Where the last segment to close ended (90 kHz decode time).
     last_closed_end_dts: Option<u64>,
@@ -389,10 +406,21 @@ struct RandomAccessWait {
     /// A seam armed it, or met it: the decode time (90 kHz) of the
     /// random-access point it dropped, from which its limit runs.
     seam_dts: Option<u64>,
-    /// The open-segment cap armed it: the segment was closed with no
-    /// random-access point to close on ([`VideoSegmenter::cap_open_segments`]),
-    /// and the one the point that ends this wait opens follows a gap.
-    after_cap: bool,
+    /// The open-segment cap armed it, or a restart met it: the segment was
+    /// closed with no random-access point to close on, and the one the point
+    /// that ends this wait opens follows a gap.
+    gap: Option<Gap>,
+}
+
+/// The last stamp that moved the source's own decode time forward, and the
+/// access units taken since (see [`VideoSegmenter::push`]).
+#[derive(Clone, Copy)]
+struct StampAnchor {
+    /// Its decode time as the source stamped it, before any hold.
+    own: u64,
+    /// The access units after it: placed without a timestamp, stamped at or
+    /// behind it, or dropped as a leading picture.
+    since: u32,
 }
 
 impl RandomAccessWait {
@@ -415,12 +443,13 @@ impl RandomAccessWait {
     /// published, sending nothing but gradual refresh after its one IDR —
     /// and waited on for one alone its video stopped for good. Never a wait
     /// a stream discontinuity armed or met: a segment is cut where that one
-    /// ends, so it ends on a random-access point alone. Nor the open-segment
-    /// cap's, which a segment opens where it ends, and which bounds what an
-    /// output holds of a source sending no random-access point: given way
-    /// to, an intra-refresh source's segments would run to the cap one
-    /// after another, each opening on a picture no decoder can start on,
-    /// where waited on it publishes nothing after its first (edge#212).
+    /// ends, so it ends on a random-access point alone. Nor one after a
+    /// [`Gap`] — the open-segment cap's, or a restart's — which a segment
+    /// opens where it ends. The cap's bounds what an output holds of a
+    /// source sending no random-access point: given way to, an
+    /// intra-refresh source's segments would run to the cap one after
+    /// another, each opening on a picture no decoder can start on, where
+    /// waited on it publishes nothing after its first (edge#212).
     fn gives_way_at(
         &self,
         dts: u64,
@@ -428,7 +457,7 @@ impl RandomAccessWait {
         limit_90k: u64,
         gradual_refresh: impl FnOnce() -> bool,
     ) -> Option<WaitEnd> {
-        if self.discontinuity || self.after_cap {
+        if self.discontinuity || self.gap.is_some() {
             return None;
         }
         let (Some((d, p)), Some(since)) = (self.past, self.seam_dts) else {
@@ -454,11 +483,37 @@ pub struct Waited {
     /// and the segment was cut here; else a seam's overlap reached media
     /// already released, and the new source joins it here.
     pub discontinuity: bool,
-    /// The open-segment cap armed it ([`VideoSegmenter::cap_open_segments`]):
-    /// the segment opening here follows a gap.
-    pub after_cap: bool,
+    /// The open-segment cap armed it ([`VideoSegmenter::cap_open_segments`]),
+    /// or a restart armed it or closed the segment it held open
+    /// ([`Restart`]): the segment opening here follows that gap.
+    pub gap: Option<Gap>,
     /// What the access unit that ended it was.
     pub ended_on: WaitEnd,
+}
+
+/// Why a segment closed with no random-access point to close on, the video
+/// dropped until one opens the next after the gap
+/// ([`CompletedSegment::after_gap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// The open-segment cap ([`VideoSegmenter::cap_open_segments`]).
+    Cap,
+    /// The source restarted below its old timeline ([`Restart`]).
+    Restart,
+}
+
+/// A stamped access unit [`REORDER_SLACK_90K`] or more behind the last
+/// decode time: the source restarting below its old timeline (see
+/// [`VideoSegmenter::push`]). The times are on the segmenter's unwrapped
+/// clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Restart {
+    /// How far it stepped back, behind the last decode time.
+    pub step_90k: u64,
+    /// Its decode time.
+    pub dts_90k: u64,
+    /// The decode time of the access unit pushed before it.
+    pub last_dts_90k: u64,
 }
 
 /// What ended a wait for a random-access point (see [`Waited`]).
@@ -514,6 +569,10 @@ struct PendingVideoSample {
     pts: u64,
     nalus: Vec<Vec<u8>>,
     is_sync: bool,
+    /// Its PES carried no timestamp: placed a frame after the sample before
+    /// it, until the source's next stamp places it again between the two
+    /// ([`VideoSegmenter::push`]).
+    placed: bool,
 }
 
 /// What changed when a frame was pushed.
@@ -524,9 +583,10 @@ pub struct PushOutcome {
     /// target, or a track rotation forced the cut) — or, with
     /// `new_segment_started` false, because the open segment reached its
     /// cap with no random-access point to close on, which drops this frame
-    /// and every one after it until one ([`Self::closed_at_cap`]). The bytes
-    /// inside are the *video-only* fMP4 segment; callers that want a muxed
-    /// segment should drain the audio buffer concurrently.
+    /// and every one after it until one ([`Self::closed_at_cap`]), or
+    /// because the source restarted below its old timeline ([`Self::restart`]).
+    /// The bytes inside are the *video-only* fMP4 segment; callers that want
+    /// a muxed segment should drain the audio buffer concurrently.
     pub completed_video: Option<CompletedSegment>,
     /// True iff this frame opened a new segment. Callers use this to
     /// signal the audio segmenter to flush its buffered frames into
@@ -543,14 +603,21 @@ pub struct PushOutcome {
     /// Set when this access unit was a random-access point stepping back: a
     /// seam, and what it did.
     pub seam: Option<Seam>,
+    /// Set when this access unit was stamped [`REORDER_SLACK_90K`] or more
+    /// behind the last decode time: the source restarted below its old
+    /// timeline. The open segment, if one was, closed where its own
+    /// pictures end (`completed_video`), and the segment the next
+    /// random-access point opens — this one, if it is one — follows a gap.
+    pub restart: Option<Restart>,
 }
 
 impl PushOutcome {
     /// The open segment closed at the cap ([`VideoSegmenter::cap_open_segments`]):
-    /// a segment closed and none opened, which only the cap does — a
-    /// random-access point that closes one opens the next.
+    /// a segment closed and none opened, which otherwise only a restart on
+    /// a picture that is no random-access point does — a random-access
+    /// point that closes one opens the next.
     pub fn closed_at_cap(&self) -> bool {
-        self.completed_video.is_some() && !self.new_segment_started
+        self.completed_video.is_some() && !self.new_segment_started && self.restart.is_none()
     }
 }
 
@@ -582,7 +649,7 @@ impl VideoSegmenter {
             open_first_of_generation: false,
             newest_pts: None,
             last_decode: None,
-            last_decode_stamped: false,
+            stamp_anchor: None,
             stamped_decode: None,
             stamped_pts: None,
             frame_step: None,
@@ -671,7 +738,11 @@ impl VideoSegmenter {
     /// 90 kHz presentation timestamp of the newest sample pushed, if any —
     /// where the picture is, for a track that has to keep up with it.
     /// Monotonic but for a seam ([`Self::push`]), where it falls back to the
-    /// newest picture kept, and then to the random-access point taken. Its
+    /// newest picture kept, and then to the random-access point taken, and a
+    /// restart, where it is the restarted picture's. A picture placed
+    /// without a timestamp moves it only once the source's frame is known:
+    /// before that it is placed a nominal frame on, ahead of a faster
+    /// source's own frames, until the next stamp places it again. Its
     /// readers take a lower position as less to fill: the silence laid to
     /// the picture, and the picture's lead over the audio, which is the
     /// largest measured.
@@ -731,7 +802,8 @@ impl VideoSegmenter {
     /// A dropped access unit leaves the segmenter as it was: nothing is
     /// queued, and the decode and presentation times, the learned frame step
     /// and a pending track rotation wait for the access unit that ends the
-    /// wait. The segment open meanwhile stays open, until the wait ends or,
+    /// wait, which forgets the frame step: the new source's is learned from
+    /// its own stamps. The segment open meanwhile stays open, until the wait ends or,
     /// on a capped segmenter, the access units dropped run
     /// [`OPEN_SEGMENT_CAP_90K`] past its start ([`Self::cap_open_segments`]);
     /// on the low-latency path it publishes no part until then. A rotation waiting can be
@@ -782,6 +854,28 @@ impl VideoSegmenter {
     /// presenting as it decodes; before any timestamp has been seen it is
     /// dropped, there being nowhere to put it.
     ///
+    /// **A source stamping one picture in a few is published on its own
+    /// frames** (edge#212). The frame is learned from the span between two
+    /// stamps over the pictures it covers (`StampAnchor`) — every third
+    /// picture at 50 fps, every second at 59.94, or only the random-access
+    /// points — and each stamp places the pictures placed since the last
+    /// sample queued with a timestamp again, evenly between the two, where
+    /// that spacing is a plausible frame ([`PLAUSIBLE_FRAME_STEP_90K`]): a
+    /// placement stands only until the next stamp, so the nominal frame a
+    /// source's first pictures are placed by costs nothing, nor, on the plain
+    /// path, a learned one the source has since left — on the low-latency
+    /// path a placed picture already sent as a part stays where it went, and
+    /// the next stamp is held past it. Before the frame is known, a low-latency
+    /// part takes no placed picture, nor the one before it
+    /// ([`Self::take_pending_chunk`]), and the picture's position
+    /// ([`Self::newest_pts_90k`]) does not move with one. The frame used to be
+    /// learned from two consecutive stamps alone, which such a source never
+    /// sends: placed 3 003 ticks apart, its pictures ran ahead of a faster
+    /// source's own, each stamp was held a tick past them, and the drift grew
+    /// a GOP at a time until a stamp landed three seconds behind and was
+    /// taken for a restart; behind a slower source's, the picture before each
+    /// stamp ran on to it.
+    ///
     /// `is_keyframe` is the access unit's random-access flag, which the
     /// segmenter calls an IDR throughout: passthrough also sets it on an H.264
     /// recovery point of count 0, an open-GOP I picture like an HEVC CRA,
@@ -794,7 +888,7 @@ impl VideoSegmenter {
     /// stamped, or its presentation time at or behind the newest it
     /// stamped, by less than [`REORDER_SLACK_90K`] (a picture placed without
     /// a timestamp does not count, see [`Self::seam_step`]; one that far
-    /// behind the last decode time is a restart, followed): an input switch
+    /// behind the last decode time is a restart, below): an input switch
     /// to a source whose video lead is shorter, a splice or loop stepping
     /// back, landing within the output timeline's own window
     /// (`timeline::CmafTimeline` keeps a video step back of up to 1 s on its
@@ -831,6 +925,27 @@ impl VideoSegmenter {
     /// random-access point stepping back — a lone broken stamp — is still
     /// held a tick on, and so is a random-access point stepping back behind
     /// placed pictures alone.
+    ///
+    /// **A stamp [`REORDER_SLACK_90K`] or more behind the last decode time is
+    /// a restart** ([`PushOutcome::restart`]): the source restarting below
+    /// its old timeline. The open segment closes where its own pictures end,
+    /// its last running a frame ([`Self::frame_for_remainder`]); on the
+    /// low-latency path the tail its parts left. The old timeline is
+    /// forgotten — decode times, the source's stamps, the frame, what was
+    /// released — and the segment the next random-access point opens follows
+    /// a gap ([`CompletedSegment::after_gap`]): the restart itself if it is
+    /// one, its leading pictures dropped; else the access unit and every one
+    /// after it are dropped until one, as after the cap ([`Gap::Restart`]).
+    /// So too in a wait that drops what comes: the segment it holds open
+    /// closes the same way, and the random-access point that ends it opens
+    /// the next after the gap. With no segment open nothing closes, and none
+    /// follows a gap. The restarted picture used to go into the open segment
+    /// behind the last, whose sample ran 0 ticks, and the segment, closed at
+    /// a random-access point of the restarted timeline, behind its start,
+    /// was listed 0 ticks long — as was one a wait held open, cut where the
+    /// restarted source's random-access point ended it; the next segment's
+    /// `tfdt` stepped back over media already published, with nothing in
+    /// the playlist to say so.
     ///
     /// **A capped segment ([`Self::cap_open_segments`]) closes at the cap**
     /// when no random-access point has closed it: `completed_video` with
@@ -878,7 +993,8 @@ impl VideoSegmenter {
         // media too (see above, and `RandomAccessWait::gives_way_at`) — not
         // while a rotation waits, whose new sets they would decode against
         // under the old track. Nothing below runs for a dropped access unit:
-        // it is not on the timeline at all.
+        // it is not on the timeline at all — but for a restart, which ends
+        // the timeline the wait holds a segment open on.
         let mut waited = None;
         if let Some(wait) = self.awaiting.as_mut() {
             let ended_on = if pts90k.is_none() {
@@ -895,6 +1011,28 @@ impl VideoSegmenter {
             };
             let Some(ended_on) = ended_on else {
                 wait.dropped = wait.dropped.saturating_add(1);
+                // A restart while the wait drops what comes (see above): the
+                // segment the wait holds open closes where its own pictures
+                // end, and the random-access point that ends the wait opens
+                // the next after the gap — one of the restarted timeline, past
+                // no media a seam left on the old one.
+                if let Some(restart) = pts90k.and_then(|_| self.restart_at(dts)) {
+                    let closed = self.restart();
+                    if let Some(wait) = self.awaiting.as_mut() {
+                        wait.past = None;
+                        wait.seam_dts = None;
+                        if closed.is_some() {
+                            wait.gap.get_or_insert(Gap::Restart);
+                        }
+                    }
+                    let (completed_video, completed_video_samples) = closed.unzip();
+                    return PushOutcome {
+                        completed_video,
+                        completed_video_samples,
+                        restart: Some(restart),
+                        ..PushOutcome::default()
+                    };
+                }
                 // The cap holds across a wait as well: a segment open when it
                 // began — the old source's, across an input switch to one that
                 // sends no random-access point — is closed once the access units
@@ -903,7 +1041,7 @@ impl VideoSegmenter {
                 if pts90k.is_some() && self.wait_reaches_cap(dts) {
                     let (segment, samples) = self.close_open_segment(dts);
                     if let Some(wait) = self.awaiting.as_mut() {
-                        wait.after_cap = true;
+                        wait.gap = Some(Gap::Cap);
                     }
                     return PushOutcome {
                         completed_video: Some(segment),
@@ -914,10 +1052,35 @@ impl VideoSegmenter {
                 return PushOutcome::default();
             };
             waited = self.awaiting.take().map(|w| (w, ended_on));
+            // A stream discontinuity may bring another frame rate.
+            if waited.as_ref().is_some_and(|(w, _)| w.discontinuity) {
+                self.frame_step = None;
+            }
         }
         if self.leading.drops(is_keyframe, pts90k.map(|_| unwrapped)) {
+            // A picture of the source all the same: the next stamp's step
+            // from the last spans it.
+            if let Some(a) = self.stamp_anchor.as_mut() {
+                a.since = a.since.saturating_add(1);
+            }
             return PushOutcome::default();
         }
+        // A stamp teaches the source's frame and places again the pictures
+        // placed since the last sample queued with one (see above) — not
+        // one a wait ended on, whose step from the last stamp spans what the
+        // wait dropped, nor a random-access point at or behind what the
+        // source stamped: a seam or a restart, whose step runs from another
+        // source, or another timeline. Before the restart and the seam are
+        // judged: on the pictures where the stamp puts them, not where they
+        // were guessed to be.
+        if pts90k.is_some() && waited.is_none() && !(is_keyframe && self.behind_stamps(dts, unwrapped)) {
+            self.learn_frame_step(dts);
+            self.place_since_stamp(dts);
+        }
+        // A restart (see above): the open segment closes where its pictures
+        // end, and the old timeline is forgotten.
+        let restart = pts90k.and_then(|_| self.restart_at(dts));
+        let mut completed = restart.and_then(|_| self.restart());
         // A random-access point stepping back is a seam (see above): the
         // outgoing source's overlapping tail is dropped, or, where that
         // reaches media already released, the point itself and what follows
@@ -941,54 +1104,56 @@ impl VideoSegmenter {
                 Some(s) => seam = Some(s),
             }
         }
-        if waited.is_some() || seam.is_some() {
+        if waited.is_some() || seam.is_some() || restart.is_some() {
             self.leading.start(unwrapped);
-            // The step from the last picture kept spans what the wait or the
-            // seam dropped: not a frame to learn.
-            self.last_decode_stamped = false;
+            // The step from the last stamp spans what the wait or the seam
+            // dropped, or another timeline: not a frame to learn.
+            self.stamp_anchor = None;
         }
         if pts90k.is_some() {
             self.stamped_decode = Some(newest_of(self.stamped_decode, dts));
             self.stamped_pts = Some(newest_of(self.stamped_pts, unwrapped));
         }
+        // The frame is learned from the stamps that move the source's own
+        // decode time forward, before any hold; the access units between two
+        // are counted.
+        match (pts90k, self.stamp_anchor.as_mut()) {
+            (Some(_), Some(a)) if dts <= a.own => a.since = a.since.saturating_add(1),
+            (Some(_), _) => self.stamp_anchor = Some(StampAnchor { own: dts, since: 0 }),
+            (None, Some(a)) => a.since = a.since.saturating_add(1),
+            (None, None) => {}
+        }
         // Decode times only move forward within a stream; one that does not
-        // is a source restarting below its old timeline (followed — the
-        // segment cut that follows starts a fresh base) or, on a picture
-        // that is not a random-access point (one that is is a seam, above),
-        // a broken stamp within a reorder's reach of the last, which is held
-        // one tick on so no sample ends before it starts. So too a
-        // random-access point stepping back behind pictures placed without a
-        // timestamp alone, not behind the source's own: the placement ran
-        // ahead of the source, and nothing says two sources overlap.
-        let held = matches!(
-            self.last_decode,
-            Some(last) if dts <= last && dts + REORDER_SLACK_90K > last
-        );
+        // — a restart aside, above — is, on a picture that is not a
+        // random-access point (one that is is a seam, above), a broken stamp
+        // within a reorder's reach of the last, which is held one tick on so
+        // no sample ends before it starts. So too a random-access point
+        // stepping back behind pictures placed without a timestamp alone, not
+        // behind the source's own: the placement ran ahead of the source, and
+        // nothing says two sources overlap.
+        let held = matches!(self.last_decode, Some(last) if dts <= last);
         let (unwrapped, dts) = match self.last_decode {
             Some(last) if held => (unwrapped.max(last + 1), last + 1),
             _ => (unwrapped, dts),
         };
-        let stamped = pts90k.is_some() && !held;
-        if let Some(last) = self.last_decode
-            && stamped
-            && self.last_decode_stamped
-            && PLAUSIBLE_FRAME_STEP_90K.contains(&dts.wrapping_sub(last))
-        {
-            self.frame_step = Some(dts - last);
-        }
         self.last_decode = Some(dts);
-        self.last_decode_stamped = stamped;
         // The newest, not the last: presentation timestamps swing by the
         // reorder depth, and a track measured against them would swing with
         // them. A step back further than any reorder — a source restarting
         // below its old timeline, short of a wrap — is followed, or the
         // picture's position would stay stale until it climbed past the old
-        // maximum.
+        // maximum. A picture placed before the source's frame is known moves
+        // it not: it is placed a nominal frame on, ahead of a faster
+        // source's own frames, until the next stamp places it again.
         let newest_before = self.newest_pts;
-        self.newest_pts = Some(newest_of(self.newest_pts, unwrapped));
+        if pts90k.is_some() || self.frame_step.is_some() {
+            self.newest_pts = Some(newest_of(self.newest_pts, unwrapped));
+        }
 
-        let mut completed = None;
         let mut new_segment_started = false;
+        // The segment this access unit opens follows a gap: a restart closed
+        // the one before it (see above).
+        let after_restart = completed.is_some();
         if is_keyframe {
             // A pending rotation cuts here whatever the elapsed time says:
             // the samples queued so far decode against the old parameter
@@ -1024,7 +1189,8 @@ impl VideoSegmenter {
             if self.segment_base_dts.is_none() {
                 self.segment_base_dts = Some(dts);
                 self.segment_base_pts = Some(unwrapped);
-                self.open_after_gap = waited.as_ref().is_some_and(|(w, _)| w.after_cap);
+                self.open_after_gap =
+                    after_restart || waited.as_ref().is_some_and(|(w, _)| w.gap.is_some());
                 new_segment_started = true;
             }
             if let Some(track) = self.pending_track.take() {
@@ -1035,7 +1201,24 @@ impl VideoSegmenter {
         }
 
         if self.segment_base_dts.is_none() {
-            return PushOutcome::default();
+            // No segment open: before the first random-access point, or a
+            // restart on a picture that is no random-access point closed the
+            // one that was, and the source's video is dropped until one,
+            // which opens the next after the gap.
+            if after_restart {
+                self.awaiting = Some(RandomAccessWait {
+                    dropped: 1,
+                    gap: Some(Gap::Restart),
+                    ..RandomAccessWait::default()
+                });
+            }
+            let (completed_video, completed_video_samples) = completed.unzip();
+            return PushOutcome {
+                completed_video,
+                completed_video_samples,
+                restart,
+                ..PushOutcome::default()
+            };
         }
 
         let filtered = match self.track.codec {
@@ -1046,7 +1229,7 @@ impl VideoSegmenter {
         let waited = waited.map(|(w, ended_on)| Waited {
             access_units: w.dropped,
             discontinuity: w.discontinuity,
-            after_cap: w.after_cap,
+            gap: w.gap,
             ended_on,
         });
         // The cap (see `cap_open_segments`): a random-access point past it
@@ -1055,13 +1238,14 @@ impl VideoSegmenter {
             let (segment, samples) = self.close_open_segment(dts);
             // This access unit is the first the wait drops.
             self.awaiting =
-                Some(RandomAccessWait { dropped: 1, after_cap: true, ..RandomAccessWait::default() });
+                Some(RandomAccessWait { dropped: 1, gap: Some(Gap::Cap), ..RandomAccessWait::default() });
             return PushOutcome {
                 completed_video: Some(segment),
                 new_segment_started: false,
                 completed_video_samples: Some(samples),
                 waited,
                 seam,
+                restart,
             };
         }
         self.open_bytes += cost;
@@ -1071,10 +1255,104 @@ impl VideoSegmenter {
             pts: unwrapped,
             nalus: filtered,
             is_sync: is_keyframe,
+            placed: pts90k.is_none(),
         });
 
         let (completed_video, completed_video_samples) = completed.unzip();
-        PushOutcome { completed_video, new_segment_started, completed_video_samples, waited, seam }
+        PushOutcome {
+            completed_video,
+            new_segment_started,
+            completed_video_samples,
+            waited,
+            seam,
+            restart,
+        }
+    }
+
+    /// Whether a random-access point decoding at `dts` and presenting at
+    /// `pts` lies at or behind what the source stamped: a seam's point, or a
+    /// restart's.
+    fn behind_stamps(&self, dts: u64, pts: u64) -> bool {
+        self.stamped_decode.is_some_and(|d| dts <= d) || self.stamped_pts.is_some_and(|p| pts <= p)
+    }
+
+    /// Learn the source's frame from a stamp decoding at `dts`: the span
+    /// from the last stamp that moved its decode time forward
+    /// ([`StampAnchor`]) over the access units it covers, where that is a
+    /// plausible frame ([`PLAUSIBLE_FRAME_STEP_90K`]) — not a gap, a splice
+    /// or a restart. A source stamping every picture teaches it from each
+    /// step; one stamping one picture in a few, or only its random-access
+    /// points, from each span.
+    fn learn_frame_step(&mut self, dts: u64) {
+        if let Some(a) = self.stamp_anchor
+            && dts > a.own
+        {
+            let step = (dts - a.own) / (u64::from(a.since) + 1);
+            if PLAUSIBLE_FRAME_STEP_90K.contains(&step) {
+                self.frame_step = Some(step);
+            }
+        }
+    }
+
+    /// Place the pictures placed without a timestamp since the last sample
+    /// queued with one again, evenly between it and a stamp decoding at
+    /// `dts`, where that spacing is a plausible frame
+    /// ([`PLAUSIBLE_FRAME_STEP_90K`]) — not across a gap — and that sample
+    /// is still queued: a placed picture drained as a low-latency part has
+    /// been published, and the part before it ends where the next queued
+    /// picture is ([`Self::take_pending_chunk`], which keeps both queued
+    /// until the frame is known). Each presents as it decodes, as placed.
+    fn place_since_stamp(&mut self, dts: u64) {
+        let run = self.samples.iter().rev().take_while(|s| s.placed).count();
+        let Some(from) = self.samples.len().checked_sub(run + 1).map(|i| self.samples[i].dts) else {
+            return;
+        };
+        let pictures = run as u64 + 1;
+        if run == 0 || dts <= from || !PLAUSIBLE_FRAME_STEP_90K.contains(&((dts - from) / pictures)) {
+            return;
+        }
+        let first = self.samples.len() - run;
+        for (k, s) in (1..).zip(&mut self.samples[first..]) {
+            s.dts = from + (dts - from) * k / pictures;
+            s.pts = s.dts;
+        }
+        self.last_decode = self.samples.last().map(|s| s.dts);
+    }
+
+    /// The restart a stamp decoding at `dts` makes: [`REORDER_SLACK_90K`] or
+    /// more behind the last decode time.
+    fn restart_at(&self, dts: u64) -> Option<Restart> {
+        let last = self.last_decode?;
+        (dts + REORDER_SLACK_90K <= last).then(|| Restart {
+            step_90k: last - dts,
+            dts_90k: dts,
+            last_dts_90k: last,
+        })
+    }
+
+    /// A restart (see [`Self::push`]): close the open segment, if one is,
+    /// where its own pictures end — its last sample running a frame
+    /// ([`Self::frame_for_remainder`]) — and forget the timeline the source
+    /// left: the decode times, its stamps and frame, the presentation
+    /// released and the picture's position, which the restarted picture
+    /// takes up.
+    fn restart(&mut self) -> Option<(CompletedSegment, (u64, u64, Vec<Sample>))> {
+        let last = self.samples.last().map(|s| s.dts);
+        let closed = match (self.segment_base_dts, last) {
+            (Some(_), Some(last)) => {
+                let end = last + self.frame_for_remainder();
+                Some(self.close_open_segment(end))
+            }
+            _ => None,
+        };
+        self.last_decode = None;
+        self.stamp_anchor = None;
+        self.frame_step = None;
+        self.stamped_decode = None;
+        self.stamped_pts = None;
+        self.released_pts = None;
+        self.newest_pts = None;
+        closed
     }
 
     /// Whether the open segment closes at the cap ahead of an access unit
@@ -1157,17 +1435,15 @@ impl VideoSegmenter {
     /// the source, and its next random-access point steps back behind them
     /// with no other source in sight.
     ///
-    /// `None` too for a point [`REORDER_SLACK_90K`] or more behind the last
-    /// decode time, placed pictures included: a restart, as the hold below
-    /// and the end of a seam's wait (`RandomAccessWait::ends_at`) judge it.
-    /// Judged a seam against the source's stamps alone, where its placed
-    /// pictures had run that far ahead of them, such a point was taken by
-    /// the end of a wait as a restart and waited on again as a seam, until
-    /// the source's points passed its old stamps.
+    /// A point [`REORDER_SLACK_90K`] or more behind the last decode time,
+    /// placed pictures included, is a restart, as the end of a seam's wait
+    /// (`RandomAccessWait::ends_at`) judges it: [`Self::push`] takes it as
+    /// one before a seam is judged, forgetting the stamps it would be judged
+    /// against. Judged a seam against the source's stamps alone, where its
+    /// placed pictures had run that far ahead of them, such a point was
+    /// taken by the end of a wait as a restart and waited on again as a
+    /// seam, until the source's points passed its old stamps.
     fn seam_step(&self, dts: u64, pts: u64) -> Option<u64> {
-        if self.last_decode.is_some_and(|l| dts + REORDER_SLACK_90K <= l) {
-            return None;
-        }
         let back = |last: Option<u64>, now: u64| {
             last.filter(|&l| now <= l && now + REORDER_SLACK_90K > l).map(|l| l - now)
         };
@@ -1186,7 +1462,7 @@ impl VideoSegmenter {
         let last_dts_90k = self.last_decode.unwrap_or(dts);
         if self.segment_base_dts.is_none() {
             self.last_decode = None;
-            self.last_decode_stamped = false;
+            self.stamp_anchor = None;
             self.newest_pts = None;
             self.stamped_decode = None;
             self.stamped_pts = None;
@@ -1338,6 +1614,12 @@ impl VideoSegmenter {
     ///
     /// Chunks are numbered within a segment starting at 0. The first
     /// chunk of a segment is always a sync chunk (starts with IDR).
+    ///
+    /// Before the source's frame is known, a picture placed without a
+    /// timestamp is only where the segmenter guessed it to be, until the
+    /// next stamp places it again ([`Self::push`]): no chunk is taken that
+    /// would hold one, or the picture before it, whose duration in the chunk
+    /// would be the step to the guess.
     pub fn take_pending_chunk(
         &mut self,
         sequence_number: u32,
@@ -1355,6 +1637,11 @@ impl VideoSegmenter {
                 included = i;
                 break;
             }
+        }
+        if self.frame_step.is_none()
+            && self.samples.iter().position(|s| s.placed).is_some_and(|p| included >= p)
+        {
+            return None;
         }
         if included == 0 {
             // Not enough data yet.
@@ -1958,10 +2245,11 @@ mod tests {
         assert_eq!(seg.base_pts_90k, base + F);
     }
 
-    /// The step an unstamped picture is placed by is learned only from two
-    /// consecutive stamped decode times a frame apart: not from a held
-    /// sample's one tick, not from a jump of seconds, and not from a
-    /// picture it placed itself.
+    /// The step an unstamped picture is placed by is learned from the
+    /// source's own stamps alone — the span between two over the pictures
+    /// it covers: not from a held sample's one tick, not from a jump of
+    /// seconds, and not from a picture it placed itself. A placement a jump
+    /// would spread over seconds is left where it is.
     #[test]
     fn an_unstamped_picture_steps_by_a_learned_frame_only() {
         const F: u64 = 3_600;
@@ -1973,7 +2261,11 @@ mod tests {
         // Nothing learned yet: one nominal frame.
         s.push(&p, None, 0, false);
         assert_eq!(s.samples.last().unwrap().dts, 90_000 + NOMINAL_FRAME_STEP_90K);
+        // A stamp 1.2 s on: neither a frame learned nor the placed picture
+        // spread over the gap.
         s.push(&p, Some(200_000), 0, false);
+        assert_eq!(s.samples[1].dts, 90_000 + NOMINAL_FRAME_STEP_90K);
+        assert_eq!(s.frame_step, None);
         s.push(&p, Some(200_000 + F), 0, false);
         // A held stamp (one tick on) and then a jump of ten seconds teach
         // nothing: the step stays one frame.
@@ -2024,7 +2316,11 @@ mod tests {
 
     /// A decode time that steps back within a reorder's reach — a broken
     /// stamp — is held one tick past the last, so no sample ends before it
-    /// starts; a step back past that is a restart and is followed.
+    /// starts; a step back past that is a restart: the open segment closes,
+    /// and the picture, which is no random-access point, waits for one
+    /// (see `a_restart_closes_the_open_segment_and_the_next_opens_after_a_gap`).
+    /// It used to go into the segment behind the held one, which ran 0
+    /// ticks.
     #[test]
     fn decode_times_never_step_back_within_a_stream() {
         let v = VideoTrack::from_h264(vec![0x67, 0x42, 0xC0, 0x1E], vec![0x68, 0xCE]);
@@ -2037,9 +2333,16 @@ mod tests {
         s.push(&p, Some(9_007_200), 7_200, false);
         let dts: Vec<u64> = s.samples.iter().map(|x| x.dts).collect();
         assert_eq!(dts, [9_000_000, 9_003_600, 9_003_601]);
-        // A step back of a minute is a restart, followed.
-        s.push(&p, Some(9_000_000 - 5_400_000), 0, false);
-        assert_eq!(s.samples.last().unwrap().dts, 9_000_000 - 5_400_000);
+        // A step back of a minute is a restart: the segment closes, its
+        // last picture running a frame, and the picture waits.
+        let out = s.push(&p, Some(9_000_000 - 5_400_000), 0, false);
+        let restart = out.restart.expect("a restart");
+        assert_eq!((restart.dts_90k, restart.last_dts_90k), (9_000_000 - 5_400_000, 9_003_601));
+        assert!(!out.closed_at_cap());
+        let (_, _, samples) = out.completed_video_samples.expect("the segment closes");
+        let durations: Vec<u32> = samples.iter().map(|x| x.duration).collect();
+        assert_eq!(durations, [3_600, 1, 3_600]);
+        assert!(s.samples.is_empty() && s.awaiting_random_access());
     }
 
     #[test]
@@ -2237,7 +2540,7 @@ mod tests {
     /// A wait that ended on a random-access point, having dropped
     /// `access_units`.
     fn on_a_point(access_units: u32, discontinuity: bool) -> Waited {
-        Waited { access_units, discontinuity, after_cap: false, ended_on: WaitEnd::RandomAccess }
+        Waited { access_units, discontinuity, gap: None, ended_on: WaitEnd::RandomAccess }
     }
 
     fn h264_track() -> VideoTrack {
@@ -2635,15 +2938,16 @@ mod tests {
     }
 
     /// A source stamping one picture in a few (here its random-access points
-    /// alone, or every third picture) at 50 fps: its frame step is never
-    /// learned, so the pictures between its stamps are placed the nominal
-    /// frame apart, ahead of its own, and its next random-access point lands
-    /// behind them. That is the placement running ahead, not a seam: the
-    /// point is held past them as before, and no picture is dropped — on the
-    /// low-latency path, where the placed pictures drain as parts, no wait
-    /// either. Judged against the placed pictures, every point was a seam
-    /// that dropped up to 40 % of the source's pictures, and on the
-    /// low-latency path every other GOP whole (edge#212's first seam rule).
+    /// alone, or every third picture) at 50 fps: the pictures between its
+    /// stamps are placed the nominal frame apart, ahead of its own, until
+    /// its next stamp places them again, and its next random-access point is
+    /// no seam — no picture is dropped, and on the low-latency path no wait
+    /// either. Judged against the placed pictures, before they were placed
+    /// again, every point was a seam that dropped up to 40 % of the source's
+    /// pictures, and on the low-latency path every other GOP whole
+    /// (edge#212's first seam rule); see
+    /// `a_point_behind_pictures_placed_by_a_frame_the_source_left_is_no_seam`
+    /// for pictures no stamp can place again.
     #[test]
     fn placed_pictures_running_ahead_of_a_source_make_no_seam() {
         const F: u64 = 1_800;
@@ -2674,6 +2978,36 @@ mod tests {
                 assert_eq!(published_or_queued, 8 * GOP as usize, "{stamp_every} {low_latency}");
             }
         }
+    }
+
+    /// Pictures placed by a frame the source has since left — faster now,
+    /// stamping only its random-access points — and drained as low-latency
+    /// parts, so no stamp can place them again, run ahead of the source, and
+    /// its next random-access point lands behind them. That is the placement
+    /// running ahead, not a seam: the point is judged against what the
+    /// source stamped, held past the placed pictures, and nothing is
+    /// dropped. Judged against the placed pictures, it was a seam, and the
+    /// source's video waited (edge#212's first seam rule).
+    #[test]
+    fn a_point_behind_pictures_placed_by_a_frame_the_source_left_is_no_seam() {
+        const BASE: u64 = 9_000_000;
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = VideoSegmenter::new(h264_track(), 60.0);
+        // 25 fps, every picture stamped: a frame of 3 600 ticks.
+        s.push(&idr, Some(BASE), 0, true);
+        s.push(&p, Some(BASE + 3_600), 0, false);
+        // Then 50 fps, its random-access points alone stamped: eight placed
+        // 3 600 apart, all but the last two drained.
+        for _ in 0..8 {
+            s.push(&p, None, 0, false);
+        }
+        assert!(s.take_pending_chunk(0, 8 * 3_600, 0).is_some());
+        assert_eq!(queued(&s), [(BASE + 28_800, BASE + 28_800), (BASE + 32_400, BASE + 32_400)]);
+        let at = BASE + 3_600 + 9 * 1_800;
+        let out = s.push(&idr, Some(at), 0, true);
+        assert!(out.seam.is_none() && out.restart.is_none() && !s.awaiting_random_access());
+        assert_eq!(queued(&s).last(), Some(&(BASE + 32_401, BASE + 32_401)), "held past them");
+        assert_eq!(s.frame_step, Some(1_800), "the source's new frame, from its stamps");
     }
 
     /// A low-latency segmenter whose frames 0 to 4 have gone out as a part,
@@ -2721,7 +3055,7 @@ mod tests {
         let ended = Waited {
             access_units: 3,
             discontinuity: false,
-            after_cap: false,
+            gap: None,
             ended_on: WaitEnd::GradualRefresh,
         };
         assert_eq!(out.waited, Some(ended));
@@ -2783,7 +3117,7 @@ mod tests {
             let ended = Waited {
                 access_units: 244,
                 discontinuity: false,
-                after_cap: false,
+                gap: None,
                 ended_on: WaitEnd::Limit,
             };
             assert_eq!(out.waited, Some(ended));
@@ -2793,13 +3127,13 @@ mod tests {
     }
 
     /// A random-access point three seconds or more behind the last decode
-    /// time is a restart, followed at its own times, as the hold and the end
-    /// of a seam's wait take it — though it is less than that behind the
-    /// newest time the source stamped, its pictures placed without one
-    /// having run ahead. Judged a seam against the stamps alone, it waited,
-    /// and the wait's end took the next point as a restart only for the seam
-    /// rule to wait on it again. Less than that behind the placed pictures
-    /// it is still a seam.
+    /// time is a restart, as the end of a seam's wait takes it — though it
+    /// is less than that behind the newest time the source stamped, its
+    /// pictures placed without one having run ahead: the segment they are in
+    /// closes, and the point opens the next at its own times, after a gap.
+    /// Judged a seam against the stamps alone, it waited, and the wait's end
+    /// took the next point as a restart only for the seam rule to wait on it
+    /// again. Less than that behind the placed pictures it is still a seam.
     #[test]
     fn a_point_a_restart_behind_placed_pictures_is_not_a_seam() {
         const BASE: u64 = 9_000_000;
@@ -2815,9 +3149,13 @@ mod tests {
             // behind the last picture placed.
             let out = s.push(&idr, Some(BASE - 45_000), 0, true);
             assert_eq!(out.seam.is_some(), seam, "{placed}");
+            assert_eq!(out.restart.is_some(), !seam, "{placed}");
             assert_eq!(s.awaiting_random_access(), seam, "{placed}");
             if !seam {
-                assert_eq!(queued(&s).last(), Some(&(BASE - 45_000, BASE - 45_000)));
+                let closed = out.completed_video.expect("the restart closes the segment");
+                assert_eq!(closed.duration_90k, (placed + 1) * NOMINAL_FRAME_STEP_90K);
+                assert!(out.new_segment_started && s.open_segment_after_gap());
+                assert_eq!(queued(&s), [(BASE - 45_000, BASE - 45_000)]);
             }
         }
     }
@@ -3084,7 +3422,7 @@ mod tests {
         let ended = Waited {
             access_units: 1_500,
             discontinuity: false,
-            after_cap: true,
+            gap: Some(Gap::Cap),
             ended_on: WaitEnd::RandomAccess,
         };
         assert_eq!(out.waited, Some(ended), "the dropped pictures, the one the cap closed at included");
@@ -3351,20 +3689,21 @@ mod tests {
             assert!(s.samples.is_empty() && s.awaiting_random_access());
         }
         let out = s.push(&idr, Some(CAP_BASE + 2_200 * CAP_F), 0, true);
-        assert_eq!(out.waited.map(|w| (w.after_cap, w.ended_on)), Some((true, WaitEnd::RandomAccess)));
+        assert_eq!(out.waited.map(|w| (w.gap, w.ended_on)), Some((Some(Gap::Cap), WaitEnd::RandomAccess)));
         assert!(out.new_segment_started && s.open_segment_after_gap());
 
         // The rule itself, past a seam's media: a seam's wait gives way to a
-        // recovery point there, and at its limit; the cap's to neither.
+        // recovery point there, and at its limit; one after a gap — the
+        // cap's, or a restart's — to neither.
         let past = Some((CAP_BASE, CAP_BASE));
         let seam_dts = Some(CAP_BASE);
         let limit = 10 * 90_000;
-        for after_cap in [false, true] {
-            let wait = RandomAccessWait { past, seam_dts, after_cap, ..RandomAccessWait::default() };
+        for gap in [None, Some(Gap::Cap), Some(Gap::Restart)] {
+            let wait = RandomAccessWait { past, seam_dts, gap, ..RandomAccessWait::default() };
             let (dts, pts) = (CAP_BASE + CAP_F, CAP_BASE + CAP_F);
             let refresh = wait.gives_way_at(dts, pts, limit, || true);
             let at_limit = wait.gives_way_at(CAP_BASE + limit, CAP_BASE + limit, limit, || false);
-            if after_cap {
+            if gap.is_some() {
                 assert_eq!((refresh, at_limit), (None, None));
             } else {
                 assert_eq!((refresh, at_limit), (Some(WaitEnd::GradualRefresh), Some(WaitEnd::Limit)));
@@ -3418,7 +3757,7 @@ mod tests {
         let ended = Waited {
             access_units: 4_875,
             discontinuity: true,
-            after_cap: true,
+            gap: Some(Gap::Cap),
             ended_on: WaitEnd::RandomAccess,
         };
         assert_eq!(out.waited, Some(ended));
@@ -3456,6 +3795,438 @@ mod tests {
         let samples = out.completed_video_samples.expect("its samples").2;
         assert_eq!(samples.len(), 1_513);
         assert!(samples.iter().all(|x| x.duration > 0), "no sample ends before it starts");
+    }
+
+    // ── Sparse stamps and restarts (edge#212) ───────────────────────────
+
+    const SPARSE_BASE: u64 = 9_000_000;
+
+    /// Add what a segment `out` closed published to `published`, as (decode
+    /// time, duration) of each sample in order: its tail, from the first
+    /// sample still queued at the cut. Whether it followed a gap.
+    fn record(out: PushOutcome, published: &mut Vec<(u64, u64)>) -> bool {
+        let (Some(seg), Some((_, _, tail))) = (out.completed_video, out.completed_video_samples) else {
+            return false;
+        };
+        let mut dts = seg.first_pending_dts_90k;
+        for x in tail {
+            published.push((dts, u64::from(x.duration)));
+            dts += u64::from(x.duration);
+        }
+        seg.after_gap
+    }
+
+    /// Drain every 200 ms part the queue makes, as the low-latency output
+    /// drains them, adding each sample to `published` as [`record`] does:
+    /// the last of a part runs to the next sample queued. How many.
+    fn drain_parts(s: &mut VideoSegmenter, published: &mut Vec<(u64, u64)>) -> usize {
+        let mut count = 0;
+        loop {
+            let before = queued(s);
+            if s.take_pending_chunk(0, 18_000, 1).is_none() {
+                return count;
+            }
+            let drained = before.len() - s.samples.len();
+            for w in before[..=drained].windows(2) {
+                published.push((w[0].0, w[1].0.saturating_sub(w[0].0)));
+            }
+            count += drained;
+        }
+    }
+
+    /// Every sample a source of `num / den` ticks a frame publishes, as
+    /// (decode time, duration) in order — cut into a segment, or on the
+    /// low-latency path drained as a 200 ms part after every access unit, as
+    /// the output drains them — whether a segment followed a gap, and how
+    /// many were drained as parts. The source sends an IDR every `gop`
+    /// pictures, a PTS on the pictures `stamped` names, `gops` GOPs and the
+    /// IDR after them, into a segmenter cutting at every IDR. The picture's
+    /// position for the audio (`newest_pts_90k`) is checked as it goes:
+    /// never ahead of the picture's own time by more than a sixteenth of a
+    /// frame, and once the frame is known, never behind it by more.
+    fn publish_sparse(
+        (num, den): (u64, u64),
+        gop: u64,
+        gops: u64,
+        stamped: impl Fn(u64) -> bool,
+        low_latency: bool,
+    ) -> (Vec<(u64, u64)>, bool, usize) {
+        let real = |i: u64| SPARSE_BASE + i * num / den;
+        let near = num / den / 16;
+        let mut s = VideoSegmenter::new(h264_track(), 0.5);
+        let mut published = Vec::new();
+        let (mut after_gap, mut drained) = (false, 0);
+        for i in 0..=gops * gop {
+            let key = i % gop == 0;
+            let out = s.push(&unit(key, 2), stamped(i).then_some(real(i)), 0, key);
+            after_gap |= record(out, &mut published);
+            let newest = s.newest_pts_90k().unwrap_or(0);
+            assert!(newest <= real(i) + near, "picture {i}: newest {newest}, at {}", real(i));
+            if s.frame_step.is_some() {
+                assert!(newest + near >= real(i), "picture {i}: newest {newest}, at {}", real(i));
+            }
+            if low_latency {
+                drained += drain_parts(&mut s, &mut published);
+            }
+        }
+        (published, after_gap, drained)
+    }
+
+    /// A source stamping one picture in a few — every third at 50 fps, every
+    /// second at 59.94 — or only its IDRs, at 25 to 60 fps: every picture is
+    /// published at the source's own decode time, running to the next, on
+    /// the plain path to the tick, on the low-latency path within a
+    /// sixteenth of a frame. Its pictures were placed 3003 ticks apart (a
+    /// frame at 29.97 fps) until two consecutive pictures carried a stamp,
+    /// which such a source never sends: ahead of a faster source, each stamp
+    /// was held a tick past the pictures placed before it and taught nothing
+    /// — a 1-tick sample at every stamp, and the drift growing a GOP at a
+    /// time (60 fps, 4 s GOPs: past three seconds at the first, taken for a
+    /// restart); behind a slower one, a picture frozen before every stamp.
+    #[test]
+    fn a_sparsely_stamped_source_is_published_on_its_own_frames() {
+        type Stamped = fn(u64) -> bool;
+        let cases: [(&str, (u64, u64), u64, Stamped); 6] = [
+            ("50 fps, every 3rd", (1_800, 1), 48, |i| i % 3 == 0),
+            ("59.94 fps, every 2nd", (3_003, 2), 60, |i| i % 2 == 0),
+            ("25 fps, IDRs only", (3_600, 1), 50, |i| i % 50 == 0),
+            ("50 fps, IDRs only", (1_800, 1), 50, |i| i % 50 == 0),
+            ("59.94 fps, IDRs only", (3_003, 2), 60, |i| i % 60 == 0),
+            ("60 fps, IDRs only, 4 s GOPs", (1_500, 1), 240, |i| i % 240 == 0),
+        ];
+        for (name, (num, den), gop, stamped) in cases {
+            let real = |i: u64| SPARSE_BASE + i * num / den;
+            let near = num / den / 16;
+            for low_latency in [false, true] {
+                let case = format!("{name}, low latency {low_latency}");
+                let (published, after_gap, drained) =
+                    publish_sparse((num, den), gop, 5, stamped, low_latency);
+                assert!(!after_gap, "{case}: a gap");
+                if low_latency {
+                    assert!(drained as u64 >= 3 * gop, "{case}: {drained} published as parts");
+                }
+                assert_eq!(published.len() as u64, 5 * gop, "{case}: every picture");
+                for (i, w) in published.windows(2).enumerate() {
+                    assert_eq!(w[0].0 + w[0].1, w[1].0, "{case}: picture {i} runs to the next");
+                }
+                for (i, &(dts, duration)) in (0..).zip(&published) {
+                    let frame = real(i + 1) - real(i);
+                    if low_latency {
+                        assert!(dts.abs_diff(real(i)) <= near, "{case}: picture {i} at {dts}");
+                        assert!(duration.abs_diff(frame) <= near, "{case}: picture {i} runs {duration}");
+                    } else {
+                        assert_eq!((dts, duration), (real(i), frame), "{case}: picture {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stamped picture three seconds or more behind the last decode time
+    /// is a source restarting below its old timeline. The open segment
+    /// closes there, its last picture running a frame — on the low-latency
+    /// path the tail its parts left — and a restart on a random-access point
+    /// opens the next segment there, after a gap; on another picture the
+    /// source's video is dropped until one, which does. The picture used to
+    /// go into the open segment behind the last: the sample before it ran 0
+    /// ticks, and the next segment's `tfdt` stepped back over media already
+    /// published with nothing in the playlist to say so.
+    #[test]
+    fn a_restart_closes_the_open_segment_and_the_next_opens_after_a_gap() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        const BACK: u64 = BASE - 60 * 90_000;
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        for on_a_point in [false, true] {
+            for low_latency in [false, true] {
+                let case = format!("on a point {on_a_point}, low latency {low_latency}");
+                let mut s = VideoSegmenter::new(h264_track(), 0.2);
+                s.push(&idr, Some(BASE), 0, true);
+                for i in 1..10 {
+                    s.push(&p, Some(BASE + i * F), 0, false);
+                }
+                if low_latency {
+                    assert!(s.take_pending_chunk(0, 5 * F, 0).is_some());
+                }
+                let out = s.push(if on_a_point { &idr } else { &p }, Some(BACK), 0, on_a_point);
+                let restart = out.restart.map(|r| (r.step_90k, r.dts_90k, r.last_dts_90k));
+                assert_eq!(restart, Some((BASE + 9 * F - BACK, BACK, BASE + 9 * F)), "{case}");
+                assert!(!out.closed_at_cap(), "{case}");
+                let seg = out.completed_video.expect(&case);
+                let seg_shape = (seg.base_dts_90k, seg.duration_90k, seg.after_gap);
+                assert_eq!(seg_shape, (BASE, 10 * F, false), "{case}: its last picture runs a frame");
+                let tail = out.completed_video_samples.expect(&case).2;
+                assert_eq!(tail.len(), if low_latency { 5 } else { 10 }, "{case}");
+                assert!(tail.iter().all(|x| u64::from(x.duration) == F), "{case}");
+                assert_eq!(s.closed_segment_end_dts_90k(), Some(BASE + 10 * F), "{case}");
+                let at = if on_a_point {
+                    assert!(out.new_segment_started, "{case}");
+                    BACK
+                } else {
+                    assert!(!out.new_segment_started && s.awaiting_random_access(), "{case}");
+                    assert!(s.samples.is_empty(), "{case}: nothing held");
+                    for i in 1..5 {
+                        let out = s.push(&p, Some(BACK + i * F), 0, false);
+                        assert!(out.completed_video.is_none() && !out.new_segment_started, "{case}: {i}");
+                    }
+                    let out = s.push(&idr, Some(BACK + 5 * F), 0, true);
+                    assert!(out.new_segment_started && out.completed_video.is_none(), "{case}");
+                    let ended = Waited {
+                        access_units: 5,
+                        discontinuity: false,
+                        gap: Some(Gap::Restart),
+                        ended_on: WaitEnd::RandomAccess,
+                    };
+                    assert_eq!(out.waited, Some(ended), "{case}");
+                    BACK + 5 * F
+                };
+                assert!(s.open_segment_after_gap(), "{case}");
+                assert_eq!(queued(&s), [(at, at)], "{case}");
+                let mut gaps = Vec::new();
+                for gop in 1..=2 {
+                    for i in 1..10 {
+                        s.push(&p, Some(at + (gop - 1) * 10 * F + i * F), 0, false);
+                    }
+                    let out = s.push(&idr, Some(at + gop * 10 * F), 0, true);
+                    let seg = out.completed_video.expect(&case);
+                    assert_eq!((seg.base_dts_90k, seg.duration_90k), (at + (gop - 1) * 10 * F, 10 * F));
+                    gaps.push(seg.after_gap);
+                }
+                assert_eq!(gaps, [true, false], "{case}: the segment after the gap says so, the next not");
+            }
+        }
+    }
+
+    /// A restart while a wait drops access units — an input switch's, here —
+    /// closes the segment the wait holds open, its last picture running a
+    /// frame, and the random-access point that ends the wait opens the next
+    /// after a gap. The wait used to end on the restarted source's
+    /// random-access point and cut there, the segment's last sample running
+    /// back to it: 0 ticks, and the segment 0 ticks long.
+    #[test]
+    fn a_restart_during_a_wait_closes_the_segment_it_holds_open() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        const BACK: u64 = BASE - 60 * 90_000;
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        for restart_on_a_point in [false, true] {
+            let mut s = VideoSegmenter::new(h264_track(), 60.0);
+            s.push(&idr, Some(BASE), 0, true);
+            for i in 1..10 {
+                s.push(&p, Some(BASE + i * F), 0, false);
+            }
+            s.await_random_access();
+            let mut closed = None;
+            if !restart_on_a_point {
+                let out = s.push(&p, Some(BACK), 0, false);
+                assert!(!out.new_segment_started, "the picture dropped");
+                assert_eq!(out.restart.map(|r| r.dts_90k), Some(BACK));
+                closed = out.completed_video;
+                assert!(s.awaiting_random_access());
+            }
+            let out = s.push(&idr, Some(BACK + F), 0, true);
+            assert!(out.new_segment_started, "{restart_on_a_point}");
+            assert_eq!(out.restart.is_some(), restart_on_a_point);
+            let ended = Waited {
+                access_units: u32::from(!restart_on_a_point),
+                discontinuity: true,
+                gap: (!restart_on_a_point).then_some(Gap::Restart),
+                ended_on: WaitEnd::RandomAccess,
+            };
+            assert_eq!(out.waited, Some(ended), "{restart_on_a_point}");
+            let seg = closed.or(out.completed_video).expect("the segment the wait held open closes");
+            assert_eq!((seg.base_dts_90k, seg.duration_90k), (BASE, 10 * F), "{restart_on_a_point}");
+            assert!(s.open_segment_after_gap(), "{restart_on_a_point}");
+            assert_eq!(queued(&s), [(BACK + F, BACK + F)]);
+        }
+    }
+
+    /// A restart while a seam's wait drops what comes forgets what the seam
+    /// left: the restarted timeline's first random-access point ends the
+    /// wait, though it lies less than three seconds behind the media the
+    /// seam waited to pass — the restart itself three behind the last decode
+    /// time. Kept, the wait went on past it, dropping the restarted source's
+    /// video until a random-access point past the old timeline's newest
+    /// picture.
+    #[test]
+    fn a_restart_during_a_seams_wait_forgets_what_the_seam_left() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = VideoSegmenter::new(h264_track(), 60.0);
+        s.push(&idr, Some(BASE), 0, true);
+        for i in 1..10 {
+            s.push(&p, Some(BASE + i * F), 0, false);
+        }
+        // A point stepping back to the segment's first picture: a seam that
+        // waits.
+        let out = s.push(&idr, Some(BASE), 0, true);
+        assert_eq!(out.seam.map(|x| x.resolved), Some(SeamResolved::Gated));
+        // The source restarts three seconds behind the last decode time.
+        let back = BASE + 9 * F - REORDER_SLACK_90K;
+        let out = s.push(&p, Some(back), 0, false);
+        assert!(out.restart.is_some());
+        let closed = out.completed_video.expect("the segment the wait held open closes");
+        assert_eq!((closed.base_dts_90k, closed.duration_90k), (BASE, 10 * F));
+        // Its first random-access point, under three seconds behind what the
+        // seam left.
+        let out = s.push(&idr, Some(back + F), 0, true);
+        assert!(out.new_segment_started);
+        let ended = out.waited.map(|w| (w.gap, w.ended_on));
+        assert_eq!(ended, Some((Some(Gap::Restart), WaitEnd::RandomAccess)));
+        assert!(s.open_segment_after_gap());
+        assert_eq!(queued(&s), [(back + F, back + F)]);
+    }
+
+    /// A restart with no segment open, before the first random-access point,
+    /// closes nothing and leaves no gap: the first segment opens on the next
+    /// random-access point as it would have.
+    #[test]
+    fn a_restart_before_the_first_segment_leaves_no_gap() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 9_000_000;
+        let (idr, p) = (unit(true, 2), unit(false, 2));
+        let mut s = VideoSegmenter::new(h264_track(), 60.0);
+        s.push(&p, Some(BASE), 0, false);
+        let out = s.push(&p, Some(BASE - 60 * 90_000), 0, false);
+        assert!(out.restart.is_some());
+        assert!(out.completed_video.is_none() && !s.awaiting_random_access());
+        let out = s.push(&idr, Some(BASE - 60 * 90_000 + F), 0, true);
+        assert!(out.new_segment_started && !s.open_segment_after_gap());
+    }
+
+    /// The frame is the source's: a stream discontinuity forgets it, and so
+    /// does a restart, and the new source's is learned from its own stamps —
+    /// not from the step between the old source's last and the new one's
+    /// first. Kept across a switch from 25 fps to a 50 fps source stamping
+    /// its random-access points alone, or learned from that step (two
+    /// frames of the old source's), the new source's pictures were placed
+    /// 3 600 or 7 200 ticks apart, drained as parts where no stamp could
+    /// place them again, and its next random-access point held a tick past
+    /// them.
+    #[test]
+    fn a_switch_or_a_restart_forgets_the_old_sources_frame() {
+        const F: u64 = 3_600;
+        const B: u64 = 1_800;
+        for restart in [false, true] {
+            let mut s = VideoSegmenter::new(h264_track(), 0.5);
+            let mut published = Vec::new();
+            for i in 0..25 {
+                let out = s.push(&unit(i == 0, 2), Some(SPARSE_BASE + i * F), 0, i == 0);
+                record(out, &mut published);
+                drain_parts(&mut s, &mut published);
+            }
+            assert_eq!(s.frame_step, Some(F));
+            let at = if restart {
+                SPARSE_BASE - 60 * 90_000
+            } else {
+                s.await_random_access();
+                SPARSE_BASE + 26 * F
+            };
+            for i in 0..=100 {
+                let key = i % 50 == 0;
+                let out = s.push(&unit(key, 2), key.then_some(at + i * B), 0, key);
+                record(out, &mut published);
+                drain_parts(&mut s, &mut published);
+            }
+            let new: Vec<(u64, u64)> =
+                published.into_iter().filter(|x| (at..at + 100 * B).contains(&x.0)).collect();
+            let own: Vec<(u64, u64)> = (0..100).map(|i| (at + i * B, B)).collect();
+            assert_eq!(new, own, "restart {restart}");
+        }
+    }
+
+    /// A leading picture a wait's random-access point drops is a picture of
+    /// the source all the same: the step from the point to the next stamp
+    /// spans it, and the frame learned there is one frame, not three.
+    #[test]
+    fn a_dropped_leading_picture_counts_toward_the_frame() {
+        const F: u64 = 3_600;
+        let track = VideoTrack::from_h265(vec![0x40, 0x01], vec![0x42, 0x01], vec![0x44, 0x01]);
+        let mut s = VideoSegmenter::new(track, 60.0);
+        let (cra, rasl, trail) = (vec![vec![0x2A, 0x01]], vec![vec![0x10, 0x01]], vec![vec![0x02, 0x01]]);
+        s.await_random_access();
+        // An open GOP decoding from frame 18: the CRA presenting at 22, its
+        // two leading pictures at 20 and 21, then a trailing picture at 23.
+        assert!(s.push(&cra, Some(22 * F), 4 * F, true).new_segment_started);
+        s.push(&rasl, Some(20 * F), F, false);
+        s.push(&rasl, Some(21 * F), F, false);
+        assert_eq!(queued(&s), [(18 * F, 22 * F)], "the leading pictures dropped");
+        s.push(&trail, Some(23 * F), 2 * F, false);
+        assert_eq!(s.frame_step, Some(F));
+    }
+
+    /// A stamp at or behind the last the source stamped — a broken stamp,
+    /// held a tick past the last decode time — is an access unit between two
+    /// stamps all the same: the step to the next stamp spans it, and the
+    /// frame learned there is one frame, not the step from the broken stamp.
+    #[test]
+    fn a_broken_stamp_counts_toward_the_frame() {
+        const F: u64 = 3_600;
+        let mut s = VideoSegmenter::new(h264_track(), 60.0);
+        for i in 0..3 {
+            s.push(&unit(i == 0, 2), Some(SPARSE_BASE + i * F), 0, i == 0);
+        }
+        // A stamp a frame behind the last, held past it.
+        s.push(&unit(false, 2), Some(SPARSE_BASE + F), 0, false);
+        assert_eq!(queued(&s).last().map(|x| x.0), Some(SPARSE_BASE + 2 * F + 1));
+        s.push(&unit(false, 2), Some(SPARSE_BASE + 4 * F), 0, false);
+        assert_eq!(s.frame_step, Some(F));
+    }
+
+    /// A random-access point stepping back in presentation alone — decoding
+    /// past the source's last decode time, presenting with its newest
+    /// picture — is a seam, and its step from the last stamp spans two
+    /// sources: no frame is learned from it.
+    #[test]
+    fn a_point_stepping_back_in_presentation_alone_teaches_no_frame() {
+        const F: u64 = 3_600;
+        let mut s = VideoSegmenter::new(h264_track(), 60.0);
+        // Every picture presenting two frames after it decodes.
+        for i in 0..10 {
+            s.push(&unit(i == 0, 2), Some(SPARSE_BASE + (i + 2) * F), 2 * F, i == 0);
+        }
+        assert_eq!(s.frame_step, Some(F));
+        // No reorder, two frames on in decode order.
+        let out = s.push(&unit(true, 2), Some(SPARSE_BASE + 11 * F), 0, true);
+        assert!(out.seam.is_some());
+        assert_eq!(s.frame_step, Some(F), "nothing learned across the seam");
+    }
+
+    /// A restart forgets the timeline the source left: the picture's
+    /// position is the restarted picture's — on a picture that is no
+    /// random-access point presenting only a second behind the newest,
+    /// decoding three behind the last, or on a random-access point exactly
+    /// three seconds behind in both, which the newest stamps would keep —
+    /// and a seam on the restarted timeline is judged against its own stamps
+    /// and pictures, not the old timeline's still within reach of it.
+    #[test]
+    fn a_restart_forgets_the_old_timeline() {
+        const F: u64 = 3_600;
+        for (offset, on_a_point) in [(2 * 90_000, false), (0, true)] {
+            let case = format!("offset {offset}, on a point {on_a_point}");
+            let mut s = VideoSegmenter::new(h264_track(), 60.0);
+            for i in 0..10 {
+                s.push(&unit(i == 0, 2), Some(SPARSE_BASE + i * F), 0, i == 0);
+            }
+            let at = SPARSE_BASE + 9 * F - REORDER_SLACK_90K + offset;
+            let out = s.push(&unit(on_a_point, 2), Some(at), offset, on_a_point);
+            assert!(out.restart.is_some() && out.completed_video.is_some(), "{case}");
+            assert_eq!(s.newest_pts_90k(), Some(at), "{case}");
+            if !on_a_point {
+                // Its random-access point opens the next segment.
+                let out = s.push(&unit(true, 2), Some(at + F), offset, true);
+                assert!(out.new_segment_started && out.seam.is_none(), "{case}");
+            }
+            assert!(s.open_segment_after_gap(), "{case}: after the gap");
+            for i in if on_a_point { 1..6 } else { 2..6 } {
+                s.push(&unit(false, 2), Some(at + i * F), offset, false);
+            }
+            // A splice stepping back two frames on the restarted timeline.
+            let out = s.push(&unit(true, 2), Some(at + 3 * F), offset, true);
+            let seam = out.seam.map(|x| (x.step_90k, x.resolved));
+            assert_eq!(seam, Some((2 * F, SeamResolved::Trimmed { pictures: 3 })), "{case}");
+        }
     }
 
     /// Audio is shed only when it has run past the longest a capped video

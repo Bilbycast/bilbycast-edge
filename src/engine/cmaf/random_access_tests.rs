@@ -473,6 +473,38 @@ impl Direct {
     fn segment_open(&self) -> bool {
         self.state.video_seg.as_ref().is_some_and(|s| s.open_segment_base_dts_90k().is_some())
     }
+
+    /// An H.264 access unit presenting at `pts` straight into the video
+    /// segmenter, past the output's timeline, which takes a step back of
+    /// seconds as a jump and carries the timeline on across it: a restart
+    /// reaches the segmenter only past it.
+    async fn pushed(&mut self, nalus: Vec<Vec<u8>>, is_keyframe: bool, pts: u64) {
+        let arrived = self.epoch + self.clock;
+        self.state.intake_wait = std::time::Instant::now().saturating_duration_since(arrived);
+        let base = self.base_url.clone();
+        push_video_sample(
+            &mut self.state,
+            VideoCodec::H264,
+            nalus,
+            Some(pts),
+            0,
+            is_keyframe,
+            &self.config,
+            &base,
+            &format!("{base}/init.mp4"),
+            "init.mp4",
+            &format!("{base}/manifest.m3u8"),
+            &format!("{base}/manifest.mpd"),
+            true,
+            false,
+            &self.stats,
+            &self.events,
+            self.flow,
+            0,
+        )
+        .await;
+        self.clock += TICK;
+    }
 }
 
 /// Ten seconds of access units at 25 fps: the threshold for one-second
@@ -865,6 +897,75 @@ async fn a_switch_to_a_source_with_no_random_access_point_closes_the_held_segmen
                 BASE + gap_end * 3_600,
                 "the new source's random-access point"
             );
+            assert_eq!(segs[1].first_flags, 0x0200_0000);
+        }
+    }
+}
+
+/// A restart the video segmenter meets — a stamp a minute behind the last
+/// decode time, on a picture that is no random-access point — closes the
+/// segment open where its pictures end, and the output publishes it then,
+/// listed at its second with no row open after it: a low-latency output
+/// finishes its PUT, the tail its parts left included. The source's video
+/// is dropped until a random-access point, which opens the next segment
+/// after the gap, behind an `#EXT-X-DISCONTINUITY`. The restarted picture
+/// used to go into the open segment behind the last, and the segment,
+/// closed at the restarted timeline's random-access point, was listed 0 s
+/// long, the next stepping back with no tag; a low-latency output finished
+/// a PUT with no segment opening only at the cap.
+#[tokio::test]
+async fn a_restart_is_published_where_it_ends_and_the_next_segment_follows_a_gap() {
+    const BACK: u64 = BASE - 60 * 90_000;
+    for low_latency in [false, true] {
+        let flow = if low_latency { "edge212-restart-ll" } else { "edge212-restart" };
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        out.config.low_latency = low_latency;
+        out.config.chunk_duration_ms = 500;
+        out.state.audio_muxing = Some(false);
+        out.idr(cap_idr()).await;
+        out.run(24, |_| p()).await;
+        out.pushed(p(), false, BACK).await;
+        assert!(!out.segment_open(), "low latency {low_latency}: closed at the restart");
+        let (listed, parts) = rows(playlists(&out.origin).last().unwrap());
+        let closed = ("seg-00000.m4s".to_string(), 1.0, false);
+        assert_eq!(listed, std::slice::from_ref(&closed), "low latency {low_latency}");
+        assert!(parts.is_empty(), "low latency {low_latency}: no row open after it");
+        for i in 1..5 {
+            out.pushed(p(), false, BACK + i * 3_600).await;
+        }
+        assert!(!out.segment_open(), "low latency {low_latency}: dropped to a random-access point");
+        out.pushed(cap_idr(), true, BACK + 5 * 3_600).await;
+        for i in 6..30 {
+            out.pushed(p(), false, BACK + i * 3_600).await;
+        }
+        out.pushed(cap_idr(), true, BACK + 30 * 3_600).await;
+
+        let (listed, _) = rows(playlists(&out.origin).last().unwrap());
+        assert_eq!(
+            listed,
+            [closed, ("seg-00001.m4s".to_string(), 1.0, true)],
+            "low latency {low_latency}",
+        );
+        if low_latency {
+            let samples = |name: &str| {
+                out.origin
+                    .puts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(path, _)| path.ends_with(name))
+                    .map(|(_, body)| ll_samples(body))
+                    .unwrap()
+            };
+            let first = samples("/seg-00000.m4s");
+            assert_eq!(first.len(), 25, "every picture, the tail included");
+            assert!(first.iter().all(|s| s.0 == 3_600), "{first:?}");
+            assert_eq!(samples("/seg-00001.m4s")[0], (3_600, true), "it opens on the point");
+        } else {
+            let segs = published(&out.origin);
+            assert_eq!((segs[0].base_dts, segs[0].samples.len()), (BASE, 25));
+            assert_eq!(duration(&segs[0]), 25 * 3_600);
+            assert_eq!(segs[1].base_dts, BACK + 5 * 3_600, "the restarted timeline's point");
             assert_eq!(segs[1].first_flags, 0x0200_0000);
         }
     }

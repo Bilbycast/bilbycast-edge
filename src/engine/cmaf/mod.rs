@@ -78,8 +78,8 @@ use manifest::{
 };
 use param_sets::ParamSetCollector;
 use segmenter::{
-    AudioSegmenter, CompletedSegment, MAX_COMPOSITION_OFFSET_90K, PushOutcome, Seam,
-    SeamResolved, SegmentKind, Trim, VideoSegmenter, WaitEnd, Waited,
+    AudioSegmenter, CompletedSegment, Gap, MAX_COMPOSITION_OFFSET_90K, PushOutcome, Restart,
+    Seam, SeamResolved, SegmentKind, Trim, VideoSegmenter, WaitEnd, Waited,
 };
 use upload::{ChunkedPutHandle, chunked_put, http_put, http_put_within};
 
@@ -954,6 +954,10 @@ struct CmafState {
     /// logged.
     capped_segments: u64,
     cap_logged: Option<std::time::Instant>,
+    /// Restarts the video segmenter met (`segmenter::Restart`), and when the
+    /// last was logged.
+    restarts: u64,
+    restart_logged: Option<std::time::Instant>,
     /// An MPEG-2 video source with no `video_encode` has been reported.
     mpeg2_warned: bool,
     /// A decodable non-AAC audio source with no `audio_encode` has been
@@ -1469,7 +1473,7 @@ struct LlSegment {
     /// time it closes. See `CompletedSegment::generation`.
     generation: u32,
     first_of_generation: bool,
-    /// The segment opened after a gap the open-segment cap left
+    /// The segment opened after a gap the open-segment cap or a restart left
     /// (`CompletedSegment::after_gap`), read off the segmenter at open as
     /// `first_of_generation` is.
     after_gap: bool,
@@ -1528,6 +1532,8 @@ impl CmafState {
             seam_logged: None,
             capped_segments: 0,
             cap_logged: None,
+            restarts: 0,
+            restart_logged: None,
             mpeg2_warned: false,
             audio_needs_encode_warned: false,
             intake_wait: std::time::Duration::ZERO,
@@ -1633,6 +1639,29 @@ impl CmafState {
              until its next random-access point, which opens the next segment after the gap",
             segmenter::OPEN_SEGMENT_CAP_90K / 90_000,
             segmenter::OPEN_SEGMENT_CAP_BYTES >> 20,
+        );
+    }
+
+    /// Log a restart the video segmenter met — the first, then at most one a
+    /// minute with the running count, as [`Self::log_seam`] logs a seam. A
+    /// restart is a stamp three seconds or more behind the last decode time:
+    /// the source restarting below its old timeline (`VideoSegmenter::push`).
+    fn log_restart(&mut self, restart: &Restart, closed: bool, output_id: &str) {
+        self.restarts += 1;
+        if self.restart_logged.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        self.restart_logged = Some(std::time::Instant::now());
+        tracing::info!(
+            output_id,
+            step_ms = restart.step_90k as f64 / 90.0,
+            dts = restart.dts_90k,
+            last_dts = restart.last_dts_90k,
+            closed,
+            restarts = self.restarts,
+            "CMAF output: the source's video restarted below its old timeline; the open segment, \
+             if any, was closed where its pictures end, and the next segment opens on a \
+             random-access point of the new timeline, after a gap"
         );
     }
 
@@ -2956,6 +2985,9 @@ async fn push_video_sample(
     if let Some(seam) = outcome.seam {
         state.log_seam(&seam, &config.id);
     }
+    if let Some(restart) = outcome.restart {
+        state.log_restart(&restart, outcome.completed_video.is_some(), &config.id);
+    }
     if outcome.closed_at_cap()
         && let Some(segment) = outcome.completed_video.as_ref()
     {
@@ -2964,9 +2996,9 @@ async fn push_video_sample(
     // A segment with nothing before it to carry the audio buffered has
     // opened: the output's first, whose audio from before its first
     // random-access point would go into its fragment ahead of its first
-    // picture, or the one the cap left a gap ahead of, the audio buffered
-    // meanwhile the dropped stretch's — up to the shed bound either way.
-    // The audio starts with the picture ([`AudioFloor`]).
+    // picture, or one a gap — the cap's, or a restart's — left ahead of, the
+    // audio buffered meanwhile the dropped stretch's — up to the shed bound
+    // either way. The audio starts with the picture ([`AudioFloor`]).
     if outcome.new_segment_started
         && let Some(vs) = state.video_seg.as_ref()
         && (vs.open_segment_after_gap() || vs.closed_segment_end_dts_90k().is_none())
@@ -2983,7 +3015,7 @@ async fn push_video_sample(
                     config.id,
                     removed_90k / 90,
                     if gap {
-                        "the first picture after the open-segment cap's gap"
+                        "the first picture after a gap (the open-segment cap's, or a restart's)"
                     } else {
                         "the output's first picture"
                     },
@@ -2992,9 +3024,15 @@ async fn push_video_sample(
         }
     }
     match outcome.waited {
-        Some(Waited { access_units, after_cap: true, .. }) => tracing::info!(
+        Some(Waited { access_units, gap: Some(Gap::Cap), .. }) => tracing::info!(
             "CMAF output '{}': a random-access point arrived after the open-segment cap closed \
              the last segment; {access_units} access units before it were dropped, and the \
+             segment it opens follows a gap",
+            config.id,
+        ),
+        Some(Waited { access_units, gap: Some(Gap::Restart), .. }) => tracing::info!(
+            "CMAF output '{}': a random-access point arrived after the source's video restarted \
+             below its old timeline; {access_units} access units before it were dropped, and the \
              segment it opens follows a gap",
             config.id,
         ),
@@ -3244,8 +3282,9 @@ async fn push_video_sample(
             // the first row of a new generation: different parameter sets
             // are a break in the decode chain, and a player that carries its
             // decoder across one gets garbage.
-            // And the first after a gap the open-segment cap left: video
-            // was dropped up to the random-access point it opens on, so its
+            // And the first after a gap the open-segment cap or a restart
+            // left: video was dropped up to the random-access point it opens
+            // on, or the source's timeline started again below it, so its
             // media does not follow on from the row before it.
             discontinuity: discontinuity
                 || restored_join
@@ -4652,9 +4691,11 @@ async fn handle_ll_cmaf(
     // alone, as this was, an LL output listed the open segment's parts for
     // as long as a source sent no random-access point — one every chunk,
     // every one on every playlist — until the origin's object limit or the
-    // PUT's deadline cut it, and published nothing from then on.
+    // PUT's deadline cut it, and published nothing from then on. So too one
+    // a restart closed on a picture that is no random-access point
+    // (`PushOutcome::restart`): any segment that closes is finalised.
     let mut closed_row = false;
-    if outcome.new_segment_started || outcome.closed_at_cap() {
+    if outcome.new_segment_started || outcome.completed_video.is_some() {
         // Close previous LL segment if any.
         if let Some(mut ll) = state.ll_current.take() {
             let uri = ll.uri.clone();

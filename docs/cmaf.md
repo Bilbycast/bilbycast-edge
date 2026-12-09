@@ -2153,10 +2153,10 @@ dash.js 4.x. Edge cases:
 - **Segment times assume the target length.** The `$Number$` template with a
   fixed `duration` puts segment `n` at `n ×` the target, so a segment longer
   than the target (a long GOP, one the [open-segment
-  cap](#a-segment-no-random-access-point-closes) closes) and the gap the cap
-  leaves before the next put the template's times off the media. The gap
-  gets no signal here — HLS has its `#EXT-X-DISCONTINUITY` — for the reason
-  above: one `Period`. `startWithSAP="1"` stays true, since every segment
+  cap](#a-segment-no-random-access-point-closes) closes) and the gap the cap,
+  or a [restart](#decode-order), leaves before the next put the template's
+  times off the media. The gap gets no signal here — HLS has its
+  `#EXT-X-DISCONTINUITY` — for the reason above: one `Period`. `startWithSAP="1"` stays true, since every segment
   still starts on a sync sample.
 
 ## HEVC `hvc1` vs `hev1`
@@ -2409,13 +2409,54 @@ time (`CompletedSegment::base_pts_90k`), which they share where the decode
 time does not. A picture whose
 PES carried no timestamp is placed one frame after the last decode time,
 presenting as it decodes (it used to be pushed at 0, a sample stepping back to
-the epoch); the frame is learned only from two consecutive stamped decode
-times 5–200 ms apart, never from a picture placed or held, and is 3003 ticks
-until one has been seen. A step back of less than three seconds (the offset
-cap plus a second), behind the last decode time or the newest presentation
-time (for a random-access point, the newest decode and presentation times
-the source stamped itself), is one of two things; three seconds or more
-behind the last decode time is a restart and is followed.
+the epoch). The frame is learned from the source's own stamps: the span
+between two stamped decode times over the pictures between them, 5–200 ms a
+picture, never from a picture placed or held. It is 3003 ticks until one has
+been seen, and forgotten where a stream discontinuity's wait ends and at a
+restart (below). A placement stands only until the source's next stamp, which
+places every picture placed since the last picture queued with a timestamp
+again, evenly between the two — where that spacing is 5–200 ms (a gap is left
+where it is) and that picture is still queued. So a source stamping one
+picture in a few — every third at 50 fps, every second at 59.94, or only its
+random-access points — is published on its own frames, on the plain path to
+the tick. On the low-latency path a part takes no placed picture, nor the one
+before it, until the frame is known, and the picture's position for the audio
+track does not move with one until then. The frame used to be learned only
+from two consecutive stamps, which such a source never sends: its pictures
+were placed 3003 ticks apart, ahead of a faster source's own frames, each
+stamp was held a tick past them (a 1-tick sample at every stamp), and the
+drift grew a GOP at a time — at 60 fps with 4 s GOPs past three seconds at the
+first, taken for a restart; behind a slower source's frames the picture
+before each stamp ran on to it. What remains: a picture already published as
+a low-latency part stays where it went, so where a source's frame rate
+changes under it with no stream discontinuity, its stamps may be held a tick
+past such pictures until a span or two has passed.
+
+A step back of three seconds (the offset cap plus a second) or more behind
+the last decode time is **a restart**: the source restarting below its old
+timeline. The open segment closes where its own pictures end, its last
+running a frame (on the low-latency path the tail its parts left, the PUT
+finished and the row listed), and the old timeline is forgotten. A restart
+on a random-access point opens the next segment there, its leading pictures
+dropped; on any other picture the source's video is dropped until one, as
+after the [open-segment cap](#a-segment-no-random-access-point-closes), and
+so too in a wait that was dropping what came (the segment it held open
+closes the same way). Either way the segment after a restart follows a gap and its
+row carries `#EXT-X-DISCONTINUITY`, and an Info log names the restart — the
+first, then at most one a minute with the running count. A restart before
+any segment has opened closes nothing and leaves no gap. The restarted
+picture used to go into the open segment behind the last, whose sample ran
+0 ticks, and the segment, closed at a random-access point of the new
+timeline, behind its start, was listed 0 s long — as was one a wait held
+open, cut where the restarted source's random-access point ended the wait;
+the next segment's `tfdt` stepped back over media already published, with
+nothing in the playlist to say so. The output's timeline takes a video step
+back of more than its own 1 s window as a jump and carries on across it, so
+a restart reaches the segmenter only past it.
+
+A step back of less than three seconds, behind the last decode time or the
+newest presentation time (for a random-access point, the newest decode and
+presentation times the source stamped itself), is one of two things:
 
 - **At a random-access point it is a seam** (edge#212): an input switch to a
   source whose video lead is shorter, or a splice or loop stepping back,
@@ -2452,13 +2493,14 @@ behind the last decode time is a restart and is followed.
   where it ends). Each logs at Info what it did — the first, then at most
   one a minute with the running count. The step is judged against the
   decode and presentation times the source stamped itself, not against
-  pictures placed without a timestamp: on a source stamping one picture in
-  a few, at 50 or 60 fps, those are placed 3003 ticks apart until a frame
-  is learned (two consecutive stamps), ahead of the source's own frames,
-  and its next random-access point lands behind them with no other source
-  in sight. Judged against them, every such point would be a seam dropping
-  the source's own pictures, up to 40 % of them, and on the low-latency
-  path every other GOP whole.
+  pictures placed without a timestamp: those can run ahead of the source's
+  own frames — a nominal 3003 ticks apart before a frame is known, or by a
+  learned frame the source has since left, once published as a low-latency
+  part where no stamp can place them again — and its next random-access
+  point lands behind them with no other source in sight. Judged against
+  them, every such point would be a seam dropping the source's own
+  pictures, up to 40 % of them, and on the low-latency path every other GOP
+  whole.
 - **On any other picture it is a broken stamp**, held one tick past the last
   decode time so no sample ends before it starts. So is a random-access
   point stepping back behind pictures placed without a timestamp alone, as
