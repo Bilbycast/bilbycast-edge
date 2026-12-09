@@ -749,6 +749,51 @@ fn a_fragment_taken_before_the_partner_leaves_its_audio_unpublished() {
     assert_decodes(&asc, &bodies, 2, 1_024);
 }
 
+/// edge#212 item 2, review round 2: a second switch before the first
+/// re-anchor's overlap partner is out. The second re-anchor runs that
+/// partner and the second source's frame out of the encoder, and they trim
+/// the old run-out in; neither ends the wait for the second partner nor
+/// settles the switch, so a fragment taken before it still stops short of
+/// where it lands, and it trims the second source out and the third source
+/// plays from its first frame, whole. The first partner ended both: the
+/// second partner, unwaited-for and with the switch settled, was dropped
+/// as an overlap, and the third source joined once past the second's
+/// frame, on a frame without its partner.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_second_switch_within_a_partners_wait_lands_its_own_partner() {
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(60);
+    let (mut state, _) = reencoded_switch(&cfg, &a);
+    let head2 = a[59].0 + FRAME_90K - 27_000;
+    assert!(!reencode(&mut state, &cfg, head2).is_empty(), "the run-out");
+    arm_audio_switch(&mut state, &cfg.id);
+    let head3 = head2 - 9_000;
+    assert_eq!(reencode(&mut state, &cfg, head3), [head2 - FRAME_90K, head2], "the first partner, run out");
+    assert!(state.audio_switch.is_some(), "still armed for the second partner");
+    assert!(state.audio_reencoder.as_ref().unwrap().partner_pending_from().is_some());
+
+    // A segment closes before the second partner comes.
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+    let published_end = published.last().map(|t| t.0 + t.1).unwrap();
+    assert!(published_end <= ts_of(head3 - FRAME_90K), "the audio from the partner on left unpublished");
+
+    assert_eq!(reencode(&mut state, &cfg, head3 + FRAME_90K), [head3 - FRAME_90K], "the second partner");
+    assert!(state.audio_switch.is_none(), "landed");
+    for k in 2..20 {
+        reencode(&mut state, &cfg, head3 + k * FRAME_90K);
+    }
+    let counts = state.audio_switch_counts;
+    assert_eq!((counts.dropped_90k, counts.overlap_dropped_90k), (0, 0), "{counts:?}");
+    let asc = state.audio_seg.as_ref().unwrap().track.aac_asc().unwrap().to_vec();
+    let track: Vec<_> = published.into_iter().chain(buffered(&mut state)).collect();
+    assert_contiguous(&track);
+    assert_partnered(&track, head3);
+    assert_eq!(track.last().map(|t| t.0), Some(ts_of(head3 + 17 * FRAME_90K)), "the third source to its end");
+    let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
+    assert_decodes(&asc, &bodies, 2, 1_024);
+}
+
 /// A segment closed just before the switch, or between it and the new
 /// audio's first frame, has published part of the old audio: the
 /// re-encoder re-anchors where the new audio's overlap partner lands at or
@@ -787,9 +832,10 @@ fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
         for k in 0..30 {
             reencode(&mut state, &cfg, head + k * FRAME_90K);
         }
-        // The first frame whose partner, a frame and the slack before it,
-        // lands at or past the published end.
-        let lead = FRAME_90K + crate::engine::audio_encode::SOURCE_PTS_SLACK_TICKS;
+        // The first frame whose partner, a frame before it (and the stamps'
+        // rounding), lands at or past the published end.
+        let lead = state.audio_reencoder.as_ref().unwrap().partner_lead_90k();
+        assert!((FRAME_90K..FRAME_90K + 3).contains(&lead), "{lead}");
         let joined = (end_90k + lead - head).div_ceil(FRAME_90K);
         assert!(joined > 0, "the head behind the published end");
         let skipped = state.audio_reencoder.as_ref().unwrap().skipped_90k;

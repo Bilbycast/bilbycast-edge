@@ -1460,6 +1460,41 @@ impl AudioEncoder {
         }
     }
 
+    /// How far before the PTS it re-anchors on ([`Self::reanchor_pts`]) the
+    /// first frame the encoder then hands out is stamped (90 kHz): the frame
+    /// whose window overlaps the first one carrying the new content, its
+    /// overlap partner. The anchor takes the codec's delay and its
+    /// resampler's off the stamps, and the re-anchor drops the frames of
+    /// zeros but the last: so one frame, the codec delay's remainder past
+    /// whole frames and the resampler's delay — for fdk AAC-LC (a 2048-sample
+    /// delay) one frame, for HE-AAC (5058, v2 7106) 2048 + 962 samples. An
+    /// encoder rebuilt behind another's run-out puts the same frame no
+    /// further back (`encode::Splice`). Worked out as the stamps are. `None`
+    /// for the ffmpeg subprocess backend, whose stamps are not on the media
+    /// timeline.
+    pub fn anchor_lead_90k(&self) -> Option<u64> {
+        let (frame, delay, resampled, rate): (u64, u64, u64, u64) = match &self.backend {
+            EncoderBackend::Ffmpeg { .. } => return None,
+            #[cfg(feature = "fdk-aac")]
+            EncoderBackend::InProcess { encoder, resampler, .. } => (
+                u64::from(encoder.frame_size()),
+                u64::from(encoder.codec_delay_samples()),
+                resampler.as_ref().map_or(0, |r| r.delay() as u64),
+                u64::from(self.params.target_sample_rate.max(1)),
+            ),
+            #[cfg(feature = "media-codecs")]
+            EncoderBackend::InProcessLibav { encoder, resampler, .. } => (
+                encoder.frame_size() as u64,
+                encoder.initial_padding() as u64,
+                resampler.as_ref().map_or(0, |r| r.delay() as u64),
+                u64::from(encoder.sample_rate().max(1)),
+            ),
+        };
+        // `submit_planar`'s anchor, less the frames `reanchor_pts` skips.
+        let skipped = (delay / frame.max(1)).saturating_sub(1) * frame;
+        Some((delay + resampled) * 90_000 / rate + self.upstream_delay_90k - skipped * 90_000 / rate)
+    }
+
     /// [`Self::reanchor_pts`] for an encoder fed through `stage`
     /// ([`Self::submit_through`]): what the stage's resampler still holds of
     /// the old timeline — its queue and its delay line, up to ~8 ms — goes

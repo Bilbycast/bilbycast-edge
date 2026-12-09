@@ -582,29 +582,40 @@ the rule, and the new source's audio wins over the old one's tail:
   an overlap of under a frame, as any frame after a fragment can make. No
   player reads either as a discontinuity. So a switch just after a segment
   closed loses the part of the new source's head that overlaps the
-  published audio, no more.
+  published audio, no more. Nothing holds the old source's tail back for
+  the new audio before its first frame has come, so a segment the new
+  source's video closes in that time — at a random-access point demuxed
+  ahead of its first audio, whose boundary can lie past the whole tail — has
+  the same effect.
 - **`audio_encode`.** The re-encoder is told of the switch
   (`AudioReencoder::note_switch`) and re-anchors on new audio behind its
   input instead of holding it back
   (`audio_encode::EncoderInputClock::place_after_switch`; the RTMP and
   WebRTC outputs and the TS replacer place as before). The encoder runs out
   what it holds of the old timeline first — stamped past the old tail —
-  then emits the new audio's overlap partner one frame before it and the new
-  audio at its own stamps; the trim above then removes the run-out from the
+  then emits the new audio's overlap partner, the frame before it, and the
+  new audio at its own stamps; the trim above then removes the run-out from the
   partner on, so the new source's first frame decodes whole at its own time.
   A source within the 22 ms slack is still placed at the input, contiguous.
-  It re-anchors only as far back as that trim reaches — the partner (a frame,
-  and up to the slack, before the new audio) no more than a second behind
-  where the audio was at the switch, and not before the end of what has been
-  published, as the arm and each fragment since tell it. New audio further
-  back is held back as it always was, and the first frame within reach
-  re-anchors: a partner landing outside the trim would be dropped and the
-  new source's first frame would decode garbled, where held back it decodes
-  whole. The re-encoder is told of the switch only when the rule arms (with
-  audio buffered) and settles with it. Between the re-anchor and the
-  partner — which comes a source frame or two later, the encoder's delay — a
-  fragment closing stops short of the frame the partner lands in, which the
-  next fragment carries, so the trim can still cut there.
+  It re-anchors only as far back as that trim reaches — the partner no more
+  than a second behind where the audio was at the switch, and not before the
+  end of what has been published, as the arm and each fragment since tell
+  it. The partner is taken where the encoder stamps it
+  (`AudioEncoder::anchor_lead_90k`): one frame, the codec delay's remainder
+  past whole frames and the resampler's delay before the new audio — for
+  AAC-LC one frame, for HE-AAC 2048 + 962 samples, which a fixed frame and
+  slack would not cover at 32 kHz, or at 44.1 kHz from a 48 kHz source. New
+  audio further back is held back as it always was, and the first frame
+  within reach re-anchors: a partner landing outside the trim would be
+  dropped and the new source's first frame would decode garbled, where held
+  back it decodes whole. The re-encoder is told of the switch only when the
+  rule arms (with audio buffered) and settles with it. Between the re-anchor
+  and the partner — which comes a source frame or more later, the encoder's
+  delay (two to five for HE-AAC) — a fragment closing stops short of the
+  frame the partner lands in, which the next fragment carries, so the trim
+  can still cut there. A second switch before that partner is out waits for its own:
+  the first partner, run out of the encoder by the second re-anchor, trims
+  in, but neither ends that wait nor settles the switch.
   A switch that also changes the source rate rebuilds the encoder (`encode::Splice`),
   and that junction gives way the same way: the retired encoder's run-out
   goes out whole and the new encoder's partner at its own stamp, where the

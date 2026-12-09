@@ -429,9 +429,9 @@ impl AudioReencoder {
     /// missing and the rest was submitted at the input position, up to the
     /// slack off its own time. Re-anchored behind, the encoder runs the old
     /// timeline out past the old tail and the new audio follows at its own
-    /// stamps, its first frame's overlap partner one frame before it; the
-    /// segmenter then trims the run-out from the partner on
-    /// (`buffer_audio_frames`).
+    /// stamps, its first frame's overlap partner the frame before it
+    /// ([`Self::partner_lead_90k`]); the segmenter then trims the run-out
+    /// from the partner on (`buffer_audio_frames`).
     ///
     /// Only as far back as that trim reaches (`switch_reach`): within the
     /// second the segmenter trims in, and not into audio already published
@@ -468,18 +468,28 @@ impl AudioReencoder {
     /// overlap partner has been handed back: the earliest stamp it can carry
     /// (90 kHz, 33 bits). The run-out the re-anchor handed back runs the old
     /// timeline on past the partner, and the segmenter trims it when the
-    /// partner arrives — one source frame later or two, the encoder's delay
-    /// line, in another call. A fragment taken in between must leave the
-    /// audio from here unpublished, or the trim is refused and the partner
-    /// dropped (`take_fragment_audio`).
+    /// partner arrives — a source frame or more later (two to five for
+    /// HE-AAC), the encoder's delay line, in another call. A fragment taken
+    /// in between must leave the audio from here unpublished, or the trim is
+    /// refused and the partner dropped (`take_fragment_audio`).
     pub(crate) fn partner_pending_from(&self) -> Option<u64> {
         self.partner_wait.map(|(from, _)| from)
     }
 
-    /// How far before the new audio's first frame its overlap partner can be
-    /// stamped (90 kHz): one frame of what the encoder emits, and up to the
-    /// slack more for the delay a rate stage takes off the stamps.
-    fn partner_lead_90k(&self) -> u64 {
+    /// How far before the new audio's first frame its overlap partner is
+    /// stamped (90 kHz): where the encoder puts the first frame after a
+    /// re-anchor (`AudioEncoder::anchor_lead_90k` — one frame, the codec
+    /// delay's remainder past whole frames and the resampler's delay), and
+    /// the stamps' rounding. It was taken as a frame and the slack, which is
+    /// AAC-LC's: HE-AAC's 962-sample remainder put the partner before it at
+    /// 44.1 kHz from a 48 kHz source, 32 kHz and 24 kHz, and a fragment
+    /// held short of it, or a re-anchor reaching to it, still let the
+    /// partner be published or land outside the trim. Without an anchored
+    /// timeline (the ffmpeg subprocess backend) a frame and the slack.
+    pub(super) fn partner_lead_90k(&self) -> u64 {
+        if let Some(lead) = self.encoder.as_ref().and_then(AudioEncoder::anchor_lead_90k) {
+            return lead + SPLICE_ROUNDING_90K;
+        }
         let rate = self
             .encoder
             .as_ref()
@@ -532,8 +542,13 @@ impl AudioReencoder {
     /// zero-duration sample, and a fragment presented late. Just after an
     /// input switch it is re-anchored on instead, as far back as the
     /// segmenter can trim ([`Self::note_switch`]).
+    ///
+    /// Everything it puts in `out` it notes as handed out
+    /// ([`Self::handed_out`]) — `out` as given included, which the caller
+    /// takes from `retired` — so the caller notes only what it adds after.
     fn place_source(&mut self, pts: u64, out: &mut Vec<(Vec<u8>, u64)>) -> Placement {
         let fill_gaps = self.silence.is_some();
+        let mut wait_from = None;
         let placement = match self.switch {
             Some(arm) => {
                 let reach = self.switch_reach(arm);
@@ -547,8 +562,7 @@ impl AudioReencoder {
                     // trim there: past the reach (the encoder's own cap, 4 s
                     // behind) it drops it as an overlap whatever is held.
                     if self.input.position().is_some_and(|at| at - pts <= reach) {
-                        let from = pts.wrapping_sub(self.partner_lead_90k()) & ((1 << 33) - 1);
-                        self.partner_wait = Some((from, false));
+                        wait_from = Some(pts.wrapping_sub(self.partner_lead_90k()) & ((1 << 33) - 1));
                     }
                     // Behind the run-out of an encoder just rebuilt for the
                     // new source's rate: the new audio wins at that junction
@@ -594,6 +608,19 @@ impl AudioReencoder {
                 }
             }
             Placement::Submit { reanchor: false } | Placement::Skip => {}
+        }
+        // A re-anchor at a switch waits for its own partner. What the
+        // encoder ran out of the old timeline goes out now, ahead of it, and
+        // is noted before the wait is: a step back in that run-out is an
+        // earlier re-anchor's partner — a second switch within a partner's
+        // wait — and noted after, it ended this wait for a partner still to
+        // come, which then had nothing holding a fragment short of it.
+        if wait_from.is_some() {
+            self.collect_encoded(out);
+        }
+        self.handed_out(out);
+        if let Some(from) = wait_from {
+            self.partner_wait = Some((from, false));
         }
         placement
     }
@@ -809,9 +836,11 @@ impl AudioReencoder {
     fn submit_real(&mut self, planar: &[Vec<f32>], pts: u64) -> Result<Vec<(Vec<u8>, u64)>> {
         let mut out = std::mem::take(&mut self.retired);
         let n = planar.first().map_or(0, |c| c.len() as u64);
-        if self.place_source(pts, &mut out) == Placement::Skip {
+        let placement = self.place_source(pts, &mut out);
+        // Noted as handed out by `place_source`.
+        let noted = out.len();
+        if placement == Placement::Skip {
             self.skipped_90k += n * 90_000 / u64::from(self.input.rate().max(1));
-            self.handed_out(&out);
             return Ok(out);
         }
         let planar: std::borrow::Cow<'_, [Vec<f32>]> = match self.layout.as_mut() {
@@ -833,7 +862,7 @@ impl AudioReencoder {
             self.input.refused();
         }
         self.collect_encoded(&mut out);
-        self.handed_out(&out);
+        self.handed_out(&out[noted..]);
         Ok(out)
     }
 
@@ -1917,9 +1946,9 @@ mod reencoder_tests {
             assert_eq!(*pts, last + (k as u64 + 1) * FRAME, "run-out frame {k} on the old timeline");
         }
         assert_eq!(r.switch, None, "settled by the re-anchor");
-        // Until the partner is out the track keeps its audio from a frame and
-        // the slack before the head unpublished.
-        assert_eq!(r.partner_pending_from(), Some(head - FRAME - SOURCE_PTS_SLACK_TICKS));
+        // Until the partner is out the track keeps its audio from a frame
+        // (and the stamps' rounding) before the head unpublished.
+        assert_eq!(r.partner_pending_from(), Some(head - FRAME - SPLICE_ROUNDING_90K));
         let partner = r.encode_planar(&pcm, head + FRAME, 48_000, 2).unwrap();
         assert_eq!(partner.iter().map(|f| f.1).collect::<Vec<_>>(), [head - FRAME], "the partner");
         assert_eq!(r.partner_pending_from(), None, "the partner out");
@@ -1970,7 +1999,7 @@ mod reencoder_tests {
         const FRAME: u64 = 1_920;
         let pcm = vec![vec![0.1f32; 1024]; 2];
         let input_end = P0 + 120 * FRAME;
-        let lead = FRAME + SOURCE_PTS_SLACK_TICKS;
+        let lead = FRAME + SPLICE_ROUNDING_90K;
         let cancel = CancellationToken::new();
         // A re-encoder a little over 2.5 s in, and the last frame it handed
         // back: what the track has buffered.
@@ -2022,7 +2051,7 @@ mod reencoder_tests {
             k += 1;
         }
         assert!(head + k * FRAME >= end + lead, "frame {k} re-anchored on with its partner before the end");
-        assert_eq!(k, 7);
+        assert_eq!(k, 6);
         assert_eq!(r.switch, None);
         let at = head + k * FRAME;
         let partner = r.encode_planar(&pcm, at + FRAME, 48_000, 2).unwrap();
@@ -2047,6 +2076,136 @@ mod reencoder_tests {
         r.settle_switch();
         assert!(r.encode_planar(&pcm, input_end - 9_000, 48_000, 2).unwrap().is_empty(), "settled: held");
         assert_eq!(r.switch, None);
+        assert_eq!(r.partner_pending_from(), None);
+    }
+
+    /// edge#212 item 2, review round 2: the overlap partner of a re-anchor
+    /// at a switch is waited for, and reached for, where the encoder stamps
+    /// it — one frame, the codec delay's remainder past whole frames and the
+    /// resampler's delay before the new audio. It was taken as a frame and
+    /// the slack, which is AAC-LC's alone: HE-AAC's delay (5058 samples, v2
+    /// 7106) leaves 962 past whole 2048-sample frames, so at 32 kHz the
+    /// partner landed ~700 ticks before the point a fragment was held short
+    /// of — the frame holding it could be published, the trim refused and
+    /// the partner dropped — and a re-anchor reaching to the published end
+    /// put it behind that. For each codec and rate, from a 48 kHz source: the
+    /// wait starts at the partner, within the stamps' rounding, and a
+    /// published end holds back every frame whose partner would land before
+    /// it, and no more.
+    #[test]
+    #[cfg(feature = "fdk-aac")]
+    fn the_partner_is_waited_for_where_the_encoder_stamps_it() {
+        const P0: u64 = 900_000;
+        const FRAME: u64 = 1_920;
+        let pcm = vec![vec![0.1f32; 1024]; 2];
+        let cancel = CancellationToken::new();
+        let input_end = P0 + 94 * FRAME;
+        let head = input_end - 27_000;
+        let cases = [
+            ("aac_lc", 48_000),
+            ("aac_lc", 44_100),
+            ("aac_lc", 32_000),
+            ("he_aac_v1", 48_000),
+            ("he_aac_v1", 44_100),
+            ("he_aac_v1", 32_000),
+            ("he_aac_v1", 24_000),
+            ("he_aac_v2", 48_000),
+            ("he_aac_v2", 32_000),
+        ];
+        for (codec, rate) in cases {
+            // A re-encoder 2 s in, told of a switch: what it last handed back.
+            let switched = |published_end: Option<u64>| {
+                let mut cfg = ae(codec, false);
+                cfg.sample_rate = Some(rate);
+                let mut r = AudioReencoder::new(&cfg, None, &cancel, "o", "f").expect("fdk-aac");
+                let mut last = 0;
+                for k in 0..94u64 {
+                    if let Some(f) = r.encode_planar(&pcm, P0 + k * FRAME, 48_000, 2).unwrap().last() {
+                        last = f.1;
+                    }
+                }
+                assert_eq!(r.input_position(), Some(input_end));
+                r.note_switch(last, published_end);
+                (r, last)
+            };
+            // The source on from the head a frame at a time: which frame was
+            // re-anchored on, where the wait started, and the partner — the
+            // first frame handed back to step back behind the one before.
+            let run = |r: &mut AudioReencoder, mut prev: u64| {
+                let mut reanchored = None;
+                for k in 0..40u64 {
+                    let out = r.encode_planar(&pcm, head + k * FRAME, 48_000, 2).unwrap();
+                    if reanchored.is_none() && r.switch.is_none() {
+                        reanchored = Some((k, r.partner_pending_from().expect("a partner waited for")));
+                    }
+                    for (_, pts) in out {
+                        if pts < prev {
+                            let (k, from) = reanchored.expect("stepped back after the re-anchor");
+                            assert_eq!(r.partner_pending_from(), None, "{codec} {rate}: out");
+                            return (k, from, pts);
+                        }
+                        prev = pts;
+                    }
+                }
+                panic!("{codec} at {rate} Hz: no partner");
+            };
+
+            let (mut r, last) = switched(None);
+            let (k, from, partner) = run(&mut r, last);
+            assert_eq!(k, 0, "{codec} {rate}");
+            assert!(from <= partner, "{codec} at {rate} Hz: the partner at {partner}, the wait from {from}");
+            assert!(partner - from <= SPLICE_ROUNDING_90K, "{codec} at {rate} Hz: {partner} - {from}");
+            assert!(partner + aac_frame_90k(r.target_codec, rate) <= head + 1, "{codec} {rate}: none of the new");
+
+            // Published to three frames past the head.
+            let end = head + 3 * FRAME;
+            let (mut r, last) = switched(Some(end));
+            let (k, _, partner) = run(&mut r, last);
+            assert!(k > 0, "{codec} {rate}");
+            assert_eq!(r.skipped_90k, k * FRAME, "{codec} {rate}: the frames before it held back");
+            assert!(partner >= end, "{codec} at {rate} Hz: the partner at {partner}, published to {end}");
+            assert!(partner - FRAME < end + SPLICE_ROUNDING_90K, "{codec} {rate}: frame {k} could have gone earlier");
+        }
+    }
+
+    /// Two switches within a partner's wait: the second re-anchor runs the
+    /// first's partner out of the encoder, which steps back behind the old
+    /// run-out. Taken for the second's partner, it ended the second's wait
+    /// — nothing then held a fragment short of where the second partner
+    /// lands. The wait is the latest re-anchor's, ended by its own partner.
+    #[test]
+    #[cfg(feature = "fdk-aac")]
+    fn a_second_switch_within_a_partners_wait_waits_for_its_own() {
+        const P0: u64 = 900_000;
+        const FRAME: u64 = 1_920;
+        let pcm = vec![vec![0.1f32; 1024]; 2];
+        let cancel = CancellationToken::new();
+        let mut r = AudioReencoder::new(&ae("aac_lc", false), None, &cancel, "o", "f").expect("fdk-aac");
+        let mut last = 0;
+        for k in 0..47u64 {
+            if let Some(f) = r.encode_planar(&pcm, P0 + k * FRAME, 48_000, 2).unwrap().last() {
+                last = f.1;
+            }
+        }
+        let input_end = P0 + 47 * FRAME;
+        r.note_switch(last, None);
+        let head2 = input_end - 27_000;
+        let run_out = r.encode_planar(&pcm, head2, 48_000, 2).unwrap();
+        let end = run_out.last().expect("the run-out").1;
+        assert_eq!(r.partner_pending_from(), Some(head2 - FRAME - SPLICE_ROUNDING_90K));
+
+        // The second switch before the first's partner is out.
+        r.note_switch(end, None);
+        let head3 = head2 - 9_000;
+        let out = r.encode_planar(&pcm, head3, 48_000, 2).unwrap();
+        assert_eq!(
+            out.iter().map(|f| f.1).collect::<Vec<_>>(),
+            [head2 - FRAME, head2],
+            "the first re-anchor's partner and frame, run out"
+        );
+        assert_eq!(r.partner_pending_from(), Some(head3 - FRAME - SPLICE_ROUNDING_90K), "waiting for its own");
+        let partner = r.encode_planar(&pcm, head3 + FRAME, 48_000, 2).unwrap();
+        assert_eq!(partner.iter().map(|f| f.1).collect::<Vec<_>>(), [head3 - FRAME], "the partner");
         assert_eq!(r.partner_pending_from(), None);
     }
 

@@ -3014,6 +3014,9 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             remedy,
         );
     }
+    // A re-encoder's re-anchor at a switch whose overlap partner is still to
+    // come: the batch handed back is all out by now.
+    let partner_pending = state.audio_reencoder.as_ref().is_some_and(|r| r.partner_pending_from().is_some());
     let Some(seg) = state.audio_seg.as_mut() else {
         return;
     };
@@ -3076,7 +3079,9 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             shed_90k += dropped.duration_90k;
         }
         if landed {
-            ended = state.audio_switch.take();
+            if !partner_pending {
+                ended = state.audio_switch.take();
+            }
         } else if state
             .audio_switch
             .is_some_and(|a| timeline::circ(pts, a.at_90k) >= timeline::OWN_WINDOW_90K)
@@ -3090,11 +3095,12 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     // within a batch, nor while a re-encoder's re-anchor at the switch has
     // yet to hand back its overlap partner: the run-out it put out first can
     // be what crosses the second — over silence laid since the switch — and
-    // settled there the partner, behind it, was dropped as an overlap.
-    if forward_past
-        && ended.is_none()
-        && state.audio_reencoder.as_ref().is_none_or(|r| r.partner_pending_from().is_none())
-    {
+    // settled there the partner, behind it, was dropped as an overlap. Nor
+    // does a landing settle it then: what lands is an earlier re-anchor's
+    // partner and audio, run out of the encoder by a second switch's
+    // re-anchor, which still waits for its own partner; settled there, that
+    // partner was dropped as an overlap.
+    if forward_past && ended.is_none() && !partner_pending {
         ended = state.audio_switch.take();
     }
     if let Some(arm) = ended {
