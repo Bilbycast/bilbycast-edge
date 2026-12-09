@@ -35,10 +35,13 @@
 //!    input still shows downstream and in the flow's TR 101 290
 //!    `cc_errors`. The fixer never rewrites a CC: the only bit it ever
 //!    changes in a media packet is the DI on the PCR that takes a pending
-//!    one. (It used to renumber every payload CC after the first switch or
+//!    one, and the only PSI it changes is the version (and CRC) of the
+//!    active input's own PAT / PMT after a switch. (It used to renumber every payload CC after the first switch or
 //!    source PCR jump, for the rest of the flow, which erased every later
 //!    gap — lost packets, legal duplicates, a source's own CC reset —
-//!    edge#214.)
+//!    edge#214.) The active input's own PAT / PMT go out stamped with the
+//!    switch's version, so a switch is one version change downstream, not
+//!    two (see [`TsContinuityFixer::process_packet`], edge#212).
 //!
 //! All packets — video, audio, data — are forwarded immediately after a
 //! switch. There is no keyframe gating: decoders handle the transition via
@@ -75,10 +78,13 @@ use super::ts_parse::*;
 /// Result of [`TsContinuityFixer::process_packet`].
 pub enum ProcessResult {
     /// Forward the packet unchanged: every packet except one that carries
-    /// the PCR taking a pending DI.
+    /// the PCR taking a pending DI, or, after a switch, the input's own PAT
+    /// or PMT under another version than it goes out with.
     Unchanged,
     /// Forward this copy of the datagram instead: byte for byte the one
-    /// received, with the DI bit set on the PCR that took a pending one.
+    /// received, with the DI bit set on the PCR that took a pending one, and
+    /// each PAT / PMT section restamped with the version it goes out with
+    /// (and its CRC_32 recomputed).
     Rewritten(Bytes),
 }
 
@@ -114,6 +120,25 @@ struct InputPsiCache {
     pmt_pending: HashMap<u16, PmtUnitCollector>,
     /// PMT PIDs discovered from this input's most recent PAT.
     pmt_pids: HashSet<u16>,
+    /// The `version_number` this input last sent for each of its PSI
+    /// tables, keyed by PID and `table_id_extension` (the PAT's
+    /// transport_stream_id, a PMT's program_number): whether the active
+    /// input's own PAT / PMT is a change it made, or a repeat
+    /// ([`TsContinuityFixer::process_packet`]).
+    native_versions: HashMap<(u16, u16), u8>,
+}
+
+/// One PAT or PMT section that starts and ends in a packet, as
+/// [`InputPsiCache::note_versions`] reads it.
+struct NativeSection {
+    /// Offset of its `table_id` in the packet.
+    start: usize,
+    /// The PID and `table_id_extension` it is kept under.
+    key: (u16, u16),
+    /// Its `version_number` as the input sent it.
+    version: u8,
+    /// The version the input sent last for the same table, if any.
+    previous: Option<u8>,
 }
 
 impl InputPsiCache {
@@ -123,12 +148,38 @@ impl InputPsiCache {
             cached_pmts: HashMap::new(),
             pmt_pending: HashMap::new(),
             pmt_pids: HashSet::new(),
+            native_versions: HashMap::new(),
         }
     }
 
-    /// Observe a single 188-byte TS packet for PSI (PAT/PMT) caching.
-    fn observe_psi(&mut self, pkt: &[u8]) {
+    /// The PAT and PMT sections that start and end in `pkt`, a PUSI packet
+    /// on this input's PAT or one of its PMT PIDs, each with the version the
+    /// input sent last for that table — and that table's version now
+    /// recorded. A section that continues into the next packet is left out:
+    /// its CRC cannot be rewritten in place.
+    fn note_versions(&mut self, pkt: &[u8]) -> Vec<NativeSection> {
         let pid = ts_pid(pkt);
+        let table_id = if pid == PAT_PID { 0x00 } else { 0x02 };
+        let mut out = Vec::new();
+        for s in sections_in_packet(pkt) {
+            if !s.complete || !s.ssi || s.table_id != table_id || s.start + 6 > pkt.len() {
+                continue;
+            }
+            let key = (pid, u16::from_be_bytes([pkt[s.start + 3], pkt[s.start + 4]]));
+            let version = (pkt[s.start + 5] >> 1) & 0x1F;
+            let previous = self.native_versions.insert(key, version);
+            out.push(NativeSection { start: s.start, key, version, previous });
+        }
+        out
+    }
+
+    /// Observe a single 188-byte TS packet for PSI (PAT/PMT) caching, and
+    /// record the version of each PAT / PMT section it carries whole. True
+    /// for a PUSI packet on this input's PAT or one of its PMT PIDs — the
+    /// sections [`Self::note_versions`] reads.
+    fn observe_psi(&mut self, pkt: &[u8]) -> bool {
+        let pid = ts_pid(pkt);
+        let psi = ts_pusi(pkt) && (pid == PAT_PID || self.pmt_pids.contains(&pid));
 
         if pid == PAT_PID && ts_pusi(pkt) {
             let mut cached = [0u8; TS_PACKET_SIZE];
@@ -150,6 +201,7 @@ impl InputPsiCache {
                 self.cached_pmts.insert(pid, unit);
             }
         }
+        psi
     }
 }
 
@@ -178,7 +230,9 @@ pub struct TsContinuityFixer {
     /// cut takes one) — at which point
     /// the `discontinuity_indicator` bit (AF flags 0x80) is OR'd into
     /// that packet's adaptation field, the only change the fixer makes to
-    /// a media packet (its CC goes out as the source sent it). While it,
+    /// a media packet (its CC goes out as the source sent it; after a
+    /// switch it also restamps the input's own PAT / PMT, see
+    /// [`process_packet`]). While it,
     /// or an entry of `pending_di_pids`, is armed, `process_packet` reads
     /// each packet's PCR; otherwise it reads nothing but PSI. Tells the
     /// receiver "the next PCR is a fresh STC anchor, throw away your old
@@ -200,6 +254,21 @@ pub struct TsContinuityFixer {
     /// the first packet processed after it was armed
     /// ([`PENDING_DI_TIMEOUT_US`]); `None` until then.
     pending_di_pids: Vec<(u16, Option<u64>)>,
+    /// The versions the active input's own PAT / PMT go out with since the
+    /// last switch: `None` until the first switch, before which nothing is
+    /// restamped (see [`Self::process_packet`]).
+    stamp: Option<PsiStamp>,
+}
+
+/// The PSI versions a switch gave the active input (see
+/// [`TsContinuityFixer::process_packet`]).
+struct PsiStamp {
+    /// The version the switch stamped its injected PAT / PMT with, which
+    /// the input's own go out with too.
+    switch: u8,
+    /// Per table (PID and `table_id_extension`), the fresh version a change
+    /// the input made to it since the switch took.
+    changed: HashMap<(u16, u16), u8>,
 }
 
 /// How long a PCR PID armed for a DI waits for its PCR, from the first
@@ -223,6 +292,7 @@ impl TsContinuityFixer {
             next_psi_version: 0,
             pending_di_on_pcr: false,
             pending_di_pids: Vec::new(),
+            stamp: None,
         }
     }
 
@@ -302,7 +372,9 @@ impl TsContinuityFixer {
             if pkt[0] != TS_SYNC_BYTE {
                 continue;
             }
-            psi.observe_psi(pkt);
+            if psi.observe_psi(pkt) {
+                psi.note_versions(pkt);
+            }
         }
     }
 
@@ -354,6 +426,8 @@ impl TsContinuityFixer {
         // directly-consecutive case.
         self.next_psi_version = (self.next_psi_version + 1) & 0x1F;
         let stamp = self.next_psi_version;
+        // The input's own PAT / PMT go out with it from here on.
+        self.stamp = Some(PsiStamp { switch: stamp, changed: HashMap::new() });
 
         let mut injected = Vec::new();
 
@@ -429,14 +503,34 @@ impl TsContinuityFixer {
     ///
     /// Returns [`ProcessResult::Unchanged`] for every datagram except one
     /// holding the PCR that takes a pending DI (a switch's, or a source
-    /// discontinuity's on that PCR's PID), for which it returns
-    /// [`ProcessResult::Rewritten`]: a copy of the datagram with that one
-    /// bit set. CC is never rewritten, so every gap in the source — lost
-    /// packets, legal duplicates, the source's own CC reset — goes out as
-    /// it came (edge#214). PSI is observed on every packet for the switch
-    /// cache. A PCR PID armed for a DI that has carried no PCR
-    /// [`PENDING_DI_TIMEOUT_US`] after the first packet processed since is
-    /// dropped, so the fixer goes back to reading nothing but PSI.
+    /// discontinuity's on that PCR's PID), or, after a switch, the input's
+    /// own PAT or PMT; for those it returns [`ProcessResult::Rewritten`]: a
+    /// copy of the datagram with that one bit set, or that section's
+    /// `version_number` and CRC_32 rewritten. CC is never rewritten, so
+    /// every gap in the source — lost packets, legal duplicates, the
+    /// source's own CC reset — goes out as it came (edge#214). PSI is
+    /// observed on every packet for the switch cache. A PCR PID armed for a
+    /// DI that has carried no PCR [`PENDING_DI_TIMEOUT_US`] after the first
+    /// packet processed since is dropped, so the fixer goes back to reading
+    /// nothing but PSI.
+    ///
+    /// **One version change per switch** (edge#212). The switch's injected
+    /// PAT / PMT carry its stamp; the input's own, a few milliseconds later,
+    /// carry the version the source gave them. Passed as they came, they
+    /// were a second version change downstream, and every TS demuxer took a
+    /// second discontinuity from it: the CMAF output started its
+    /// parameter-set table again and cut its PES assemblers again, the
+    /// display and SDI outputs re-armed their wait for a keyframe (a GOP
+    /// frozen when the native PMT came after the new source's first one),
+    /// and an IRD parsed the PMT twice. So after a switch each PAT / PMT
+    /// section the active input sends whole in one packet goes out with the
+    /// switch's stamp. One whose version the input itself changes since —
+    /// the source really changed its PSI — takes a fresh version, so
+    /// downstream still sees that change; the next switch stamps past it. A
+    /// section that continues into another packet (a PMT over 183 bytes)
+    /// goes out as it came, and is still a second change. Before the first
+    /// switch nothing is restamped: a flow that never switches sends its
+    /// source's PSI byte for byte.
     pub fn process_packet(&mut self, input_id: &str, packet: &RtpPacket) -> ProcessResult {
         // The clock is read only while a PID is armed.
         let now = if self.pending_di_pids.is_empty() { 0 } else { crate::util::time::now_us() };
@@ -445,7 +539,7 @@ impl TsContinuityFixer {
 
     /// [`Self::process_packet`] at `now_us`.
     fn process_packet_at(&mut self, input_id: &str, packet: &RtpPacket, now_us: u64) -> ProcessResult {
-        let Self { input_psi, pending_di_on_pcr, pending_di_pids, .. } = self;
+        let Self { input_psi, pending_di_on_pcr, pending_di_pids, stamp, next_psi_version } = self;
         if !pending_di_pids.is_empty() {
             for (_, lapses) in pending_di_pids.iter_mut() {
                 lapses.get_or_insert(now_us + PENDING_DI_TIMEOUT_US);
@@ -471,7 +565,31 @@ impl TsContinuityFixer {
             if pkt[0] != TS_SYNC_BYTE {
                 continue;
             }
-            psi.observe_psi(pkt);
+            if psi.observe_psi(pkt) {
+                for section in psi.note_versions(pkt) {
+                    let Some(stamp) = stamp.as_mut() else {
+                        continue;
+                    };
+                    if section.previous.is_some_and(|v| v != section.version) {
+                        // The source changed this table: a fresh version.
+                        *next_psi_version = (*next_psi_version + 1) & 0x1F;
+                        stamp.changed.insert(section.key, *next_psi_version);
+                        tracing::debug!(
+                            "TsContinuityFixer: '{input_id}' changed its PSI on PID 0x{:04X} \
+                             (version {} -> {}); sent as version {}",
+                            section.key.0,
+                            section.previous.unwrap_or_default(),
+                            section.version,
+                            *next_psi_version,
+                        );
+                    }
+                    let want = stamp.changed.get(&section.key).copied().unwrap_or(stamp.switch);
+                    if section.version != want {
+                        let buf = out.get_or_insert_with(|| packet.data.to_vec());
+                        set_psi_version_at(&mut buf[at..at + TS_PACKET_SIZE], section.start, want);
+                    }
+                }
+            }
             // DI goes on the first PCR-bearing packet that takes a pending
             // one. PCR may ride either a payload-bearing PUSI packet or an
             // AF-only packet (common for software encoders that decouple
@@ -1585,6 +1703,161 @@ mod tests {
         // After 33 switches the counter has wrapped (started at 0, bumped
         // to 1..=32 mod 32 = 0 on the 32nd bump, then to 1 on the 33rd).
         assert_eq!(prev, Some(1));
+    }
+
+    // ── The active input's own PSI after a switch (edge#212) ─────────────
+
+    /// The version and CRC check of the one section starting at the pointer
+    /// target of a forwarded PSI packet.
+    fn psi_version_of(pkt: &[u8]) -> (u8, bool) {
+        let at = 5 + pkt[4] as usize;
+        ((pkt[at + 5] >> 1) & 0x1F, verify_psi_crc(pkt, at))
+    }
+
+    /// `pkt` restamped with `version`, its CRC recomputed: a source's own PSI
+    /// at a version of its own.
+    fn at_version(mut pkt: [u8; TS_PACKET_SIZE], version: u8) -> [u8; TS_PACKET_SIZE] {
+        set_psi_version(&mut pkt, version);
+        pkt
+    }
+
+    /// Two inputs whose PAT / PMT both carry version 0: A active, B passive.
+    fn two_inputs() -> (TsContinuityFixer, [u8; TS_PACKET_SIZE], [u8; TS_PACKET_SIZE]) {
+        let mut fixer = TsContinuityFixer::new();
+        let pat = build_pat(&[(1, 0x1000)], 0);
+        let pmt = build_pmt(0x1000, &[(0x1B, 0x100)], 0);
+        for input in ["a", "b"] {
+            let mut psi = pat.to_vec();
+            psi.extend_from_slice(&pmt);
+            if input == "a" {
+                fixer.process_packet("a", &make_rtp_packet(&psi));
+            } else {
+                fixer.observe_passive("b", &make_rtp_packet(&psi));
+            }
+        }
+        (fixer, pat, pmt)
+    }
+
+    /// After a switch the new input's own PAT and PMT go out with the
+    /// switch's stamp, CRC recomputed, every time it sends them: the PSI the
+    /// switch injected and the input's own are one version downstream. They
+    /// used to go out at the source's version 0, a second change a few
+    /// milliseconds after the first.
+    #[test]
+    fn the_active_inputs_own_psi_carries_the_switch_stamp() {
+        let (mut fixer, pat, pmt) = two_inputs();
+        let injected = fixer.on_switch("b");
+        assert_eq!(psi_version_of(&injected[0].data), (1, true), "the injected PAT");
+        for _ in 0..3 {
+            for own in [pat, pmt] {
+                let pkt = make_rtp_packet(&own);
+                let out = fixer.process_packet("b", &pkt).unwrap_rewritten();
+                assert_eq!(psi_version_of(&out), (1, true));
+                // Nothing but the version and the CRC changed.
+                let at = 5 + own[4] as usize;
+                let len = 3 + ((((own[at + 1] & 0x0F) as usize) << 8) | own[at + 2] as usize);
+                for (i, (a, b)) in own.iter().zip(out.iter()).enumerate() {
+                    if i != at + 5 && !(at + len - 4..at + len).contains(&i) {
+                        assert_eq!(a, b, "byte {i}");
+                    }
+                }
+            }
+        }
+        // Its media goes out as it came.
+        let media = make_rtp_packet(&build_ts_packet(0x100, 4));
+        assert!(matches!(fixer.process_packet("b", &media), ProcessResult::Unchanged));
+    }
+
+    /// A captured broadcast PMT packet (VH1), whose PMT section sits behind
+    /// a private 0xC0 section: after a switch the PMT section alone takes
+    /// the stamp, its CRC recomputed, and the private section goes out as it
+    /// came.
+    #[test]
+    fn a_real_pmt_behind_a_private_section_takes_the_stamp_in_place() {
+        use crate::engine::ts_test_fixtures::{vh1_pat_packet, vh1_pmt_packet, VH1_PMT_OFFSET};
+        let mut fixer = TsContinuityFixer::new();
+        let (pat, pmt) = (vh1_pat_packet(), vh1_pmt_packet());
+        fixer.observe_passive("b", &make_rtp_packet(&[pat, pmt].concat()));
+        let _ = fixer.on_switch("b");
+        let own = make_rtp_packet(&pmt);
+        let out = fixer.process_packet("b", &own).unwrap_rewritten();
+        assert_eq!(&out[..VH1_PMT_OFFSET], &pmt[..VH1_PMT_OFFSET], "the 0xC0 section untouched");
+        assert_eq!((out[VH1_PMT_OFFSET + 5] >> 1) & 0x1F, 1, "the switch's stamp");
+        assert!(verify_psi_crc(&out, VH1_PMT_OFFSET), "PMT CRC valid");
+        let own_pat = make_rtp_packet(&pat);
+        let out = fixer.process_packet("b", &own_pat).forwarded(&own_pat);
+        assert_eq!(psi_version_of(&out), (1, true), "the PAT too");
+    }
+
+    /// A change the input makes to its own PMT after the switch still
+    /// reaches downstream: it takes a fresh version, past the switch's, and
+    /// keeps it; the table it did not change keeps the switch's. The next
+    /// switch stamps past both.
+    #[test]
+    fn a_native_psi_change_after_a_switch_takes_a_fresh_stamp() {
+        let (mut fixer, pat, pmt) = two_inputs();
+        let _ = fixer.on_switch("b");
+        let send = |fixer: &mut TsContinuityFixer, pkt: [u8; TS_PACKET_SIZE]| {
+            let pkt = make_rtp_packet(&pkt);
+            psi_version_of(&fixer.process_packet("b", &pkt).forwarded(&pkt))
+        };
+        assert_eq!(send(&mut fixer, pmt), (1, true));
+        // The source adds an audio stream and bumps its PMT to version 1.
+        let changed = at_version(build_pmt(0x1000, &[(0x1B, 0x100), (0x0F, 0x101)], 0), 1);
+        assert_eq!(send(&mut fixer, changed), (2, true), "a fresh version");
+        assert_eq!(send(&mut fixer, changed), (2, true), "kept");
+        assert_eq!(send(&mut fixer, pat), (1, true), "the PAT did not change");
+        let injected = fixer.on_switch("a");
+        assert_eq!(psi_version_of(&injected[0].data).0, 3, "the next switch stamps past both");
+        let own = make_rtp_packet(&pmt);
+        assert_eq!(psi_version_of(&fixer.process_packet("a", &own).forwarded(&own)), (3, true));
+    }
+
+    /// A flow that never switches sends its source's PSI byte for byte.
+    #[test]
+    fn nothing_is_restamped_before_the_first_switch() {
+        let mut fixer = TsContinuityFixer::new();
+        for v in [5, 5, 6] {
+            let pat = at_version(build_pat(&[(1, 0x1000)], 0), v);
+            let pmt = at_version(build_pmt(0x1000, &[(0x1B, 0x100)], 0), v);
+            for pkt in [pat, pmt] {
+                let pkt = make_rtp_packet(&pkt);
+                assert!(matches!(fixer.process_packet("a", &pkt), ProcessResult::Unchanged));
+            }
+        }
+    }
+
+    /// What a TS demuxer downstream makes of a switch from A to B and back:
+    /// one discontinuity per switch. With the inputs' own PSI at version 0
+    /// it took four, each new input's own PMT a second change after the
+    /// injected one.
+    #[test]
+    fn one_discontinuity_per_switch() {
+        use crate::engine::ts_demux::{DemuxedFrame, TsDemuxer};
+        let (mut fixer, pat, pmt) = two_inputs();
+        let mut demux = TsDemuxer::new(None);
+        let mut discontinuities = 0;
+        let mut forward = |demux: &mut TsDemuxer, data: &[u8]| {
+            discontinuities += demux
+                .demux(data)
+                .iter()
+                .filter(|f| matches!(f, DemuxedFrame::Discontinuity))
+                .count();
+        };
+        let mut own = pat.to_vec();
+        own.extend_from_slice(&pmt);
+        forward(&mut demux, &own);
+        for input in ["b", "a"] {
+            for injected in fixer.on_switch(input) {
+                forward(&mut demux, &injected.data);
+            }
+            for _ in 0..3 {
+                let pkt = make_rtp_packet(&own);
+                let out = fixer.process_packet(input, &pkt).forwarded(&pkt);
+                forward(&mut demux, &out);
+            }
+        }
+        assert_eq!(discontinuities, 2);
     }
 
     // ── DI-on-PCR after switch ────────────────────────────────────────────

@@ -254,6 +254,26 @@ broadcast IRDs) do not lose lock during a switch:
    gets a fresh stamp. Wraps at 32; each consecutive switch is still
    different from the previous.
 
+   **The new input's own PSI carries the same stamp** (edge#212). A few
+   milliseconds after the injected PAT / PMT, the input sends its own, at
+   the version its source gave them; passed as they came, they were a second
+   version change, and every TS demuxer downstream took a second
+   discontinuity from it — the CMAF output cut its PES assemblers and started
+   its parameter-set table again, the display and SDI outputs re-armed their
+   wait for a keyframe (a GOP frozen when the input's own PMT came after its
+   first keyframe), and an IRD parsed the PMT twice. So after a switch each
+   PAT / PMT section the active input sends whole in one packet goes out
+   restamped with the switch's version, CRC recomputed
+   (`TsContinuityFixer::process_packet`). A table whose version the input
+   itself changes since — the source really changed its PSI — takes a fresh
+   version from the counter, so downstream still sees that change; the next
+   switch stamps past it. Two exceptions: a section that continues into
+   another packet (a PMT over 183 bytes) goes out as it came, still a second
+   change; and nothing is restamped before the flow's first switch, so a
+   flow that never switches sends its source's PSI byte for byte. Where one
+   edge feeds another, upgrade the upstream edge first: an older one still
+   sends two version changes per switch.
+
    The switch also arms the `discontinuity_indicator` for the new input's
    first PCR and for the first PCR on every PCR PID its cached PMTs name, so
    each program of an MPTS marks its new clock (until 2026-10 only the first
@@ -341,10 +361,13 @@ transcoded input used to stall for up to one full GOP) is gone.
 
 **Zero-cost when not switching:** every packet passes through unchanged
 except the PCR that takes a pending DI (a switch's, or a source
-discontinuity's on that PCR's PID) — no allocations, no copies, beyond the
-PSI the fixer observes for its switch cache. Only a datagram carrying that
-PCR is copied, with the one DI bit set and every other byte, and the
-datagram's metadata, as it arrived.
+discontinuity's on that PCR's PID) and, from a flow's first switch on, the
+active input's own PAT / PMT sections when their version differs from the
+one they go out with — no allocations, no copies, beyond the PSI the fixer
+observes for its switch cache. Only a datagram carrying such a PCR or
+section is copied, with the one DI bit set or the section's version and
+CRC rewritten, and every other byte, and the datagram's metadata, as it
+arrived.
 
 **Downstream safety:** The fixer operates strictly at the TS packet level
 (188-byte boundaries). RTP headers are preserved unchanged. No output, FEC
