@@ -632,18 +632,30 @@ pub fn build_router(state: AppState, nmos_browser_control: &[String]) -> Router 
     // player against an auth-enabled node. Keeping the router separate lets it
     // carry its own auth INSIDE its own CORS, which is the ordering
     // `nmos_routes` already uses.
+    //
+    // That auth is `whip_whep_auth`, mounted once per surface so that every
+    // route of a surface — the session `DELETE` as much as the offer — is
+    // held to the same flow's token: the WHIP input's on `/whip`, the WHEP
+    // output's on `/whep`, else the node's JWT rule.
     #[cfg(feature = "webrtc")]
     let whip_whep_routes = {
         use crate::api::webrtc::handlers;
-        Router::new()
-            .route("/api/v1/flows/{flow_id}/whip", post(handlers::whip_offer))
-            .route("/api/v1/flows/{flow_id}/whip/{session_id}", delete(handlers::whip_delete))
-            .route("/api/v1/flows/{flow_id}/whep", post(handlers::whep_offer))
-            .route("/api/v1/flows/{flow_id}/whep/{session_id}", delete(handlers::whep_delete))
-            .route_layer(middleware::from_fn_with_state(
-                auth_state.clone(),
-                auth::auth_middleware,
+        use crate::api::webrtc::registry::Signalling;
+        let admitted = |surface: Signalling, routes: Router<AppState>| {
+            routes.route_layer(middleware::from_fn_with_state(
+                (state.clone(), surface),
+                handlers::whip_whep_auth,
             ))
+        };
+        let whip = Router::new()
+            .route("/api/v1/flows/{flow_id}/whip", post(handlers::whip_offer))
+            .route("/api/v1/flows/{flow_id}/whip/{session_id}", delete(handlers::whip_delete));
+        let whep = Router::new()
+            .route("/api/v1/flows/{flow_id}/whep", post(handlers::whep_offer))
+            .route("/api/v1/flows/{flow_id}/whep/{session_id}", delete(handlers::whep_delete));
+        Router::new()
+            .merge(admitted(Signalling::Whip, whip))
+            .merge(admitted(Signalling::Whep, whep))
             .layer(whip_whep_cors())
     };
 
@@ -2011,6 +2023,182 @@ mod browser_origin_tests {
                 "{method} {path}: no such flow or session — the WHIP/WHEP handler answered"
             );
         }
+    }
+
+    // ── WHIP / WHEP admission ──
+
+    /// The per-flow token the admission tests put on flow `f1`.
+    #[cfg(feature = "webrtc")]
+    const FLOW_TOKEN: &str = "flow-secret-token";
+
+    /// A session a stand-in opened: its id, and the token its task would
+    /// listen on, which a DELETE that ends the session cancels.
+    #[cfg(feature = "webrtc")]
+    type Opened = tokio::sync::mpsc::UnboundedReceiver<(String, tokio_util::sync::CancellationToken)>;
+
+    /// Register a stand-in for flow `f1`'s WHIP input or WHEP output carrying
+    /// `token`. It answers every offer with a new session, and hands each
+    /// session out on the returned channel.
+    #[cfg(feature = "webrtc")]
+    fn stand_in(
+        registry: &crate::api::webrtc::registry::WebrtcSessionRegistry,
+        surface: crate::api::webrtc::registry::Signalling,
+        token: Option<&str>,
+    ) -> Opened {
+        use crate::api::webrtc::registry::{NewSessionMsg, Signalling};
+        let (tx, mut offers) = tokio::sync::mpsc::channel::<NewSessionMsg>(4);
+        let (opened_tx, opened) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(offer) = offers.recv().await {
+                let id = uuid::Uuid::new_v4().to_string();
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let _ = opened_tx.send((id.clone(), cancel.clone()));
+                let _ = offer.reply.send(Ok(("v=0\r\n".into(), id, cancel)));
+            }
+        });
+        let token = token.map(str::to_owned);
+        match surface {
+            Signalling::Whip => registry.register_whip_input("f1", tx, token),
+            Signalling::Whep => registry.register_whep_output("f1", tx, token),
+        }
+        opened
+    }
+
+    /// Open a session on `f1`'s `surface` through the registry, as an
+    /// admitted offer does.
+    #[cfg(feature = "webrtc")]
+    async fn open_session(
+        registry: &crate::api::webrtc::registry::WebrtcSessionRegistry,
+        surface: crate::api::webrtc::registry::Signalling,
+        opened: &mut Opened,
+    ) -> (String, tokio_util::sync::CancellationToken) {
+        use crate::api::webrtc::registry::Signalling;
+        let answered = match surface {
+            Signalling::Whip => registry.handle_whip_offer("f1", "v=0\r\n").await,
+            Signalling::Whep => registry.handle_whep_offer("f1", "v=0\r\n").await,
+        };
+        let (_, session_id) = answered.expect("the stand-in answers");
+        let (id, cancel) = opened.recv().await.expect("the stand-in opened a session");
+        assert_eq!(id, session_id);
+        (id, cancel)
+    }
+
+    /// A WHIP / WHEP route admits, on both surfaces and for the offer and
+    /// the session DELETE alike: with a per-flow token, that token and
+    /// nothing else — a node JWT is refused, and the token needs none beside
+    /// it; without one, the node's rule — a valid JWT when auth is on,
+    /// anyone when it is off.
+    ///
+    /// Node auth used to wrap these routes whatever the flow carried, so on
+    /// an auth-on node a flow's own token was refused as not a JWT, and a JWT
+    /// by the offer's token check behind it: a flow with a token took no
+    /// offer at all. And the DELETEs checked no per-flow token, so with one
+    /// set any caller ended a session whose id it knew.
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn whip_whep_admit_the_flows_token_or_else_the_nodes_rule() {
+        use crate::api::webrtc::registry::{Signalling, WebrtcSessionRegistry};
+        let jwt = admin_token();
+        let credentials = [
+            ("no credential", None),
+            ("the flow's token", Some(FLOW_TOKEN.to_string())),
+            ("a wrong token", Some("not-the-flow-token".to_string())),
+            ("a node JWT", Some(jwt.clone())),
+        ];
+        let client = reqwest::Client::new();
+        for auth_on in [false, true] {
+            for flow_token in [None, Some(FLOW_TOKEN)] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let mut state = if auth_on { with_auth(state) } else { state };
+                let registry = Arc::new(WebrtcSessionRegistry::new());
+                let mut opened_whip = stand_in(&registry, Signalling::Whip, flow_token);
+                let mut opened_whep = stand_in(&registry, Signalling::Whep, flow_token);
+                state.webrtc_sessions = Some(registry.clone());
+                let base = serve_state(state, &[]).await;
+                for (surface, path, opened) in [
+                    (Signalling::Whip, "whip", &mut opened_whip),
+                    (Signalling::Whep, "whep", &mut opened_whep),
+                ] {
+                    for (what, credential) in &credentials {
+                        let admitted = match flow_token {
+                            Some(token) => credential.as_deref() == Some(token),
+                            None if auth_on => credential.as_deref() == Some(jwt.as_str()),
+                            None => true,
+                        };
+                        let case = format!(
+                            "auth {}, flow token {}, {what}",
+                            if auth_on { "on" } else { "off" },
+                            if flow_token.is_some() { "set" } else { "unset" },
+                        );
+
+                        // Admitted, the offer reaches its handler, which
+                        // answers 404: no flow `f1` runs here.
+                        let mut offer = client
+                            .post(format!("{base}/api/v1/flows/f1/{path}"))
+                            .header("content-type", "application/sdp")
+                            .body("v=0\r\n");
+                        if let Some(credential) = credential {
+                            offer = offer.bearer_auth(credential);
+                        }
+                        let status = offer.send().await.expect("request").status().as_u16();
+                        let expected = if admitted { 404 } else { 401 };
+                        assert_eq!(status, expected, "POST /{path}: {case}");
+
+                        let (session_id, session) = open_session(&registry, surface, opened).await;
+                        let mut teardown =
+                            client.delete(format!("{base}/api/v1/flows/f1/{path}/{session_id}"));
+                        if let Some(credential) = credential {
+                            teardown = teardown.bearer_auth(credential);
+                        }
+                        let status = teardown.send().await.expect("request").status().as_u16();
+                        let expected = if admitted { 200 } else { 401 };
+                        assert_eq!(status, expected, "DELETE /{path}/{{session}}: {case}");
+                        assert_eq!(
+                            session.is_cancelled(),
+                            admitted,
+                            "DELETE /{path}/{{session}} ended the session: {case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A session DELETE ends a session of its own surface only. A flow whose
+    /// WHIP input carries a token and whose WHEP output does not, on an
+    /// auth-off node, admits anyone to the `/whep` DELETE — which must not
+    /// end a WHIP publisher named on it.
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn a_session_delete_ends_only_its_own_surfaces_session() {
+        use crate::api::webrtc::registry::{Signalling, WebrtcSessionRegistry};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = test_state(dir.path());
+        let registry = Arc::new(WebrtcSessionRegistry::new());
+        let mut opened = stand_in(&registry, Signalling::Whip, Some(FLOW_TOKEN));
+        let _whep = stand_in(&registry, Signalling::Whep, None);
+        state.webrtc_sessions = Some(registry.clone());
+        let base = serve_state(state, &[]).await;
+        let client = reqwest::Client::new();
+
+        let (session_id, session) = open_session(&registry, Signalling::Whip, &mut opened).await;
+        let resp = client
+            .delete(format!("{base}/api/v1/flows/f1/whep/{session_id}"))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status().as_u16(), 200, "the open WHEP surface admits anyone");
+        assert!(!session.is_cancelled(), "a /whep DELETE ended a WHIP session");
+
+        let resp = client
+            .delete(format!("{base}/api/v1/flows/f1/whip/{session_id}"))
+            .bearer_auth(FLOW_TOKEN)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(session.is_cancelled(), "the WHIP DELETE with the flow's token ends it");
     }
 
     // ── Pure helpers ──

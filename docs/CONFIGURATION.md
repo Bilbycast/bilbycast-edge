@@ -556,7 +556,7 @@ Accepts incoming WebRTC contributions from publishers (OBS, browsers) via the WH
 | Field          | Type      | Default | Description                                     |
 |----------------|-----------|---------|-------------------------------------------------|
 | `type`         | `"webrtc"`| --      | Input type discriminator                        |
-| `bearer_token` | `string?` | `null`  | Bearer token required from WHIP publishers       |
+| `bearer_token` | `string?` | `null`  | Bearer token required from WHIP publishers, on the offer and the session `DELETE`; with it set, nothing else is taken (no node JWT is needed, and one in its place is refused). Unset: the node's own API auth applies |
 | `video_only`   | `bool`    | `false` | Ignore audio tracks from publisher               |
 | `public_ip`    | `string?` | `null`  | Public IP for ICE candidates (NAT traversal)     |
 | `stun_server`  | `string?` | `null`  | STUN server URL (optional, ICE-lite doesn't need it) |
@@ -730,7 +730,7 @@ so SDP negotiates an audio MID.
 | `name`         | `string`  | --             | Human-readable name                             |
 | `mode`         | `string`  | `"whip_client"`| `"whip_client"` (push to WHIP endpoint) or `"whep_server"` (serve viewers) |
 | `whip_url`     | `string?` | `null`         | WHIP endpoint URL (required for `whip_client` mode) |
-| `bearer_token` | `string?` | `null`         | Bearer token for authentication                  |
+| `bearer_token` | `string?` | `null`         | `whip_client`: sent to the endpoint. `whep_server`: required from viewers on the offer and the session `DELETE`, and with it set nothing else is taken (no node JWT is needed, and one in its place is refused). Unset: the node's own API auth applies |
 | `max_viewers`  | `u32?`    | `10`           | Max concurrent viewers (WHEP server mode only, 1-100) |
 | `public_ip`    | `string?` | `null`         | Public IP for ICE candidates (NAT traversal)     |
 | `video_only`   | `bool`    | `false`        | Send only video (audio omitted). Mutually exclusive with `audio_encode`. |

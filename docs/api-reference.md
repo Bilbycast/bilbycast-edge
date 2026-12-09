@@ -1757,10 +1757,10 @@ Handlers built on the shared `ApiError` type — inputs, outputs, flows, flow ac
 | PUT | `/api/v1/flows/{flow_id}/assembly` | Yes | admin | Hot-swap the PID-bus assembly plan |
 | POST | `/api/v1/flows/{flow_id}/outputs` | Yes | admin | Assign an existing output to the flow |
 | DELETE | `/api/v1/flows/{flow_id}/outputs/{output_id}` | Yes | admin | Unassign an output from the flow |
-| POST | `/api/v1/flows/{flow_id}/whip` | Yes | any | WHIP: Accept WebRTC publisher (SDP offer → answer) |
-| DELETE | `/api/v1/flows/{flow_id}/whip/{session_id}` | Yes | any | WHIP: Disconnect publisher |
-| POST | `/api/v1/flows/{flow_id}/whep` | Yes | any | WHEP: Accept WebRTC viewer (SDP offer → answer) |
-| DELETE | `/api/v1/flows/{flow_id}/whep/{session_id}` | Yes | any | WHEP: Disconnect viewer |
+| POST | `/api/v1/flows/{flow_id}/whip` | Per flow | any | WHIP: Accept WebRTC publisher (SDP offer → answer) |
+| DELETE | `/api/v1/flows/{flow_id}/whip/{session_id}` | Per flow | any | WHIP: Disconnect publisher |
+| POST | `/api/v1/flows/{flow_id}/whep` | Per flow | any | WHEP: Accept WebRTC viewer (SDP offer → answer) |
+| DELETE | `/api/v1/flows/{flow_id}/whep/{session_id}` | Per flow | any | WHEP: Disconnect viewer |
 | GET | `/api/v1/tunnels` | Yes | any | List all tunnels |
 | GET | `/api/v1/tunnels/{id}` | Yes | any | Get tunnel status |
 | POST | `/api/v1/tunnels` | Yes | admin | Create tunnel |
@@ -1808,5 +1808,5 @@ Handlers built on the shared `ApiError` type — inputs, outputs, flows, flow ac
 - "Configurable" for `/metrics`: public by default, requires JWT when `public_metrics: false`
 - `/oauth/token` is rate-limited to 10 requests/minute per IP by default (configurable via `token_rate_limit_per_minute`)
 - The `admin` role is enforced twice on `/api/v1`: by a router layer that refuses every method other than `GET` / `HEAD` / `OPTIONS` to any other role, whichever route it reaches, and by the `RequireAdmin` extractor each write handler takes. NMOS and the WHIP/WHEP routes sit on routers of their own, outside that layer, and keep the role rules in the notes around this one. A `monitor` token sending a method a path does not route gets 403 rather than 405. With auth off neither check applies, so the role distinction exists only on auth-enabled nodes. Releases up to 0.116.0 had the extractor alone, and three handlers lacked it — `POST /api/v1/tunnels`, `DELETE /api/v1/tunnels/{id}` and `PUT /api/v1/ptp` accepted any valid JWT there
-- WHIP/WHEP need only a valid JWT (any role) when auth is enabled. The per-flow `bearer_token` is the real gate and it covers the two SDP-offer routes only — the two session `DELETE`s validate no bearer token at all, so on an auth-off node (the shipped default) any caller who knows a session id can tear that session down
+- WHIP/WHEP: when the flow's WHIP input (on `/whip`) or WHEP output (on `/whep`) carries a `bearer_token`, the offer and the session `DELETE` alike take `Authorization: Bearer <that token>` and nothing else — no JWT is needed beside it and a JWT in its place is refused (401, empty body). When it carries none, the node's rule applies: a valid JWT of any role when auth is enabled, anyone when it is off. A `DELETE` on `/whip/{session_id}` ends only a WHIP session and one on `/whep/{session_id}` only a WHEP session. Releases up to 0.118.0 required the JWT whatever the flow carried, so a flow with its own token could not be used on an auth-enabled node, and checked no per-flow token on the two `DELETE`s
 - NMOS collection paths are registered both with and without a trailing slash, and the navigation roots (`/x-nmos/connection/v1.1/`, `/single`, `/single/senders/{id}`, `/single/receivers/{id}`, `/x-nmos/channelmapping/v1.0/`, `/map`, `/io/`, `/map/active/`, `/map/staged/`) are registered too. The table lists the canonical form only

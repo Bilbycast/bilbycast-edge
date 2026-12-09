@@ -4867,7 +4867,7 @@ mod whep_server_tests {
     /// its entry (and a child token) until the flow stopped.
     #[tokio::test]
     async fn a_viewer_that_ends_leaves_the_session_registry() {
-        use crate::api::webrtc::registry::WebrtcSessionRegistry;
+        use crate::api::webrtc::registry::{Signalling, WebrtcSessionRegistry};
         let (broadcast_tx, session_tx, _raised, cancel, task) =
             whep_output_with(serde_json::json!({}), std::time::Duration::from_secs(1));
         let _feed = feed_opus(broadcast_tx.clone(), cancel.child_token());
@@ -4918,7 +4918,7 @@ mod whep_server_tests {
             .handle_whep_offer("flow-w", CHROME_WHEP_OFFER)
             .await
             .expect("answered");
-        registry.remove_session("flow-w", &session_id);
+        registry.remove_session(Signalling::Whep, "flow-w", &session_id);
         assert_eq!(registry.session_count("flow-w"), 0);
 
         assert!(!task.is_finished());
