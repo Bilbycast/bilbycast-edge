@@ -433,10 +433,12 @@ fn a_switch_behind_what_was_published_joins_at_the_published_end() {
 /// source's did, so the boundary lies past the old audio's whole tail —
 /// stops short of the second behind where the audio was at the switch,
 /// which the new audio can land anywhere in. It published the whole tail,
-/// and the new source's first 400 ms were dropped behind it. Not past that
-/// second of arrival, nor once the new audio has come (here, ahead); audio
-/// laid since the switch that is not the new source's — `silent_fallback`'s
-/// silence, buffered as `buffer_audio_frames` alone — holds it no less.
+/// and the new source's first 400 ms were dropped behind it. Not once the
+/// new source's video has run a second without its audio
+/// (`SWITCH_AUDIO_WAIT_90K`), nor once the new audio has come (here,
+/// ahead); audio laid since the switch that is not the new source's —
+/// `silent_fallback`'s silence, buffered as `buffer_audio_frames` alone —
+/// holds it no less.
 #[cfg(feature = "fdk-aac")]
 #[test]
 fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
@@ -464,10 +466,11 @@ fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
         let (events, _rx) = crate::manager::events::event_channel();
         let mut demux = TsDemuxer::new(None);
         feed(&mut state, &mut demux, &ts[..psi_end * 188], &cfg, &events, &mut Vec::new());
-        let arm = state.audio_switch.as_mut().expect("armed");
-        assert_eq!(arm.at_90k, a_last);
+        assert_eq!(state.audio_switch.expect("armed").at_90k, a_last);
         if case == Case::WaitedOut {
-            arm.armed_at = arm.armed_at.checked_sub(std::time::Duration::from_secs(2)).unwrap();
+            // The new source's video, a second of it and no audio.
+            note_switch_video(&mut state, 5_000);
+            note_switch_video(&mut state, 5_000 + SWITCH_AUDIO_WAIT_90K);
         }
         if case == Case::SilenceLaid {
             buffer_audio_frames(&mut state, &cfg, vec![(raw_au(a[0].1).to_vec(), a_last + FRAME_90K)]);
@@ -502,7 +505,7 @@ fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
                 );
             }
             Case::WaitedOut => {
-                assert_eq!(published_end, ts_of(a_last) + FRAME_TS, "a second of arrival on: the whole tail");
+                assert_eq!(published_end, ts_of(a_last) + FRAME_TS, "a second of the new video on: the whole tail");
                 let joined = b.iter().position(|(pts, _)| *pts > a_last).unwrap();
                 assert_eq!(counts.dropped_90k, joined as u64 * FRAME_90K, "joined at the published end");
             }
@@ -934,13 +937,13 @@ fn a_second_switch_whose_partner_comes_in_the_same_batch_lands_it() {
 }
 
 /// A segment closed just before the switch, or between it and the new
-/// audio's first frame once a second of arrival has passed without it, has
-/// published part of the old audio: the re-encoder re-anchors where the new
-/// audio's overlap partner lands at or past the published end — told of it
-/// when it arms, or by the fragment after — holding the frames behind that
-/// back as it always did. It re-anchored on the first, and the segmenter
-/// refused its partner and every new frame up to the published end, the
-/// first it took decoding without its partner.
+/// audio's first frame once the new source's video has run a second without
+/// it, has published part of the old audio: the re-encoder re-anchors where
+/// the new audio's overlap partner lands at or past the published end —
+/// told of it when it arms, or by the fragment after — holding the frames
+/// behind that back as it always did. It re-anchored on the first, and the
+/// segmenter refused its partner and every new frame up to the published
+/// end, the first it took decoding without its partner.
 #[cfg(feature = "fdk-aac")]
 #[test]
 fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
@@ -962,10 +965,10 @@ fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
             published
         } else {
             arm_audio_switch(&mut state, &cfg.id);
-            // Within that second the fragment would leave the second behind
-            // the switch unpublished (the next test).
-            let arm = state.audio_switch.as_mut().unwrap();
-            arm.armed_at = arm.armed_at.checked_sub(std::time::Duration::from_secs(2)).unwrap();
+            // Within a second of the new source's video the fragment would
+            // leave the second behind the switch unpublished (the next test).
+            note_switch_video(&mut state, 5_000);
+            note_switch_video(&mut state, 5_000 + SWITCH_AUDIO_WAIT_90K);
             fragment(&mut state)
         };
         let published_end = published.last().map(|t| t.0 + t.1).unwrap();

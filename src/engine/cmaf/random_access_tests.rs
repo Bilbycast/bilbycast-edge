@@ -1115,3 +1115,291 @@ async fn a_point_a_seams_wait_drops_does_not_end_a_reported_wait() {
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].0, "cmaf_random_access_found");
 }
+
+// ── An input switch's audio, through the whole output (edge#212 items 1, 2) ──
+
+/// One AAC frame at 48 kHz: 1024 samples, 1 920 ticks at 90 kHz.
+const AAC_90K: u64 = 1_920;
+/// One picture at 25 fps, 90 kHz; the same on the arrival clock of
+/// [`switch_with_audio`].
+const PIC_90K: u64 = 3_600;
+/// How far behind its arrival source A stamps its audio: 300 ms more than
+/// its picture, as a broadcast mux's audio leads by less than its video.
+const A_AUDIO_BEHIND: u64 = 27_000;
+
+/// An AAC frame of `source`'s, numbered `n`, presenting at `pts`; its body
+/// names it, so a published track can be read back frame by frame.
+fn aac_frame(source: u8, n: u64, pts: u64) -> DemuxedFrame {
+    let mut data = vec![source];
+    data.extend_from_slice(&(n as u32).to_be_bytes());
+    data.extend([0x21; 8]);
+    DemuxedFrame::Aac { data, pts, config: crate::engine::aac_config::AacConfig::new(1, 3, 2) }
+}
+
+/// A 90 kHz time in the 48 kHz audio track's ticks.
+fn ts_48k(pts: u64) -> u64 {
+    pts * 48_000 / 90_000
+}
+
+/// The IDR source A sends, carrying the capture's parameter sets.
+fn sky_idr() -> Vec<Vec<u8>> {
+    vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]
+}
+
+/// What one track of a published segment holds: its base decode time and
+/// each sample's duration and body.
+struct Run {
+    base: u64,
+    samples: Vec<(u32, Vec<u8>)>,
+}
+
+/// The runs of a published segment by track id: a muxed fragment's video
+/// and audio (`fmp4::build_muxed_segment`, every sample's flags in its
+/// `trun`), or a video-only one's (`fmp4::build_media_segment`, a
+/// first-sample flag) — a segment that took no audio falls back to that.
+/// Both offset their data from the `moof`.
+fn runs(seg: &[u8]) -> std::collections::BTreeMap<u32, Run> {
+    let moof_at: usize = boxes(seg).iter().take_while(|(t, _)| t != b"moof").map(|(_, b)| 8 + b.len()).sum();
+    let mut out = std::collections::BTreeMap::new();
+    for (t, traf) in boxes(child(seg, b"moof")) {
+        if &t != b"traf" {
+            continue;
+        }
+        let track_id = u32_at(child(traf, b"tfhd"), 4);
+        let base = u64::from_be_bytes(child(traf, b"tfdt")[4..12].try_into().unwrap());
+        let trun = child(traf, b"trun");
+        let flags = u32_at(trun, 0) & 0x00FF_FFFF;
+        assert_eq!(flags & 0x0301, 0x0301, "data offset, durations and sizes");
+        let count = u32_at(trun, 4) as usize;
+        let mut data = moof_at + u32_at(trun, 8) as usize;
+        let mut at = if flags & 0x0004 != 0 { 16 } else { 12 };
+        let mut samples = Vec::new();
+        for _ in 0..count {
+            let (duration, size) = (u32_at(trun, at), u32_at(trun, at + 4) as usize);
+            at += 8 + if flags & 0x0400 != 0 { 4 } else { 0 } + if flags & 0x0800 != 0 { 4 } else { 0 };
+            samples.push((duration, seg[data..data + size].to_vec()));
+            data += size;
+        }
+        out.insert(track_id, Run { base, samples });
+    }
+    out
+}
+
+/// Every segment the origin holds, in order, as [`runs`].
+fn published_runs(origin: &Origin) -> Vec<std::collections::BTreeMap<u32, Run>> {
+    let segs: std::collections::BTreeMap<String, Bytes> = origin
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.contains("/seg-") && path.ends_with(".m4s"))
+        .cloned()
+        .collect();
+    segs.values().map(|seg| runs(seg)).collect()
+}
+
+/// A segment's audio frames: each one's decode time (48 kHz ticks), stated
+/// duration, source and number ([`aac_frame`]). None for a segment that
+/// took no audio.
+fn audio_frames(seg: &std::collections::BTreeMap<u32, Run>) -> Vec<(u64, u32, u8, u32)> {
+    let Some(run) = seg.get(&fmp4::AUDIO_TRACK_ID) else {
+        return Vec::new();
+    };
+    let mut dts = run.base;
+    run.samples
+        .iter()
+        .map(|(duration, body)| {
+            let frame = (dts, *duration, body[0], u32::from_be_bytes(body[1..5].try_into().unwrap()));
+            dts += u64::from(*duration);
+            frame
+        })
+        .collect()
+}
+
+/// A segment's pictures: the source each came from ([`from`]).
+fn video_sources(seg: &std::collections::BTreeMap<u32, Run>) -> Vec<u8> {
+    seg[&fmp4::VIDEO_TRACK_ID]
+        .samples
+        .iter()
+        .map(|(_, body)| {
+            let mut last = 0;
+            let mut off = 0;
+            while off + 4 <= body.len() {
+                let len = u32_at(body, off) as usize;
+                last = body[off + 3 + len];
+                off += 4 + len;
+            }
+            last
+        })
+        .collect()
+}
+
+/// Source A, then after a stream discontinuity source B, handed to the
+/// output as its loop hands them on, in the order they arrive on one clock
+/// (90 kHz from 0), on two-second segments.
+///
+/// One picture every [`PIC_90K`] of it, presenting from [`BASE`] on: A's
+/// first `a_pics` — an IDR carrying the capture's sets every 50, a P
+/// picture otherwise — then B's `b_pics`, `b_video(k)` giving B's `k`th and
+/// whether it is a key picture. A's audio arrives from 0, a frame every
+/// [`AAC_90K`], stamped [`A_AUDIO_BEHIND`] behind its arrival, up to the
+/// switch, which comes after A's last picture; B's, when `b_audio` is
+/// `Some((after, behind))`, from `after` pictures after the switch, stamped
+/// `behind` behind its arrival, up to B's last picture.
+///
+/// Returns where A's audio was at the switch, where B's begins, and how many
+/// frames of B's audio were sent.
+async fn switch_with_audio(
+    out: &mut Direct,
+    a_pics: u64,
+    b_pics: u64,
+    b_audio: Option<(u64, u64)>,
+    b_video: impl Fn(u64) -> (Vec<Vec<u8>>, bool),
+) -> (u64, Option<u64>, u64) {
+    out.config.segment_duration_secs = 2.0;
+    let mut a_n = 0;
+    let mut at = 0;
+    for i in 0..a_pics {
+        while a_n * AAC_90K <= i * PIC_90K {
+            at = BASE + a_n * AAC_90K - A_AUDIO_BEHIND;
+            out.frame_in(aac_frame(A, a_n, at)).await;
+            a_n += 1;
+        }
+        let key = i % 50 == 0;
+        out.at(false, from(A, if key { sky_idr() } else { p() }), key, BASE + i * PIC_90K, None).await;
+    }
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    let b_audio = b_audio.map(|(after, behind)| ((a_pics + after) * PIC_90K, behind));
+    let mut b_n = 0;
+    for k in 0..b_pics {
+        let i = a_pics + k;
+        if let Some((from_clock, behind)) = b_audio {
+            while from_clock + b_n * AAC_90K <= i * PIC_90K {
+                out.frame_in(aac_frame(B, b_n, BASE + from_clock + b_n * AAC_90K - behind)).await;
+                b_n += 1;
+            }
+        }
+        let (au, key) = b_video(k);
+        out.at(false, from(B, au), key, BASE + i * PIC_90K, None).await;
+    }
+    (at, b_audio.map(|(from_clock, behind)| BASE + from_clock - behind), b_n)
+}
+
+/// edge#212 items 1 and 2 together, through the whole output. The new
+/// source's first random-access point comes before its first audio, and
+/// passthrough cuts the segment there (item 1); its picture leads its
+/// audio by more than the old source's did, so that boundary lies past the
+/// old source's whole unpublished audio tail. The fragment stops short of
+/// the second behind where the audio was at the switch, so the new
+/// source's audio, stamped 400 ms further behind its picture than the old
+/// source's and landing a quarter second behind the old source's last frame
+/// (item 2), goes in at its own times from its first frame and the old tail
+/// from there is trimmed. Taken whole, the fragment published that tail,
+/// and over a quarter second of the new source's head was dropped behind
+/// it — joined at the published end.
+///
+/// And where the new source's first audio frames land behind audio already
+/// published — the switch soon after a segment closed — and the cut comes
+/// between them and the first that can follow: they are dropped, and the
+/// fragment still leaves the old audio unpublished, so the new source joins
+/// at the published end as before the switch, not at the end of the old
+/// tail the cut would have published. Its frames dropped behind the
+/// published end used to end the fragment's wait.
+#[tokio::test]
+async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
+    for behind_published in [false, true] {
+        let mut out = Direct::new().await;
+        let case = if behind_published { "behind the published end" } else { "behind the old tail" };
+        // Switched 40 pictures into A's second segment, B's IDR first and
+        // its audio two pictures on, stamped 700 ms behind its arrival; or
+        // switched 20 pictures in, two of B's pictures before its IDR, and
+        // its audio at once, its first 9 frames behind the published end.
+        let (a_pics, b_audio, rap) =
+            if behind_published { (70, (0, 114_180), 2) } else { (90, (2, 63_000), 0) };
+        let (at, head, sent) = switch_with_audio(&mut out, a_pics, rap + 101, Some(b_audio), |k| {
+            if k >= rap && (k - rap) % 50 == 0 { (sky_idr(), true) } else { (p(), false) }
+        })
+        .await;
+        let head = head.unwrap();
+
+        let segs = published_runs(&out.origin);
+        assert_eq!(segs.len(), 4, "{case}: A's GOP, A's cut at B's IDR, two of B's");
+        assert!(video_sources(&segs[1]).iter().all(|&s| s == A), "{case}: nothing of B's before its IDR");
+        assert!(video_sources(&segs[2]).iter().all(|&s| s == B));
+        // What the switch segment published: short of the second behind
+        // where the audio was at the switch.
+        let hold = ts_48k(at - 90_000);
+        let switch_audio = audio_frames(&segs[1]);
+        if behind_published {
+            assert_eq!(switch_audio, [], "{case}: that second began in what was published");
+        } else {
+            let end = switch_audio.last().map(|f| f.0 + u64::from(f.1)).unwrap();
+            assert!(end <= hold && end + 1_024 > hold, "{case}: held from the frame the second begins in");
+        }
+        // B joins where it can follow what was published before the switch:
+        // at its first frame, or the first past that published end.
+        let published_end = audio_frames(&segs[0]).last().map(|f| f.0 + u64::from(f.1)).unwrap();
+        let joined = (0..sent).find(|&k| ts_48k(head + k * AAC_90K) >= published_end).unwrap();
+        assert_eq!(joined > 0, behind_published, "{case}");
+        let join_at = head + joined * AAC_90K;
+
+        let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
+        let kept_a = (0..).take_while(|&n| BASE + n * AAC_90K - A_AUDIO_BEHIND < join_at).count() as u32;
+        let want: Vec<(u8, u32)> =
+            (0..kept_a).map(|n| (A, n)).chain((joined as u32..sent as u32).map(|k| (B, k))).collect();
+        let got: Vec<(u8, u32)> = track.iter().map(|f| (f.2, f.3)).collect();
+        assert_eq!(got, want, "{case}: A's audio up to B's, then B's from where it joins, each once");
+        for f in track.iter().filter(|f| f.2 == B) {
+            assert_eq!(f.0, ts_48k(head + u64::from(f.3) * AAC_90K), "{case}: B's frame {} at its own time", f.3);
+        }
+        for w in track.windows(2) {
+            assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "{case}: no gap and no overlap");
+        }
+        let junction = track[kept_a as usize - 1];
+        assert!(junction.1 > 0 && junction.1 <= 1_024, "{case}: A's last frame stated up to B's: {junction:?}");
+        // Settled, a fragment carries all the audio buffered for it: B's
+        // segment ends on the last of B's frames to arrive before it closed.
+        let closed = (a_pics + rap + 50) * PIC_90K;
+        let before = (0..sent).take_while(|&k| (a_pics + b_audio.0) * PIC_90K + k * AAC_90K <= closed).count();
+        assert_eq!(audio_frames(&segs[2]).last().map(|f| (f.2, f.3)), Some((B, before as u32 - 1)), "{case}");
+    }
+}
+
+/// The fragment's wait for the new source's audio is bounded on the new
+/// source's own video: a switch to a source sending none holds the old
+/// source's last second of audio unpublished while the new source's video
+/// runs on 0.8 s — the segment its first random-access point closes, and
+/// one a change of parameter sets cuts there — and publishes it, whole and
+/// once, in the segment the next change cuts 1.04 s on. A wait until the
+/// new audio came held the old tail for good, until shed; on an arrival
+/// clock it ended wherever the host had got to.
+#[tokio::test]
+async fn a_switch_to_a_source_without_audio_holds_the_old_tail_for_a_second_of_its_video() {
+    use super::param_sets::tests::{h264_pps, h264_sps};
+    let mut out = Direct::new().await;
+    let (at, _, _) = switch_with_audio(&mut out, 90, 27, None, |k| match k {
+        0 | 26 => (sky_idr(), true),
+        20 => (vec![AUD.to_vec(), h264_sps(0, 0xB2), h264_pps(0, 0xB2), idr_slice()], true),
+        _ => (p(), false),
+    })
+    .await;
+    let segs = published_runs(&out.origin);
+    assert_eq!(segs.len(), 4, "A's GOP, A's cut at B's IDR, B's cut at 0.8 s and at 1.04 s");
+    assert_eq!(video_sources(&segs[2]).len(), 20);
+    assert_eq!(video_sources(&segs[3]).len(), 6);
+    let hold = ts_48k(at - 90_000);
+    let end = |frames: &[(u64, u32, u8, u32)]| frames.last().map(|f| f.0 + u64::from(f.1));
+    let switch_audio = audio_frames(&segs[1]);
+    assert!(end(&switch_audio).is_some_and(|e| e <= hold && e + 1_024 > hold), "held at the switch's cut");
+    assert_eq!(audio_frames(&segs[2]), [], "still held 0.8 s into B's video");
+    let released = audio_frames(&segs[3]);
+    assert_eq!(released.last().map(|f| (f.2, f.0)), Some((A, ts_48k(at))), "released 1.04 s in, to A's last frame");
+
+    let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
+    let got: Vec<u32> = track.iter().map(|f| f.3).collect();
+    let sent = (at + A_AUDIO_BEHIND - BASE) / AAC_90K + 1;
+    assert_eq!(got, (0..sent as u32).collect::<Vec<_>>(), "all of A's audio, each frame once");
+    for w in track.windows(2) {
+        assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "no gap and no overlap");
+    }
+}

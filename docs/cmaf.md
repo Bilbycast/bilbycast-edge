@@ -437,6 +437,11 @@ published until a decoder could start on it:
   one encoded — the new source's video lead shorter — is dropped before the
   encoder, so the rendition runs from the old source's newest picture to the
   new source's first past it.
+- **The audio** is the new source's from where it lands: it replaces the
+  old source's unpublished audio, and a segment cut at the new source's
+  first random-access point before that audio comes leaves it room, for a
+  second of the new source's video at most — see [At an input switch the
+  new source's audio wins](#at-an-input-switch-the-new-sources-audio-wins).
 
 A log line, not an event, says how many access units each wait dropped. The
 cost is the new source's pictures up to its first random-access point, as
@@ -732,22 +737,42 @@ the rule, and the new source's audio wins over the old one's tail:
   published audio, no more.
 - **A segment closing before the new audio comes leaves it room.** The new
   source's first random-access point can be demuxed ahead of its first
-  audio frame, and its picture can lead its audio by more than the old
-  source's did, so a segment closed there has a boundary past the old
-  audio's whole tail. Until the new source's audio has reached the track,
-  for a second of arrival at most (`SWITCH_AUDIO_WAIT`), a fragment stops
-  short of the second behind where the audio was at the switch — the frame
-  that second begins in — which is as far back as the new audio can land;
-  the next fragment carries the rest. Taken whole, the fragment published
-  the tail and the new audio was dropped up to its end. A source that sends
-  no audio within the second is taken to have none, and the fragment after
-  that publishes the tail; the new audio is then joined at the published
-  end, as above. Silence `silent_fallback` lays meanwhile is not the new
-  source's audio and keeps the fragment short; the trim takes it with the
-  old tail. Such a fragment's audio can end a second or more before its
-  video, or be absent where the audio published already reached into that
-  second (a fragment with no audio run, as at an output's start); the next
-  fragment's audio carries on from where it ended.
+  audio frame — and passthrough cuts the segment there (see [After an input
+  switch](#after-an-input-switch)) — and its picture can lead its audio by
+  more than the old source's did, so a segment closed there has a boundary
+  past the old audio's whole tail. Until the new source's audio has gone
+  into the track — trimmed in, joined past the published end, or buffered
+  ahead of the old; a frame dropped behind what is published has not — a
+  fragment stops short of the second behind where the audio was at the
+  switch — the frame that second begins in — which is as far back as the
+  new audio can land; the next fragment carries the rest. Taken whole, the
+  fragment published the tail and the new audio was dropped up to its end.
+  The new source's frames dropped behind audio already published (a switch
+  soon after a segment closed) do not end the wait, so a cut before its
+  first frame that can follow leaves the old audio from there unpublished
+  and the new source joins where it would have before the switch, not past
+  an old tail that cut published.
+- **That wait is bounded on the new source's video**: once its video has
+  run a second of its own decode time from its first access unit after the
+  switch (`SWITCH_AUDIO_WAIT_90K`, every access unit counted, published or
+  dropped awaiting the random-access point) without its audio, the source
+  is taken to have none, and the next fragment publishes the tail; audio
+  that comes later joins at the published end, as above. Media time, not
+  arrival: fragments are taken only at video's segment closes, so the same
+  stream ends the wait at the same picture however the host keeps up or
+  the input bursts; and the new source's own video, not the old's, whose
+  times it can lie a second either side of. Silence `silent_fallback` lays
+  meanwhile is not the new source's audio and keeps the fragment short; the
+  trim takes it with the old tail. Such a fragment's audio can end a second
+  or more before its video, or be absent where the audio published already
+  reached into that second (a fragment with no audio run, as at an output's
+  start); the next fragment's audio carries on from where it ended, so over
+  the two the audio is whole. The wait ends for good once the new audio has
+  gone in or that second has run, and only a switch starts one, so a segment
+  in steady state carries all the audio buffered for it as before. Only the muxed segments
+  of a standard output carry audio — the low-latency and encrypted paths
+  publish video alone (see [Known limitations](#known-limitations)) — so
+  nothing else waits.
 - **`audio_encode`.** The re-encoder is told of the switch
   (`AudioReencoder::note_switch`) and re-anchors on new audio behind its
   input instead of holding it back
@@ -2464,10 +2489,12 @@ backward decode steps to none.
   bump `TsContinuityFixer` makes on a switch. A switch the output sees no
   bump for — to an input whose PSI the fixer has not cached, or a PID-bus
   Take that keeps the assembled PMT's version — leaves the new source's audio
-  behind what is buffered dropped as a step back, as it was before. The
-  demuxer's handling of the PES under way at the switch (its first partial
-  PES) is a separate matter, which can still cost or misstamp up to one PES
-  of the new source's head.
+  behind what is buffered dropped as a step back, as it was before. At a
+  switch the output does see, the demuxer's clean cut (see [After an input
+  switch](#after-an-input-switch)) drops the PES each source had under way —
+  the old one's unless provably whole, the new one's up to its first PES
+  start — so up to one PES of the new source's audio head is still lost,
+  though no longer joined to the old source's or stamped with its time.
 
 - The 32-byte slice-header conservative estimate for CENC subsample
   splitting is safe but leaves ~32 more bytes clear than a bit-accurate

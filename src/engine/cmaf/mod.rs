@@ -971,22 +971,38 @@ struct AudioSwitchArm {
     /// audio dropped for landing behind what was already published (90 kHz).
     trimmed_90k: u64,
     dropped_90k: u64,
-    /// When the switch came, on the intake's arrival clock, and whether the
-    /// new source's audio has reached the track since: until it has, for
-    /// [`SWITCH_AUDIO_WAIT`] at most, a fragment leaves the second the new
-    /// audio can land in unpublished (`take_fragment_audio`).
-    armed_at: std::time::Instant,
+    /// Whether the new source's audio has gone into the track since the
+    /// switch — trimmed in, joined past what was published, or buffered
+    /// ahead of the old; a frame dropped behind what was published has not
+    /// — and the decode time of the new source's first access unit since,
+    /// with how far its video has run past it (90 kHz): until the one, for
+    /// [`SWITCH_AUDIO_WAIT_90K`] of the other at most, a fragment leaves the
+    /// second the new audio can land in unpublished (`take_fragment_audio`).
     heard: bool,
+    video_from_90k: Option<u64>,
+    video_run_90k: u64,
 }
 
-/// How long after a switch, on the intake's arrival clock, a fragment waits
-/// for the new source's first audio before it publishes the old source's
-/// audio the new audio could have trimmed: the second the timeline keeps on
-/// one offset (`timeline::OWN_WINDOW_90K`). A new source's first audio comes
-/// within a PES interval of its first packet — one every 0.14 s on a
-/// broadcast mux, 0.17–0.26 s on an ffmpeg-muxed file (edge#212's sources);
-/// one that has sent none in a second is taken to have none.
-const SWITCH_AUDIO_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How far the new source's video runs after a switch (90 kHz, on its own
+/// decode times from its first access unit) before a fragment stops waiting
+/// for the new source's first audio and publishes the old source's audio
+/// the new audio could have trimmed: a second, the second the timeline
+/// keeps on one offset (`timeline::OWN_WINDOW_90K`). A new source's first
+/// audio comes within a PES interval or two of its first packet — one every
+/// 0.14 s on a broadcast mux, 0.17–0.26 s on an ffmpeg-muxed file
+/// (edge#212's sources), an MP2 / AC-3 PES handed on when the next begins —
+/// beside video running on its own clock in step with it: one that has sent
+/// none in a second of its video is taken to have none.
+///
+/// Measured on the media, not on an arrival clock: the same stream ends the
+/// wait at the same picture however the host keeps up or the input bursts.
+/// Fragments are only taken at video's segment closes, so a bound in video
+/// time is reached wherever one could be held. Measured from the new
+/// source's own first access unit — every one after the discontinuity is
+/// the new source's (the demuxer's clean cut) — not from where the old
+/// source's video was, which the new source's can lie a second either side
+/// of (its video lead, the seam rule in `VideoSegmenter::push`).
+const SWITCH_AUDIO_WAIT_90K: u64 = 90_000;
 
 /// What input switches have done to an output's audio since it started
 /// (`buffer_audio_frames`), 90 kHz — internal, for the switch log line and
@@ -2109,6 +2125,18 @@ async fn handle_frame(
         },
         other => other,
     };
+    // The new source's video after an input switch bounds a fragment's wait
+    // for its audio (`note_switch_video`), on the decode time its PES gave
+    // (an MPEG-2 picture's presentation time, the only one it carries here,
+    // its run reaching a second up to a reorder delay sooner).
+    match &frame {
+        DemuxedFrame::H264 { pts, pts_known: true, dts: cto, .. }
+        | DemuxedFrame::H265 { pts, pts_known: true, dts: cto, .. } => {
+            note_switch_video(state, pts.wrapping_sub(cto.unwrap_or(0)) & ((1 << 33) - 1));
+        }
+        DemuxedFrame::Mpeg2 { pts, pts_known: true, .. } => note_switch_video(state, *pts),
+        _ => {}
+    }
     match frame {
         // `dts` carries the composition offset from here on (see above).
         DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known, dts: cto } => {
@@ -3136,21 +3164,38 @@ async fn push_video_sample(
 
 /// [`buffer_audio_frames`] for what the source's own audio handed on:
 /// passed through, or re-encoded (the frames a re-encoder hands back for a
-/// source frame, never its `silent_fallback` silence). Frames at all after a
-/// switch are the new source's audio reaching the track, which a fragment
-/// no longer waits for ([`AudioSwitchArm::heard`]): it has landed behind
-/// (and settles the switch), or ahead, where nothing is trimmed; or a
-/// re-encoder's re-anchor on it has run the old timeline out, and a
-/// fragment waits for that re-anchor's partner instead
-/// (`AudioReencoder::partner_pending_from`). A source frame a re-encoder
-/// holds back or is still priming on hands back none.
+/// source frame, never its `silent_fallback` silence). A frame of it going
+/// into the track after a switch is the new source's audio reaching it,
+/// which a fragment no longer waits for ([`AudioSwitchArm::heard`]): it has
+/// landed behind (and settles the switch), or ahead, where nothing is
+/// trimmed; or a re-encoder's re-anchor on it has run the old timeline out,
+/// and a fragment waits for that re-anchor's partner instead
+/// (`AudioReencoder::partner_pending_from`). Frames dropped behind what was
+/// published have not: the new source is still to join past it, and a
+/// fragment taken meanwhile that published the old audio pending there put
+/// the join past that too. A source frame a re-encoder holds back or is
+/// still priming on hands back none.
 fn buffer_source_audio(state: &mut CmafState, config: &CmafOutputConfig, frames: Vec<(Vec<u8>, u64)>) {
-    if !frames.is_empty()
+    if buffer_audio_frames(state, config, frames)
         && let Some(arm) = state.audio_switch.as_mut()
     {
         arm.heard = true;
     }
-    buffer_audio_frames(state, config, frames);
+}
+
+/// The new source's video after an input switch: an access unit decoding at
+/// `dts_90k` (the output's timeline), which runs the bound on a fragment's
+/// wait for the new source's audio on ([`SWITCH_AUDIO_WAIT_90K`]) — whether
+/// passthrough publishes it or drops it waiting for a random-access point,
+/// or a re-encoder takes it. Its first sets where the run is measured from,
+/// and a step back (a reordered picture, a seam) runs nothing on.
+fn note_switch_video(state: &mut CmafState, dts_90k: u64) {
+    let Some(arm) = state.audio_switch.as_mut() else {
+        return;
+    };
+    let from = *arm.video_from_90k.get_or_insert(dts_90k);
+    let run = timeline::circ(dts_90k, from).max(0).unsigned_abs();
+    arm.video_run_90k = arm.video_run_90k.max(run);
 }
 
 /// Buffer AAC frames for the muxed fragment, reporting any the segmenter had
@@ -3167,11 +3212,13 @@ fn buffer_source_audio(state: &mut CmafState, config: &CmafOutputConfig, frames:
 /// ([`AudioSegmenter::trim_from`]) and it goes in at its own time, or, when
 /// it falls in audio already published, it is dropped until the new
 /// source's audio reaches the end of that.
+///
+/// Whether any frame went into the track.
 fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     state: &mut CmafState,
     config: &CmafOutputConfig,
     frames: I,
-) {
+) -> bool {
     // The track list is committed at the first `init.mp4` and a browser builds
     // its decoders from that file once, so audio arriving after it cannot be
     // adopted — the moov would have to widen under a player already running.
@@ -3205,9 +3252,10 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
     // come: the batch handed back is all out by now.
     let partner_pending = state.audio_reencoder.as_ref().is_some_and(|r| r.partner_pending_from().is_some());
     let Some(seg) = state.audio_seg.as_mut() else {
-        return;
+        return false;
     };
     let mut shed_90k = 0u64;
+    let mut pushed_any = false;
     let mut landed_any = false;
     let mut forward_past = false;
     for (data, pts) in frames {
@@ -3265,6 +3313,7 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
         if let Some(dropped) = seg.push(&data, pts) {
             shed_90k += dropped.duration_90k;
         }
+        pushed_any = true;
         if landed {
             landed_any = true;
         } else if state
@@ -3302,6 +3351,7 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             shed_90k / 90,
         );
     }
+    pushed_any
 }
 
 /// Arm "the new source wins" for the audio at a stream discontinuity — the
@@ -3328,14 +3378,14 @@ fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
     if let Some(arm) = state.audio_switch.take() {
         end_audio_switch(state, arm, output_id);
     }
-    let armed_at = state.arrival_instant();
     state.audio_switch = state.last_audio_buffered_90k.map(|at_90k| AudioSwitchArm {
         at_90k,
         behind_90k: None,
         trimmed_90k: 0,
         dropped_90k: 0,
-        armed_at,
         heard: false,
+        video_from_90k: None,
+        video_run_90k: 0,
     });
     if let (Some(arm), Some(reenc)) = (state.audio_switch, state.audio_reencoder.as_mut()) {
         reenc.note_switch(arm.at_90k, state.audio_seg.as_ref().and_then(AudioSegmenter::published_end_90k));
@@ -3635,24 +3685,26 @@ fn build_muxed_segment_for_seq(
 /// refused and the partner dropped, and the new audio after it decoded
 /// garbled.
 ///
-/// And just after an input switch, until the new source's audio has reached
-/// the track ([`AudioSwitchArm::heard`]) or [`SWITCH_AUDIO_WAIT`] of arrival
-/// has passed, short of the second behind where the audio was at the switch
-/// — where the new audio can land, and trims the old audio from
-/// ([`buffer_audio_frames`]). A segment the new source's video closes first
-/// — its first random-access point, whose picture can lead its audio by more
-/// than the old source's did, so the boundary lies past the old audio's
-/// whole tail — published that tail, and the new audio, behind it, was
-/// dropped up to its end.
+/// And just after an input switch, until the new source's audio has gone
+/// into the track ([`AudioSwitchArm::heard`]) or its video has run
+/// [`SWITCH_AUDIO_WAIT_90K`] without it, short of the second behind where
+/// the audio was at the switch — where the new audio can land, and trims
+/// the old audio from ([`buffer_audio_frames`]). A segment the new source's
+/// video closes first — its first random-access point, which passthrough
+/// cuts the segment at, and whose picture can lead its audio by more than
+/// the old source's did, so the boundary lies past the old audio's whole
+/// tail — published that tail, and the new audio, behind it, was dropped up
+/// to its end. Only a switch's first second holds, so a segment past it
+/// carries its audio to the boundary as any other; the fragment after the
+/// held one carries what it left.
 ///
 /// Then tell the re-encoder where the published audio ends, which an
 /// unsettled switch re-anchors no further back than.
 fn take_fragment_audio(state: &mut CmafState, boundary_ts: u64) -> Option<(u64, u64, Vec<Sample>)> {
-    let now = state.arrival_instant();
     let partner = state.audio_reencoder.as_ref().and_then(AudioReencoder::partner_pending_from);
     let switch = state
         .audio_switch
-        .filter(|a| !a.heard && now.saturating_duration_since(a.armed_at) < SWITCH_AUDIO_WAIT)
+        .filter(|a| !a.heard && a.video_run_90k < SWITCH_AUDIO_WAIT_90K)
         .map(|a| a.at_90k.wrapping_sub(timeline::OWN_WINDOW_90K.unsigned_abs()) & ((1 << 33) - 1));
     let seg = state.audio_seg.as_mut()?;
     let boundary = [partner, switch]
