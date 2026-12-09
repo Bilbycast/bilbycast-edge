@@ -440,8 +440,9 @@ published until a decoder could start on it:
 - **The audio** is the new source's from where it lands: it replaces the
   old source's unpublished audio, and a segment cut at the new source's
   first random-access point before that audio comes leaves it room, for a
-  second of the new source's video at most — see [At an input switch the
-  new source's audio wins](#at-an-input-switch-the-new-sources-audio-wins).
+  second of the new source's video at most, and none where the segment ends
+  an init generation — see [At an input switch the new source's audio
+  wins](#at-an-input-switch-the-new-sources-audio-wins).
 
 A log line, not an event, says how many access units each wait dropped. The
 cost is the new source's pictures up to its first random-access point, as
@@ -773,6 +774,19 @@ the rule, and the new source's audio wins over the old one's tail:
   of a standard output carry audio — the low-latency and encrypted paths
   publish video alone (see [Known limitations](#known-limitations)) — so
   nothing else waits.
+- **Not where the segment ends an init generation.** When the new source's
+  random-access point brings other parameter sets, the segment it closes is
+  the old generation's last, and the next goes out under a new init behind
+  an `#EXT-X-DISCONTINUITY` (see [Init generations](#init-generations)),
+  where a player starts its timeline again. That segment takes its audio to
+  its end, whatever the wait — the old source's tail, and under
+  `audio_encode` the run-out past where the partner would land — and the
+  new source's audio behind what it published is dropped, joining past it,
+  as before the rule. Held short of the second behind the switch, the old
+  tail went out in the new generation's first segment, ahead of its first
+  picture by that second and more, and the old generation's last segment's
+  audio ended that much before its video: a hole either side of the
+  discontinuity.
 - **`audio_encode`.** The re-encoder is told of the switch
   (`AudioReencoder::note_switch`) and re-anchors on new audio behind its
   input instead of holding it back
@@ -991,7 +1005,18 @@ the table keeps it; see [Every parameter set, by id](#every-parameter-set-by-id)
 - The segment open at that IDR is **cut first**, whatever the elapsed time
   says, so no segment ever carries samples from both sides of the change. A
   short segment is legal; one whose second half needs a different SPS is not
-  decodable.
+  decodable. Its audio runs to its end, input switch or not (see [At an
+  input switch the new source's audio wins](#at-an-input-switch-the-new-sources-audio-wins)):
+  the next segment starts the player's timeline again.
+- A change found at a random-access point the segmenter then drops — a
+  [seam](#decode-order)'s gate, or a wait for a random-access point that
+  one does not end (a point carrying no timestamp of its own) — waits for
+  the next, and is **judged again there**: the new generation takes the
+  sets of the point it opens at, and a point bringing the init's own sets
+  withdraws the change. Applied at the next whatever that brought, the
+  dropped point's sets would put a new source's first GOP after an input
+  switch under another source's SPS and PPS, undecodable until its next
+  random-access point opened yet another generation.
 - The IDR opens a new **generation**. Generation 0 is `init.mp4`; each change
   past that publishes `init-{n}.mp4` — a *new* object, never an overwrite,
   because the rows already in the window decode against the old one and a
@@ -2378,18 +2403,23 @@ backward decode steps to none.
   bytes of an id it sends only between random-access points, GOP after GOP,
   rotates at each random-access point after a change (a short segment, an
   `#EXT-X-DISCONTINUITY` and a new init each time). Two shapes the table
-  cannot tell from a switch's keep the rule from before edge#212. A
-  random-access point bringing an SPS id the table does not hold defines
-  each kind it carries, so a source sending SPS0 and PPS0 in a PES of their
-  own ahead of each IDR, the IDR carrying SPS1 and PPS1, loses SPS0 and
-  PPS0 at the first IDR after an output's start or a switch from another
-  source: the pictures naming PPS0 in that GOP do not decode, and the next
-  GOP's sets bring them back in one more generation (before edge#212 they
-  never came back). And new sets sent ahead of a random-access point under
-  ids none of the held sets have — an encoder changed underneath that
-  renumbers its sets — stay beside the old ones. Following all of this
-  exactly needs in-band parameter sets (`avc3` / `hev1` sample entries),
-  which iOS Safari refuses for HEVC (see [HEVC `hvc1` vs `hev1`](#hevc-hvc1-vs-hev1)).
+  cannot tell from others that need the rule from before edge#212 keep it.
+  A random-access point bringing an SPS id the table does not hold defines
+  each kind it carries — how an encoder changed underneath with no
+  discontinuity (or a switch the output sees none for) drops its
+  predecessor's sets, whose SPS, the lowest id, would otherwise drive the
+  `avcC` profile, level and dimensions — so a source sending SPS0 and PPS0
+  in a PES of their own ahead of each IDR, the IDR carrying SPS1 and PPS1,
+  loses SPS0 and PPS0 at the first IDR after an output's start or a switch
+  from another source: the pictures naming PPS0 in that GOP do not decode,
+  and the next GOP's sets bring them back in one more generation (before
+  edge#212 they never came back). And new sets sent ahead of a
+  random-access point under ids none of the held sets have stay beside the
+  old ones, as a source adding an id needs — so an encoder changed
+  underneath that renumbers its sets keeps the old ones too. Following all
+  of this exactly needs in-band parameter sets (`avc3` / `hev1` sample
+  entries), which iOS Safari refuses for HEVC (see [HEVC `hvc1` vs
+  `hev1`](#hevc-hvc1-vs-hev1)).
 - **A segment that opens on an open-GOP picture is still called
   independent.** An HEVC CRA, and since edge#212 an H.264 recovery point of
   count 0 (see [Random-access points](#random-access-points)), opens a segment
@@ -2442,7 +2472,14 @@ backward decode steps to none.
   way — the outgoing source up to its newest picture, the new source from
   past it — so a DVR session's passthrough main and all-intra proxy show
   different pictures across a seam's overlap, on one timeline. A clip export
-  across a seam drops the pictures stepping back as the re-encode does.
+  across a seam drops the pictures stepping back as the re-encode does. The
+  audio does not follow passthrough's video there: the new source's audio
+  wins only after a stream discontinuity (see [At an input switch the new
+  source's audio wins](#at-an-input-switch-the-new-sources-audio-wins)), so
+  at a seam with none — a splice or loop stepping back — the outgoing
+  source's audio plays on over the overlap and the new source's audio
+  behind it is dropped: for up to the step, under a second, the outgoing
+  source's sound goes out under the new source's pictures.
 - **A source with several SPS: `avcC` and `@codecs` read the lowest-id
   one.** The `avcC` profile, compatibility and level bytes and the DASH
   `@codecs` string are read from the lowest-id SPS — for `avcC`, what FFmpeg

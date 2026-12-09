@@ -1116,6 +1116,72 @@ async fn a_point_a_seams_wait_drops_does_not_end_a_reported_wait() {
     assert_eq!(raised[0].0, "cmaf_random_access_found");
 }
 
+/// A change of parameter sets asked for at a random-access point the
+/// segmenter then drops — a seam's gate here, the point stepping back behind
+/// the open segment's first picture — waits for the next point, and takes
+/// that point's sets, not the dropped one's: after a switch to a source with
+/// other sets, a generation of the new source's; after a switch to a source
+/// with the init's own sets, none; and on the same source's next point
+/// bringing sets of its own, a generation of those. The dropped point's
+/// track was applied at the next whatever it brought: the new source's first
+/// GOP went out under another source's SPS and PPS, undecodable, until its
+/// next random-access point opened yet another generation.
+#[tokio::test]
+async fn a_rotation_a_dropped_point_left_waiting_takes_the_next_points_sets() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Next {
+        SwitchToOther,
+        SwitchToTheInits,
+        SameSourceChanged,
+    }
+    let idr_with = |tag: u8| vec![AUD.to_vec(), h264_sps(0, tag), h264_pps(0, tag), idr_slice()];
+    for next in [Next::SwitchToOther, Next::SwitchToTheInits, Next::SameSourceChanged] {
+        let mut out = Direct::new().await;
+        out.config.segment_duration_secs = 2.0;
+        for i in 0..60u64 {
+            let key = i % 50 == 0;
+            out.at(false, from(A, if key { sky_idr() } else { p() }), key, BASE + i * PIC_90K, None).await;
+        }
+        // Sets 0xB2 on a point half a second back, behind the open
+        // segment's first picture (50): gated, its rotation left waiting.
+        let back = BASE + 59 * PIC_90K - 45_000;
+        out.at(false, from(A, idr_with(0xB2)), true, back, None).await;
+        let seg = out.state.video_seg.as_ref().unwrap();
+        assert!(seg.awaiting_random_access() && seg.rotation_pending(), "{next:?}");
+        for i in 1..5u64 {
+            out.at(false, from(A, p()), false, back + i * PIC_90K, None).await;
+        }
+        let (source, point) = match next {
+            Next::SwitchToOther => (B, idr_with(0xC3)),
+            Next::SwitchToTheInits => (B, sky_idr()),
+            Next::SameSourceChanged => (A, idr_with(0xC3)),
+        };
+        if next != Next::SameSourceChanged {
+            out.frame_in(DemuxedFrame::Discontinuity).await;
+        }
+        // The next point, well past what the gate left, and a GOP of it.
+        let from_pts = BASE + 70 * PIC_90K;
+        for k in 0..=50u64 {
+            let key = k % 50 == 0;
+            let au = if key { point.clone() } else { p() };
+            out.at(false, from(source, au), key, from_pts + k * PIC_90K, None).await;
+        }
+        let seg = out.state.video_seg.as_ref().unwrap();
+        assert!(!seg.rotation_pending(), "{next:?}");
+        // The track every init of the generation is built from.
+        let sps: Vec<Vec<u8>> = seg.track.param_sets.sps.iter().map(|s| s.nal.clone()).collect();
+        let pps: Vec<Vec<u8>> = seg.track.param_sets.pps.iter().map(|s| s.nal.clone()).collect();
+        if next == Next::SwitchToTheInits {
+            assert_eq!(seg.generation(), 0, "{next:?}: no new generation");
+            assert_eq!((sps, pps), (vec![sky_sps()], vec![sky_pps()]), "{next:?}");
+        } else {
+            assert_eq!(seg.generation(), 1, "{next:?}: one new generation");
+            let want = (vec![h264_sps(0, 0xC3)], vec![h264_pps(0, 0xC3)]);
+            assert_eq!((sps, pps), want, "{next:?}: the next point's sets, not the dropped one's");
+        }
+    }
+}
+
 // ── An input switch's audio, through the whole output (edge#212 items 1, 2) ──
 
 /// One AAC frame at 48 kHz: 1024 samples, 1 920 ticks at 90 kHz.
@@ -1236,7 +1302,7 @@ fn video_sources(seg: &std::collections::BTreeMap<u32, Run>) -> Vec<u8> {
 
 /// Source A, then after a stream discontinuity source B, handed to the
 /// output as its loop hands them on, in the order they arrive on one clock
-/// (90 kHz from 0), on two-second segments.
+/// (90 kHz from 0), on segments of `segment_secs`.
 ///
 /// One picture every [`PIC_90K`] of it, presenting from [`BASE`] on: A's
 /// first `a_pics` — an IDR carrying the capture's sets every 50, a P
@@ -1251,12 +1317,13 @@ fn video_sources(seg: &std::collections::BTreeMap<u32, Run>) -> Vec<u8> {
 /// frames of B's audio were sent.
 async fn switch_with_audio(
     out: &mut Direct,
+    segment_secs: f64,
     a_pics: u64,
     b_pics: u64,
     b_audio: Option<(u64, u64)>,
     b_video: impl Fn(u64) -> (Vec<Vec<u8>>, bool),
 ) -> (u64, Option<u64>, u64) {
-    out.config.segment_duration_secs = 2.0;
+    out.config.segment_duration_secs = segment_secs;
     let mut a_n = 0;
     let mut at = 0;
     for i in 0..a_pics {
@@ -1316,7 +1383,7 @@ async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
         // its audio at once, its first 9 frames behind the published end.
         let (a_pics, b_audio, rap) =
             if behind_published { (70, (0, 114_180), 2) } else { (90, (2, 63_000), 0) };
-        let (at, head, sent) = switch_with_audio(&mut out, a_pics, rap + 101, Some(b_audio), |k| {
+        let (at, head, sent) = switch_with_audio(&mut out, 2.0, a_pics, rap + 101, Some(b_audio), |k| {
             if k >= rap && (k - rap) % 50 == 0 { (sky_idr(), true) } else { (p(), false) }
         })
         .await;
@@ -1368,38 +1435,115 @@ async fn a_switch_cut_before_the_new_audio_publishes_it_at_its_own_times() {
 /// The fragment's wait for the new source's audio is bounded on the new
 /// source's own video: a switch to a source sending none holds the old
 /// source's last second of audio unpublished while the new source's video
-/// runs on 0.8 s — the segment its first random-access point closes, and
-/// one a change of parameter sets cuts there — and publishes it, whole and
-/// once, in the segment the next change cuts 1.04 s on. A wait until the
-/// new audio came held the old tail for good, until shed; on an arrival
-/// clock it ended wherever the host had got to.
+/// runs on 0.52 s — the segment its first random-access point closes, and
+/// the one its next closes there — and publishes it, whole and once, in the
+/// segment its next closes 1.04 s on. A wait until the new audio came held
+/// the old tail for good, until shed; on an arrival clock it ended wherever
+/// the host had got to.
+///
+/// Not across a generation break: where the new source's random-access
+/// point 0.52 s on brings other parameter sets, the segment it closes is
+/// the old generation's last, and the next opens a new init behind an
+/// `#EXT-X-DISCONTINUITY`, where a player starts its timeline again. That
+/// segment carries the old tail to its end; held into the next, it led that
+/// segment's first picture by a second and more.
 #[tokio::test]
 async fn a_switch_to_a_source_without_audio_holds_the_old_tail_for_a_second_of_its_video() {
     use super::param_sets::tests::{h264_pps, h264_sps};
+    for new_sets in [false, true] {
+        let case = if new_sets { "a new generation 0.52 s on" } else { "one generation" };
+        let mut out = Direct::new().await;
+        // Half-second segments, so B's random-access points 0.52 s and
+        // 1.04 s into its video each close one.
+        let (at, _, _) = switch_with_audio(&mut out, 0.5, 90, 27, None, |k| match k {
+            0 | 26 => (sky_idr(), true),
+            13 if new_sets => (vec![AUD.to_vec(), h264_sps(0, 0xB2), h264_pps(0, 0xB2), idr_slice()], true),
+            13 => (sky_idr(), true),
+            _ => (p(), false),
+        })
+        .await;
+        let segs = published_runs(&out.origin);
+        assert_eq!(segs.len(), 4, "{case}: A's GOP, A's cut at B's IDR, B's cut at 0.52 s and at 1.04 s");
+        assert_eq!(video_sources(&segs[2]).len(), 13);
+        assert_eq!(video_sources(&segs[3]).len(), 13);
+        assert_eq!(out.state.video_seg.as_ref().unwrap().generation(), if new_sets { 2 } else { 0 }, "{case}");
+        let hold = ts_48k(at - 90_000);
+        let end = |frames: &[(u64, u32, u8, u32)]| frames.last().map(|f| f.0 + u64::from(f.1));
+        let switch_audio = audio_frames(&segs[1]);
+        assert!(end(&switch_audio).is_some_and(|e| e <= hold && e + 1_024 > hold), "{case}: held at the switch's cut");
+        let a_last = Some((A, ts_48k(at)));
+        let last = |seg: &std::collections::BTreeMap<u32, Run>| audio_frames(seg).last().map(|f| (f.2, f.0));
+        if new_sets {
+            assert_eq!(last(&segs[2]), a_last, "{case}: released to A's last frame where the generation ends");
+            assert_eq!(audio_frames(&segs[3]), [], "{case}: none of it in the new generation");
+        } else {
+            assert_eq!(audio_frames(&segs[2]), [], "{case}: still held 0.52 s into B's video");
+            assert_eq!(last(&segs[3]), a_last, "{case}: released 1.04 s in, to A's last frame");
+        }
+
+        let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
+        let got: Vec<u32> = track.iter().map(|f| f.3).collect();
+        let sent = (at + A_AUDIO_BEHIND - BASE) / AAC_90K + 1;
+        assert_eq!(got, (0..sent as u32).collect::<Vec<_>>(), "{case}: all of A's audio, each frame once");
+        for w in track.windows(2) {
+            assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "{case}: no gap and no overlap");
+        }
+    }
+}
+
+/// A switch whose new source brings other parameter sets: its first
+/// random-access point, which passthrough cuts the segment at, opens a new
+/// init generation, and the next segment goes out behind an
+/// `#EXT-X-DISCONTINUITY` and a new `#EXT-X-MAP`. Its picture comes before
+/// its audio, stamped 700 ms behind its arrival. The old generation's last
+/// segment carries the old source's audio to its end, and the new
+/// generation holds none of it: the new source's frames behind what that
+/// published are dropped, and it joins past the old source's last frame at
+/// its own times. Held short of the second behind the switch, as a
+/// segment in one generation is, the old tail went out in the new
+/// generation's first segment — 0.74 s of it, 1.36 s ahead of that
+/// segment's first picture — and the old generation's last segment's audio
+/// ended that much before its video: a player starting its timeline again
+/// at the discontinuity, on the new segment's earliest decode time, found a
+/// hole either side.
+#[tokio::test]
+async fn a_switch_opening_a_generation_keeps_the_old_audio_in_the_old_one() {
+    use super::param_sets::tests::{h264_pps, h264_sps};
     let mut out = Direct::new().await;
-    let (at, _, _) = switch_with_audio(&mut out, 90, 27, None, |k| match k {
-        0 | 26 => (sky_idr(), true),
-        20 => (vec![AUD.to_vec(), h264_sps(0, 0xB2), h264_pps(0, 0xB2), idr_slice()], true),
-        _ => (p(), false),
+    let b_idr = || vec![AUD.to_vec(), h264_sps(0, 0xB2), h264_pps(0, 0xB2), idr_slice()];
+    let (at, head, sent) = switch_with_audio(&mut out, 2.0, 90, 101, Some((2, 63_000)), |k| {
+        if k % 50 == 0 { (b_idr(), true) } else { (p(), false) }
     })
     .await;
+    let head = head.unwrap();
     let segs = published_runs(&out.origin);
-    assert_eq!(segs.len(), 4, "A's GOP, A's cut at B's IDR, B's cut at 0.8 s and at 1.04 s");
-    assert_eq!(video_sources(&segs[2]).len(), 20);
-    assert_eq!(video_sources(&segs[3]).len(), 6);
-    let hold = ts_48k(at - 90_000);
-    let end = |frames: &[(u64, u32, u8, u32)]| frames.last().map(|f| f.0 + u64::from(f.1));
-    let switch_audio = audio_frames(&segs[1]);
-    assert!(end(&switch_audio).is_some_and(|e| e <= hold && e + 1_024 > hold), "held at the switch's cut");
-    assert_eq!(audio_frames(&segs[2]), [], "still held 0.8 s into B's video");
-    let released = audio_frames(&segs[3]);
-    assert_eq!(released.last().map(|f| (f.2, f.0)), Some((A, ts_48k(at))), "released 1.04 s in, to A's last frame");
+    assert_eq!(segs.len(), 4, "A's GOP, A's cut at B's IDR, two of B's");
+    assert!(video_sources(&segs[1]).iter().all(|&s| s == A));
+    assert!(video_sources(&segs[2]).iter().all(|&s| s == B));
+    let playlist = {
+        let puts = out.origin.puts.lock().unwrap();
+        let (_, body) = puts.iter().rev().find(|(path, _)| path.ends_with(".m3u8")).expect("a playlist");
+        String::from_utf8_lossy(body).into_owned()
+    };
+    let between = &playlist[playlist.find("seg-00001.m4s").unwrap()..playlist.find("seg-00002.m4s").unwrap()];
+    assert!(between.contains("#EXT-X-DISCONTINUITY") && between.contains("init-1.mp4"), "{playlist}");
 
-    let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
-    let got: Vec<u32> = track.iter().map(|f| f.3).collect();
-    let sent = (at + A_AUDIO_BEHIND - BASE) / AAC_90K + 1;
-    assert_eq!(got, (0..sent as u32).collect::<Vec<_>>(), "all of A's audio, each frame once");
-    for w in track.windows(2) {
-        assert_eq!(w[0].0 + u64::from(w[0].1), w[1].0, "no gap and no overlap");
+    // The old generation's last segment: A's audio to its last frame.
+    let switch_audio = audio_frames(&segs[1]);
+    assert_eq!(switch_audio.last().map(|f| (f.2, f.0)), Some((A, ts_48k(at))), "A's audio whole in its generation");
+    let new_generation: Vec<_> = segs[2..].iter().flat_map(audio_frames).collect();
+    assert!(new_generation.iter().all(|f| f.2 == B), "none of A's audio in the new generation");
+
+    // B from its first frame past A's last, at its own times, each once.
+    let joined = (0..sent).find(|&k| head + k * AAC_90K > at).unwrap();
+    assert!(joined > 0, "B's head behind A's last frame");
+    let got: Vec<u32> = new_generation.iter().map(|f| f.3).collect();
+    assert_eq!(got, (joined as u32..got.len() as u32 + joined as u32).collect::<Vec<_>>());
+    for f in &new_generation {
+        assert_eq!(f.0, ts_48k(head + u64::from(f.3) * AAC_90K), "B's frame {} at its own time", f.3);
     }
+    let track: Vec<_> = segs.iter().flat_map(audio_frames).collect();
+    let a_sent = (at + A_AUDIO_BEHIND - BASE) / AAC_90K + 1;
+    assert_eq!(track.iter().filter(|f| f.2 == A).count() as u64, a_sent, "all of A's audio, each frame once");
+    assert!(track.windows(2).all(|w| w[1].0 > w[0].0), "decode times move forward");
 }

@@ -539,6 +539,15 @@ impl VideoSegmenter {
     ///
     /// Nothing changes until that IDR: the samples already queued were coded
     /// against the track in force and stay with it.
+    ///
+    /// The IDR it was asked for at need not be the one it is applied at:
+    /// [`Self::push`] drops a random-access point a wait or a seam's gate
+    /// holds back, and the rotation waits on for the next. A later call
+    /// replaces the track waiting, and [`Self::cancel_rotation`] withdraws
+    /// it — the caller's, which compares the sets each random-access point
+    /// brings, so the track swapped in is the one that point decodes
+    /// against, not the one a point dropped before it — another source's,
+    /// across a stream discontinuity.
     pub fn rotate_track(&mut self, track: VideoTrack) {
         self.pending_track = Some(track);
     }
@@ -546,6 +555,18 @@ impl VideoSegmenter {
     /// True while a rotation is waiting for its IDR.
     pub fn rotation_pending(&self) -> bool {
         self.pending_track.is_some()
+    }
+
+    /// The track a rotation is waiting to swap in ([`Self::rotate_track`]).
+    pub fn pending_track(&self) -> Option<&VideoTrack> {
+        self.pending_track.as_ref()
+    }
+
+    /// Withdraw a rotation still waiting for its IDR
+    /// ([`Self::rotate_track`]): the sets the source now sends are the
+    /// track's own again.
+    pub fn cancel_rotation(&mut self) {
+        self.pending_track = None;
     }
 
     /// Drop every access unit from here until a random-access point that
@@ -566,7 +587,11 @@ impl VideoSegmenter {
     /// queued, and the decode and presentation times, the learned frame step
     /// and a pending track rotation wait for the access unit that ends the
     /// wait. The segment open meanwhile stays open; on the low-latency path
-    /// it publishes no part until the wait ends.
+    /// it publishes no part until the wait ends. A rotation waiting can be
+    /// the old source's — asked for at a random-access point the segmenter
+    /// dropped before the switch — until the caller compares the sets of the
+    /// next random-access point and replaces or withdraws it
+    /// ([`Self::rotate_track`]).
     ///
     /// A seam's wait ([`Self::push`]) running at the discontinuity carries
     /// on as this one, its random-access point still to come past the media

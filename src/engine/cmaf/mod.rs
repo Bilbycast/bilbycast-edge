@@ -3271,12 +3271,13 @@ fn buffer_audio_frames<I: IntoIterator<Item = (Vec<u8>, u64)>>(
             // Only so far behind where the audio was when the switch came as
             // the timeline keeps on one offset (`timeline::OWN_WINDOW_90K`).
             // The timeline measures that from its newest audio, which is at
-            // or past there — old-source frames the demuxer hands on after
-            // the discontinuity only move it on — so nothing it keeps on the
-            // offset falls outside this; what does is a source's return from
-            // an excursion. Measured from there, not from what is buffered
-            // now, which a re-encoder's run-out has moved on past the old
-            // tail.
+            // or past there — the demuxer's clean cut hands on every frame
+            // of the old source's before the discontinuity, and a
+            // re-encoder hands back audio behind what it was fed — so
+            // nothing it keeps on the offset falls outside this; what does
+            // is a source's return from an excursion. Measured from there,
+            // not from what is buffered now, which a re-encoder's run-out
+            // has moved on past the old tail.
             let Some(arm) = state
                 .audio_switch
                 .as_mut()
@@ -3650,9 +3651,13 @@ fn build_muxed_segment_for_seq(
     // track's timescale.
     let boundary_video_dts = seg.base_dts_90k + seg.duration_90k;
     let boundary_audio_ts = boundary_video_dts * a_seg.track.sample_rate as u64 / 90_000;
+    // The push that closed this segment applied a change of parameter sets:
+    // the next segment decodes against another init, behind an
+    // `#EXT-X-DISCONTINUITY` (`CompletedSegment::generation`).
+    let generation_ends = state.video_seg.as_ref().is_some_and(|v| v.generation() != seg.generation);
 
     // Take whatever audio is buffered for this segment's span.
-    let (_a_seq, a_base, a_samples) = take_fragment_audio(state, boundary_audio_ts)?;
+    let (_a_seq, a_base, a_samples) = take_fragment_audio(state, boundary_audio_ts, generation_ends)?;
     if a_samples.is_empty() {
         return None;
     }
@@ -3698,20 +3703,44 @@ fn build_muxed_segment_for_seq(
 /// carries its audio to the boundary as any other; the fragment after the
 /// held one carries what it left.
 ///
+/// Neither holds where the generation ends (`generation_ends`: the push
+/// that closed the segment applied a change of parameter sets — the new
+/// source's, at its first random-access point, as often as not). The
+/// fragment after it opens a new init behind an `#EXT-X-DISCONTINUITY`,
+/// where a player starts its timeline again on that fragment's earliest
+/// decode time: audio held into it led its first picture by the second
+/// held and more, and the old generation's last segment ended that
+/// much short of its video — a hole in a muxed buffer either side of every
+/// such switch (1.36 s each in
+/// `random_access_tests::a_switch_opening_a_generation_keeps_the_old_audio_in_the_old_one`).
+/// The fragment takes its audio to the boundary, and the new source's audio
+/// behind the end of it is dropped, joining past it, as before the switch
+/// rule; a re-anchor's partner behind it is dropped with that, the first
+/// new frame to join decoding against the old audio before it, at the
+/// discontinuity.
+///
 /// Then tell the re-encoder where the published audio ends, which an
 /// unsettled switch re-anchors no further back than.
-fn take_fragment_audio(state: &mut CmafState, boundary_ts: u64) -> Option<(u64, u64, Vec<Sample>)> {
+fn take_fragment_audio(
+    state: &mut CmafState,
+    boundary_ts: u64,
+    generation_ends: bool,
+) -> Option<(u64, u64, Vec<Sample>)> {
     let partner = state.audio_reencoder.as_ref().and_then(AudioReencoder::partner_pending_from);
     let switch = state
         .audio_switch
         .filter(|a| !a.heard && a.video_run_90k < SWITCH_AUDIO_WAIT_90K)
         .map(|a| a.at_90k.wrapping_sub(timeline::OWN_WINDOW_90K.unsigned_abs()) & ((1 << 33) - 1));
     let seg = state.audio_seg.as_mut()?;
-    let boundary = [partner, switch]
-        .into_iter()
-        .flatten()
-        .filter_map(|from| seg.hold_from(from))
-        .fold(boundary_ts, u64::min);
+    let boundary = if generation_ends {
+        boundary_ts
+    } else {
+        [partner, switch]
+            .into_iter()
+            .flatten()
+            .filter_map(|from| seg.hold_from(from))
+            .fold(boundary_ts, u64::min)
+    };
     let taken = seg.take_pending_samples(boundary);
     if let Some(reenc) = state.audio_reencoder.as_mut() {
         reenc.note_published(seg.published_end_90k());
@@ -4209,6 +4238,18 @@ fn passthrough_track_ready(
 /// IRAPs carry PPS0, PPS1 and PPS2 while its slices name PPS0 and PPS1 got an
 /// init holding PPS2 alone — every frame "PPS id out of range"
 /// (bilbycast-edge#204).
+///
+/// A rotation the segmenter has yet to apply is judged again at every
+/// random-access point. One is left waiting where `push` drops the point it
+/// was asked for at — a seam's gate, or a wait for a random-access point
+/// that point does not end (no timestamp of its own) — and the next point
+/// may bring other sets: the same source's next change, or, past a stream
+/// discontinuity, another source's. The track swapped in is built from the
+/// sets of the point it is swapped in at, and a point whose sets the track
+/// already holds withdraws the rotation. Applied at the next point whatever
+/// that brought, the dropped point's track would put a new source's first
+/// GOP after a switch under the old source's sets, undecodable until its
+/// next random-access point opened yet another generation (edge#212).
 #[allow(clippy::too_many_arguments)]
 fn ensure_video_segmenter(
     resume_seq: u64,
@@ -4221,7 +4262,7 @@ fn ensure_video_segmenter(
     output_id: &str,
 ) -> bool {
     if let Some(seg) = slot.as_mut() {
-        if !is_keyframe || seg.rotation_pending() {
+        if !is_keyframe {
             return true;
         }
         // Borrowed, not copied: this runs on every IDR for the life of the
@@ -4230,6 +4271,17 @@ fn ensure_video_segmenter(
             return true;
         };
         if seg.track.param_sets.contains_all(sets) {
+            if seg.rotation_pending() {
+                tracing::info!(
+                    "CMAF output '{}': the parameter-set change waiting for a random-access \
+                     point is withdrawn: the one that came carries the init's own sets",
+                    output_id,
+                );
+                seg.cancel_rotation();
+            }
+            return true;
+        }
+        if seg.pending_track().is_some_and(|t| t.param_sets == *sets) {
             return true;
         }
         let Some(track) = VideoTrack::from_param_sets(codec, sets.clone()) else {

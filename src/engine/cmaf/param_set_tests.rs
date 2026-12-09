@@ -799,9 +799,10 @@ fn an_sps_id_added_mid_stream_keeps_the_first() {
 /// back in one more generation. A switch from another source costs the same
 /// again; a discontinuity under which this source carries on costs nothing,
 /// since its init already holds both. The table cannot tell the lead-in from
-/// the old source's last access unit reaching it after a switch
-/// (`the_old_sources_last_parameter_sets_after_a_discontinuity`), whose sets
-/// the new source's IDR has to drop.
+/// an encoder changing underneath with no discontinuity, its new SPS id on
+/// its IDR, whose old sets the IDR has to drop — or from old sets ahead of a
+/// new source's IDR (`the_old_sources_last_parameter_sets_after_a_discontinuity`,
+/// a shape the demuxer's clean cut no longer brings at a switch).
 #[tokio::test]
 async fn a_lead_in_with_another_sps_id_than_its_idr_loses_its_first_gop() {
     let gop = |out: &mut Out| {

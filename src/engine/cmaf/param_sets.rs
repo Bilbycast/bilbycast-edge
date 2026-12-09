@@ -82,18 +82,23 @@
 //!
 //! What the table cannot tell apart it settles as the rule before edge#212
 //! did. New sets sent ahead of a random-access point under ids none of the
-//! held sets have, replacing nothing — an encoder changed underneath that
-//! renumbers its ids, or a new source after a switch — stay beside the old
-//! sets, as when a random-access point carrying no sets cut nothing. And a
-//! random-access point bringing a new SPS or VPS id defines each kind it
-//! carries, so a source sending SPS0 and PPS0 in an access unit of their own
-//! ahead of an IDR that carries SPS1 and PPS1 loses SPS0 and PPS0 at the
-//! first IDR after the table starts again (an output's start, a
-//! discontinuity, an export window): its pictures naming PPS0 in that GOP
-//! decode against an init without it, and its next lead-in brings them back
-//! in one more generation. Nothing here tells that lead-in from the old
-//! source's last access unit reaching the fresh table after a switch (see
-//! `cmaf::handle_frame`), whose sets the new source's IDR has to drop.
+//! held sets have, replacing nothing, stay beside the old sets, as when a
+//! random-access point carrying no sets cut nothing: nothing tells them from
+//! a source adding an id, so an encoder changed underneath that renumbers
+//! its ids keeps the old ones too. And a random-access point bringing a new
+//! SPS or VPS id defines each kind it carries, so a source sending SPS0 and
+//! PPS0 in an access unit of their own ahead of an IDR that carries SPS1 and
+//! PPS1 loses SPS0 and PPS0 at the first IDR after the table starts again
+//! (an output's start, a discontinuity, an export window): its pictures
+//! naming PPS0 in that GOP decode against an init without it, and its next
+//! lead-in brings them back in one more generation. Nothing here tells that
+//! lead-in from an encoder changing underneath with no discontinuity, its
+//! new SPS id on its random-access point, whose old sets that point has to
+//! drop: kept, the old SPS — the lowest id — would drive the `avcC` profile,
+//! level and dimensions. A switch the output sees no discontinuity for is
+//! that shape too. At a switch it does see, the table starts again, and the
+//! demuxer's clean cut keeps the old source's sets out of it (see
+//! `cmaf::handle_frame`).
 //!
 //! RTMP passthrough feeds the same table, one access unit at a time, for the
 //! `avcC` / `hvcC` its FLV sequence header carries
@@ -1479,18 +1484,21 @@ pub(crate) mod tests {
         assert_eq!((ids(&t.vps), ids(&t.sps), ids(&t.pps)), (vec![0], vec![0, 1], vec![0, 1]));
     }
 
-    /// What starts a sequence where a switch's old sets meet the new
-    /// source's. On a switch that keeps the video PID and codec, the old
-    /// source's last access unit can reach the fresh table after the
-    /// discontinuity, carrying its sets with or without a picture; its ids
-    /// are new to the table and replace nothing, so they open no sequence.
-    /// The new source's sets start one where they ride its random-access
+    /// What starts a sequence where sets that opened none meet an encoder's
+    /// new ones: sets an access unit that is no random-access point brought
+    /// into a fresh table, with or without a picture — a source re-sending
+    /// its sets mid-GOP after a discontinuity of its own, then changing
+    /// encoder. (At an input switch the demuxer's clean cut no longer lets
+    /// the old source's last access unit reach the fresh table:
+    /// `param_set_tests::the_old_sources_last_picture_comes_before_the_discontinuity`.)
+    /// Their ids are new to the table and replace nothing, so they open no
+    /// sequence. The new sets start one where they ride a random-access
     /// point, which then leaves each kind it carries at its own sets, as
     /// every random-access point carrying a kind did before edge#212; or
     /// where they come ahead of it replacing an old set, SPS or PPS, as they
-    /// do when both sources number from 0. Either way the old extras go —
-    /// least of all may an SPS of a lower id than the new source's stay,
-    /// which would drive the `avcC` profile, level and dimensions.
+    /// do when both encoders number from 0. Either way the old extras go —
+    /// least of all may an SPS of a lower id than the new one stay, which
+    /// would drive the `avcC` profile, level and dimensions.
     #[test]
     fn a_random_access_point_or_a_replaced_set_starts_a_sequence() {
         let c = VideoCodec::H264;

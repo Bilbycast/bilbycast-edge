@@ -436,9 +436,11 @@ fn a_switch_behind_what_was_published_joins_at_the_published_end() {
 /// and the new source's first 400 ms were dropped behind it. Not once the
 /// new source's video has run a second without its audio
 /// (`SWITCH_AUDIO_WAIT_90K`), nor once the new audio has come (here,
-/// ahead); audio laid since the switch that is not the new source's —
-/// `silent_fallback`'s silence, buffered as `buffer_audio_frames` alone —
-/// holds it no less.
+/// ahead), nor where the segment ends its init generation (a change of
+/// parameter sets cut it, so the next fragment opens behind an
+/// `#EXT-X-DISCONTINUITY`, where held audio would lead its picture); audio
+/// laid since the switch that is not the new source's — `silent_fallback`'s
+/// silence, buffered as `buffer_audio_frames` alone — holds it no less.
 #[cfg(feature = "fdk-aac")]
 #[test]
 fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
@@ -448,9 +450,10 @@ fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
         Held,
         SilenceLaid,
         WaitedOut,
+        GenerationEnds,
         AudioAhead,
     }
-    for case in [Case::Held, Case::SilenceLaid, Case::WaitedOut, Case::AudioAhead] {
+    for case in [Case::Held, Case::SilenceLaid, Case::WaitedOut, Case::GenerationEnds, Case::AudioAhead] {
         let cfg = config(None);
         let a = source_a(94);
         let a_last = a[93].0;
@@ -483,7 +486,8 @@ fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
             b_part = &b_part[first * 188..];
         }
         // A segment closes, its boundary past everything buffered.
-        let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+        let generation_ends = case == Case::GenerationEnds;
+        let published = rows(take_fragment_audio(&mut state, u64::MAX / 2, generation_ends).expect("a fragment"));
         let published_end = published.last().map(|t| t.0 + t.1).unwrap();
         feed(&mut state, &mut demux, b_part, &cfg, &events, &mut Vec::new());
         let counts = state.audio_switch_counts;
@@ -504,10 +508,10 @@ fn a_segment_closed_before_the_new_audio_leaves_the_old_tail_to_trim() {
                     AudioSwitchCounts { switches: 1, trimmed_90k: trimmed * FRAME_90K, ..Default::default() }
                 );
             }
-            Case::WaitedOut => {
-                assert_eq!(published_end, ts_of(a_last) + FRAME_TS, "a second of the new video on: the whole tail");
+            Case::WaitedOut | Case::GenerationEnds => {
+                assert_eq!(published_end, ts_of(a_last) + FRAME_TS, "{case:?}: the whole tail");
                 let joined = b.iter().position(|(pts, _)| *pts > a_last).unwrap();
-                assert_eq!(counts.dropped_90k, joined as u64 * FRAME_90K, "joined at the published end");
+                assert_eq!(counts.dropped_90k, joined as u64 * FRAME_90K, "{case:?}: joined at the published end");
             }
             Case::AudioAhead => {
                 assert_eq!(published_end, ts_of(head) + FRAME_TS, "nothing held once the new audio came");
@@ -815,7 +819,7 @@ fn a_fragment_taken_before_the_partner_leaves_its_audio_unpublished() {
     assert!(state.audio_reencoder.as_ref().unwrap().partner_pending_from().is_some());
 
     // A segment closes, its boundary past everything buffered.
-    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2, false).expect("a fragment"));
     let published_end = published.last().map(|t| t.0 + t.1).unwrap();
     assert!(published_end <= ts_of(head - FRAME_90K), "the audio from the partner on left unpublished");
 
@@ -833,6 +837,38 @@ fn a_fragment_taken_before_the_partner_leaves_its_audio_unpublished() {
     assert_partnered(&track, head);
     let bodies: Vec<Vec<u8>> = track.iter().map(|t| t.2.clone()).collect();
     assert_decodes(&asc, &bodies, 2, 1_024);
+}
+
+/// Not where that segment ends its init generation: the fragment after it
+/// opens a new init behind an `#EXT-X-DISCONTINUITY`, where a player starts
+/// its timeline again on the fragment's earliest decode time, and the audio
+/// held into it led its first picture. The fragment takes everything
+/// buffered up to its boundary, the run-out with it; the partner, behind
+/// what that published, is dropped, and the new audio joins past it.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_fragment_ending_a_generation_takes_its_audio_to_the_boundary_before_the_partner() {
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(60);
+    let (mut state, _) = reencoded_switch(&cfg, &a);
+    let head = a[59].0 + FRAME_90K - 27_000;
+    let run_out = reencode(&mut state, &cfg, head);
+    let run_out_last = *run_out.last().expect("the run-out");
+    assert!(state.audio_reencoder.as_ref().unwrap().partner_pending_from().is_some());
+
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2, true).expect("a fragment"));
+    assert_eq!(published.last().map(|t| t.0), Some(ts_of(run_out_last)), "the run-out published to its end");
+    assert!(state.audio_seg.as_mut().unwrap().take_pending_samples(u64::MAX).is_none(), "nothing held");
+
+    for k in 1..20 {
+        reencode(&mut state, &cfg, head + k * FRAME_90K);
+    }
+    let counts = state.audio_switch_counts;
+    assert!(counts.dropped_90k > 0, "the partner and the new audio behind the published end dropped: {counts:?}");
+    let pending = buffered(&mut state);
+    assert!(pending[0].0 > ts_of(run_out_last), "the new audio joins past what was published");
+    let track: Vec<_> = published.into_iter().chain(pending).collect();
+    assert!(track.windows(2).all(|w| w[1].0 > w[0].0), "decode times move forward");
 }
 
 /// edge#212 item 2, review round 2: a second switch before the first
@@ -860,7 +896,7 @@ fn a_second_switch_within_a_partners_wait_lands_its_own_partner() {
     assert!(state.audio_reencoder.as_ref().unwrap().partner_pending_from().is_some());
 
     // A segment closes before the second partner comes.
-    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2, false).expect("a fragment"));
     let published_end = published.last().map(|t| t.0 + t.1).unwrap();
     assert!(published_end <= ts_of(head3 - FRAME_90K), "the audio from the partner on left unpublished");
 
@@ -958,7 +994,7 @@ fn a_reencoded_switch_behind_what_was_published_joins_at_the_published_end() {
         let at = state.last_audio_buffered_90k.unwrap();
         // A video segment closes 200 ms before the old audio's end.
         let fragment =
-            |state: &mut CmafState| rows(take_fragment_audio(state, ts_of(at - 18_000)).expect("a fragment"));
+            |state: &mut CmafState| rows(take_fragment_audio(state, ts_of(at - 18_000), false).expect("a fragment"));
         let published = if closed_before_the_switch {
             let published = fragment(&mut state);
             arm_audio_switch(&mut state, &cfg.id);
@@ -1015,7 +1051,7 @@ fn a_reencoded_switch_with_a_segment_closed_before_its_audio_lands_at_its_own_pt
     let a = source_a(60);
     let (mut state, at) = reencoded_switch(&cfg, &a);
     // A video segment closes 200 ms before the old audio's end.
-    let published = rows(take_fragment_audio(&mut state, ts_of(at - 18_000)).expect("a fragment"));
+    let published = rows(take_fragment_audio(&mut state, ts_of(at - 18_000), false).expect("a fragment"));
     let published_end = published.last().map(|t| t.0 + t.1).unwrap();
     assert!(published_end <= ts_of(at - 90_000), "the second behind the switch left unpublished");
 
@@ -1057,7 +1093,7 @@ fn a_switch_with_nothing_pending_settles_where_the_new_audio_joins() {
     let (events, _rx) = crate::manager::events::event_channel();
     let mut demux = TsDemuxer::new(None);
     feed(&mut state, &mut demux, &ts[..second_pat * 188], &cfg, &events, &mut Vec::new());
-    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2).expect("a fragment"));
+    let published = rows(take_fragment_audio(&mut state, u64::MAX / 2, false).expect("a fragment"));
     let published_end = published.last().map(|t| t.0 + t.1).unwrap();
     assert_eq!(published_end, ts_of(a_last) + FRAME_TS);
     feed(&mut state, &mut demux, &ts[second_pat * 188..], &cfg, &events, &mut Vec::new());
