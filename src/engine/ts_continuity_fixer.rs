@@ -170,12 +170,22 @@ impl InputPsiCache {
     /// with a CRC recomputed over the damaged bytes, and a receiver would
     /// have taken them, and its version read as the source's own change
     /// would have made a spurious one.
+    ///
+    /// One with `current_next_indicator` 0 — the table the source will apply
+    /// next, which it may announce beside the one in force — is left out
+    /// too, and goes out as it came. Its version is not the table's: read
+    /// as one, the two alternated under one key, and after a switch every
+    /// repetition of either was taken for a change and took a fresh version,
+    /// so the table in force changed version downstream at every repetition.
     fn note_versions(&mut self, pkt: &[u8]) -> Vec<NativeSection> {
         let pid = ts_pid(pkt);
         let table_id = if pid == PAT_PID { 0x00 } else { 0x02 };
         let mut out = Vec::new();
         for s in sections_in_packet(pkt) {
             if !s.ssi || s.table_id != table_id || s.start + 6 > pkt.len() {
+                continue;
+            }
+            if pkt[s.start + 5] & 0x01 == 0 {
                 continue;
             }
             if s.complete && !verify_psi_crc(pkt, s.start) {
@@ -606,10 +616,12 @@ impl TsContinuityFixer {
     /// goes out as it came, and is still a second change. Before the first
     /// switch nothing is restamped: a flow that never switches sends its
     /// source's PSI byte for byte. Nor is a section that fails its CRC_32:
-    /// it goes out as it came, for receivers to drop. Every version a switch
-    /// or a change takes differs from the one each table last went out with,
-    /// the input's own native ones included, so it is always a change
-    /// downstream.
+    /// it goes out as it came, for receivers to drop. Nor one with
+    /// `current_next_indicator` 0, the table the source will apply next:
+    /// its version is not the one in force, and it goes out as it came.
+    /// Every version a switch or a change takes differs from the one each
+    /// table last went out with, the input's own native ones included, so
+    /// it is always a change downstream.
     pub fn process_packet(&mut self, input_id: &str, packet: &RtpPacket) -> ProcessResult {
         // The clock is read only while a PID is armed.
         let now = if self.pending_di_pids.is_empty() { 0 } else { crate::util::time::now_us() };
@@ -2050,6 +2062,41 @@ mod tests {
             let pkt = make_rtp_packet(&own);
             let out = fixer.process_packet("b", &pkt).forwarded(&pkt);
             assert_eq!(psi_version_of(&out), (1, true), "the switch's stamp, no fresh version");
+        }
+    }
+
+    /// A source announcing its next PMT — a section with
+    /// `current_next_indicator` 0 at version 1 beside the one in force at
+    /// version 0 — keeps one version downstream after a switch: the table in
+    /// force goes out with the switch's stamp at every repetition, and the
+    /// announced one as it came. When the source applies it, that is one
+    /// fresh version. Read as the table's, the two versions alternated, and
+    /// every repetition of either took a fresh one: the table in force
+    /// changed version downstream at every repetition, and every IRD and TS
+    /// demuxer downstream re-read it each time.
+    #[test]
+    fn an_announced_next_table_goes_out_as_it_came() {
+        let (mut fixer, _pat, pmt) = two_inputs();
+        let _ = fixer.on_switch("b");
+        let next_content = build_pmt(0x1000, &[(0x1B, 0x100), (0x0F, 0x101)], 0);
+        let mut next = next_content;
+        next[5 + next[4] as usize + 5] &= !0x01;
+        let next = at_version(next, 1);
+        for _ in 0..3 {
+            let own = make_rtp_packet(&pmt);
+            let out = fixer.process_packet("b", &own).forwarded(&own);
+            assert_eq!(psi_version_of(&out), (1, true), "the table in force: the switch's stamp");
+            let announced = make_rtp_packet(&next);
+            assert!(
+                matches!(fixer.process_packet("b", &announced), ProcessResult::Unchanged),
+                "the announced table as it came"
+            );
+        }
+        // The source applies it.
+        let applied = at_version(next_content, 1);
+        for _ in 0..3 {
+            let pkt = make_rtp_packet(&applied);
+            assert_eq!(psi_version_of(&fixer.process_packet("b", &pkt).forwarded(&pkt)), (2, true));
         }
     }
 

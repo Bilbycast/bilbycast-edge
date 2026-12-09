@@ -271,12 +271,16 @@ broadcast IRDs) do not lose lock during a switch:
    (`TsContinuityFixer::process_packet`). A table whose version the input
    itself changes since — the source really changed its PSI — takes a fresh
    version from the counter, so downstream still sees that change; the next
-   switch stamps past it. Three exceptions: a section that continues into
+   switch stamps past it. Four exceptions: a section that continues into
    another packet (a PMT over 183 bytes) goes out as it came, still a second
    change; a section whose CRC fails goes out as it came, its version
    unread, since restamped it would leave with a valid CRC over damaged
-   bytes; and nothing is restamped before the flow's first switch, so a
-   flow that never switches sends its source's PSI byte for byte. Where one
+   bytes; a section announcing the table the source will apply next
+   (`current_next_indicator` 0) goes out as it came, its version not the
+   one in force (read as one, a source announcing a change alternated two
+   versions under one table, and every repetition took a fresh one); and
+   nothing is restamped before the flow's first switch, so a flow that
+   never switches sends its source's PSI byte for byte. Where one
    edge feeds another, upgrade the upstream edge first: an older one still
    sends two version changes per switch.
 
@@ -867,7 +871,7 @@ When an input carries an MPTS (Multi-Program Transport Stream) and an output wan
 ```
 
 - **TS-native path** (`engine/ts_program_filter.rs`): `TsProgramFilter` consumes raw 188-byte TS packets and emits only those belonging to the selected program. It reads the PAT to find the target's PMT PID, parses that PMT to derive the allowed-PID set (PMT + each ES PID + PCR PID), generates a fresh single-program PAT (using the existing `mpeg2_crc32` for the CRC32 trailer), and drops everything else. State persists across calls so PAT version bumps and programs coming/going mid-stream are handled.
-- **Re-muxing path** (`engine/ts_demux.rs`): `TsDemuxer::new(target_program: Option<u16>)` honours the same selector. When `None`, it reads the PAT, sorts programs by `program_number`, and locks onto the lowest — a deterministic default that replaces the previous "first PMT seen" race. When `Some(N)`, non-target PMTs are ignored entirely. Each PMT of the locked program re-selects its video, audio and SCTE-35 PIDs: a stream a PMT update drops is let go (nothing more is demuxed off its PID, and its partial PES or section is discarded), and one a later PMT lists again is picked up afresh. Until 2026-10 a dropped stream's PID stayed selected, and whatever still came on it was demuxed as that stream. The video's cached parameter sets and stream type are kept until a video stream is picked up again, as across a codec change, for the replay export, which reads the type once a window is demuxed.
+- **Re-muxing path** (`engine/ts_demux.rs`): `TsDemuxer::new(target_program: Option<u16>)` honours the same selector. When `None`, it reads the PAT, sorts programs by `program_number`, and locks onto the lowest — a deterministic default that replaces the previous "first PMT seen" race. When `Some(N)`, non-target PMTs are ignored entirely. Each PMT of the locked program re-selects its video, audio and SCTE-35 PIDs: a stream a PMT update drops is let go (nothing more is demuxed off its PID, and its partial PES or section is discarded), and one a later PMT lists again is picked up afresh. Until 2026-10 a dropped stream's PID stayed selected, and whatever still came on it was demuxed as that stream. The video's cached parameter sets and stream type are kept until a video stream is picked up again, as across a codec change, for the replay export, which reads the type once a window is demuxed. A PMT version change of the locked program, or the program moving to another PMT PID, is a stream discontinuity (`DemuxedFrame::Discontinuity`), and the demuxer cuts there (edge#212): what each PID has in flight comes out ahead of it when provably whole and is dropped otherwise, and each PID's packets continuing a PES begun before it are dropped until its next PES start, so no access unit is made of two sources. It cannot tell an input switch from a PMT change the source makes itself, so the latter costs the same — usually one picture and one audio frame, in every output that reads the flow through the demuxer (RTMP, WebRTC, CMAF, display, SDI, thumbnails), and on CMAF passthrough the video up to the source's next random-access point; before edge#212 the demuxer carried on across it and lost nothing. See [cmaf.md](cmaf.md#after-an-input-switch).
 - **Thumbnail generator** (`engine/thumbnail.rs`): accepts an optional `thumbnail_program_number` on `FlowConfig`. When set, the buffered TS goes through `TsProgramFilter` before being piped to ffmpeg so the manager UI preview matches the chosen program.
 
 FEC (2022-1) and hitless redundancy (2022-7) run **after** the filter, so the receiver's recovery layer protects the filtered SPTS bytes — not the original MPTS.

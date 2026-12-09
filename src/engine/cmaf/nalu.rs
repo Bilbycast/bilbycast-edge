@@ -188,6 +188,19 @@ pub fn h264_is_gradual_refresh(nalus: &[Vec<u8>]) -> bool {
         && h264_recovery_frame_cnt(nalus) != Some(0)
 }
 
+/// Whether an H.264 access unit's first picture is coded intra and is not an
+/// IDR, read as [`h264_is_sei_recovery_point`] reads it, with or without a
+/// recovery point ahead of it. Every such recovery point is one; an open-GOP
+/// source that sends no recovery-point messages starts its GOPs on one too,
+/// which is where the thumbnail ring's wait after an input switch ends when
+/// it carries its SPS (edge#212).
+pub fn h264_first_picture_is_intra(nalus: &[Vec<u8>]) -> bool {
+    nalus
+        .iter()
+        .position(|n| matches!(h264_nal_type(n), 1..=5))
+        .is_some_and(|first| h264_picture_is_intra(&nalus[first..]))
+}
+
 /// The recovery-point message that makes `nalus` a random-access point (see
 /// [`h264_is_sei_recovery_point`]): a reader at its payload, and the
 /// payload's size in RBSP bytes.

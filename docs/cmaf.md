@@ -409,6 +409,23 @@ cost is the new source's pictures up to its first random-access point, as
 long as its GOP: the player holds the old source's last picture meanwhile. On
 the low-latency path no part is published during the wait.
 
+**A PMT version change the source makes itself costs the same.** The
+demuxer cannot tell it from a switch: an encoder that adds an audio track
+or an SCTE-35 PID, or bumps its PMT for any reason, is cut there too. Every
+output reading the flow through the TS demuxer — CMAF, RTMP, WebRTC, the
+display and SDI outputs, the thumbnails — loses what each PID had in flight
+at the PMT unless it was provably whole, usually one picture and one audio
+frame, and passthrough video here then waits for the source's next
+random-access point, up to a GOP of it frozen. A WebRTC passthrough, which
+does not wait, decodes with artefacts until the next random-access point,
+the lost picture having been a reference. A source that changes its PMT more
+often than it sends random-access points publishes no passthrough video at
+all. Before edge#212 the demuxer carried on across such a change and lost
+nothing, which is also how, at a switch, it completed the old source's last
+picture with the new source's bytes. Such changes are rare on contribution
+feeds; a flow that has switched passes them on, each under a fresh version
+(see [architecture.md](architecture.md#input-switching--ts-continuity)).
+
 ### One media timeline, whatever the source does
 
 Every source timestamp goes through the output's timeline

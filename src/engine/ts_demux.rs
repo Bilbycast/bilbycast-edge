@@ -106,6 +106,14 @@ pub enum DemuxedFrame {
     /// PES: on a feed cut at a packet boundary rather than an access-unit
     /// one (a datagram source, a media player's packet bundles), one
     /// picture made of both sources.
+    ///
+    /// A PMT version change the source makes itself, with no switch (an
+    /// encoder adding an audio track or an SCTE-35 PID), cannot be told
+    /// from one and is cut the same way: what was in flight on each PID
+    /// then, usually a picture and an audio frame of the one source, is
+    /// lost to every consumer, where the demuxer used to carry on across
+    /// it. The WebRTC output, which ignores this variant, decodes with
+    /// artefacts until the next IDR when that picture was a reference.
     Discontinuity,
     /// Complete SCTE-35 `splice_info_section` from a PMT stream_type 0x86 PID.
     // The section bytes are read only by the SDI VANC SCTE-35 injection path
