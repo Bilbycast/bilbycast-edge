@@ -274,10 +274,8 @@ async fn run_drainer(
     cancel: CancellationToken,
 ) {
     let delay_us = delay_ms as u64 * 1000;
-    // DelayBuffer auto-capacity rule: 2 000 pkt/s × (delay + 2 s)
-    // headroom. Same heuristic the per-output delay buffer uses.
-    let max_capacity = DelayBuffer::auto_capacity(delay_ms as u64);
-    let mut buffer = DelayBuffer::new(delay_ms as u64, max_capacity);
+    // Bounded by bytes, as the per-output delay buffer is.
+    let mut buffer = DelayBuffer::new(delay_ms as u64);
     let release_sleep = tokio::time::sleep(std::time::Duration::from_secs(86400));
     tokio::pin!(release_sleep);
     loop {
@@ -302,7 +300,9 @@ async fn run_drainer(
                 break;
             }
             r = rx.recv() => match r {
-                Some(p) => buffer.push(p),
+                Some(p) => {
+                    buffer.push(p);
+                }
                 None => {
                     // All senders dropped — flush remaining and exit.
                     for p in buffer.drain_ready(u64::MAX) {

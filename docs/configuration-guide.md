@@ -2586,7 +2586,7 @@ Every datagram carries seven TS packets (1328 bytes with its RTP header) under t
 | `fec_encode` | object | No | `null` | SMPTE 2022-1 FEC encode parameters. See [FEC Configuration](#smpte-2022-1-fec-configuration). |
 | `dscp` | integer | No | `46` | DSCP value for QoS marking (RP 2129 C10). Range 0-63. Default 46 = Expedited Forwarding (RFC 4594). |
 | `program_number` | integer | No | `null` | MPTS → SPTS program filter. `null` = full MPTS passthrough; `Some(N)` = forward only program N as a rewritten single-program TS. Applied before FEC, so the receiver's FEC protects the filtered SPTS. Must be `> 0`. See [MPTS → SPTS filtering](#mpts--spts-filtering). |
-| `delay` | object | No | `null` | Output delay for stream synchronization. Modes: `{"mode":"fixed","ms":N}` adds constant delay; `{"mode":"target_ms","ms":N}` targets end-to-end latency (self-adjusting); `{"mode":"target_frames","frames":N,"fallback_ms":M}` targets latency in video frames (auto-detected fps). |
+| `delay` | object | No | `null` | Output delay for stream synchronization. See [Output delay](#output-delay). Modes: `{"mode":"fixed","ms":N}` and `{"mode":"target_ms","ms":N}` (the same delay: each packet leaves `ms` after the input received it); `{"mode":"target_frames","frames":N,"fallback_ms":M}` (that many video frames at the detected frame rate). |
 | `egress_pacing` | string | No | auto | Egress pacing model for the wire emitter: `"forward"` (emit at input cadence, no re-pacing; lowest latency, recommended for clean upstreams), `"pcr"` (open-loop re-pacing at PCR-implied instants, for SMPTE 2022-7 dual-leg coherence / strict-T-STD receivers / bond-reassembled cadence), `"servo"` (closed-loop release-rate servo for a genuinely bursty unpaced ingress). **Unset = auto**: resolves to `"pcr"` when the flow has a `bonded` input, else `"forward"` (see [Egress pacing auto-resolution](#egress-pacing-auto-resolution)). A bounded residence cap guards against latency runaway in every mode. Manager-configurable; UI gated on the `egress_pacing` capability. An output with `video_encode` stays `"forward"` under auto, and the edge raises `egress_pcr_accuracy_exceeded` when its PCR send jitter is above 30 ms — see [Outputs that re-encode video](#outputs-that-re-encode-video). |
 | `cbr_pad_to_kbps` | integer | No | `null` | Pad the output to a constant wire bitrate (kbps) by injecting PID `0x1FFF` NULL packets between the transcoder pipeline and the wire emitter, so the rate is stable regardless of the encoder's natural VBR output — for downstream multiplexers and legacy receivers that expect CBR. Range **1000–1000000**. When the output declares `audio_encode.bitrate_kbps` and/or `video_encode.bitrate_kbps`, the target must exceed their sum by at least **5 %**: a target at or below the encoder budget would never inject a single NULL, so it is rejected at save time rather than silently doing nothing. **Incompatible with `epoch_lock`** — see [Epoch-locked egress](#epoch-locked-egress-cross-node-alignment). |
 | `egress_buffer_ms` | integer | No | `null` | Servo de-jitter cushion (ms of content). **Only valid with `egress_pacing: "servo"`** — rejected otherwise. Seeds and holds ~this much content in the egress queue, absorbing arrival jitter at the cost of that latency. Range 20-2000. `null` = no cushion (servo rate-trims only). |
@@ -2597,9 +2597,48 @@ Every datagram carries seven TS packets (1328 bytes with its RTP header) under t
 - `dest_addr`, `bind_addr`, and `interface_addr` must all use the same address family.
 - `dscp` must be 0-63.
 - `program_number` must be `> 0` if set (program_number 0 is reserved for the NIT).
-- `delay`: `fixed` ms 0-10000; `target_ms` ms 1-10000; `target_frames` frames 0.01-300, fallback_ms 0-10000.
+- `delay`: `fixed` ms 0-10000; `target_ms` ms 1-10000; `target_frames` frames 0.01-300, fallback_ms 0-10000. Refused where a write brings or changes it (see [Output delay](#output-delay)); a `config.json` already holding one outside these loads.
 - `egress_buffer_ms` requires `egress_pacing: "servo"` and must be 20-2000 ms.
 - `epoch_lock` requires an explicit `egress_pacing: "pcr"` and a flow that satisfies every condition in [Epoch-locked egress](#epoch-locked-egress-cross-node-alignment).
+
+#### Output delay
+
+The `delay` block on a UDP, RTP, SRT or RIST output holds each packet in a
+per-output buffer and releases it a set time after **the input received
+it** (`recv_time_us + delay`). Use it to line up parallel outputs whose
+processing differs, a clean feed beside a commentary-processed one for
+instance.
+
+- `fixed` and `target_ms` run the same code: each packet leaves `ms` after
+  the input received it, whatever the processing ahead of the buffer took,
+  so the output's latency from the input is `ms`, not `ms` on top of the
+  processing. A packet that reaches the buffer later than that leaves at
+  once. `fixed` takes 0 (no delay); `target_ms` does not.
+- `target_frames` is `frames` video frames at the frame rate media analysis
+  detects within 5 s of the output's start, or `fallback_ms` when none is
+  detected (no fallback: no delay). It is worked out once, when the output
+  starts; a later frame-rate change does not move it.
+
+**Ranges.** `fixed` 0-10000 ms, `target_ms` 1-10000 ms, `target_frames`
+0.01-300 frames with `fallback_ms` 0-10000. `POST` / `PUT /api/v1/outputs`,
+`PUT /api/v1/config` and the manager's `create_output`, `update_output`,
+`add_output` and `update_config` refuse a delay outside them, but only
+where the write brings the delay or changes it: an output that already
+holds one, from a release that took any value, keeps it through an edit
+or a whole-config push that leaves it alone, and the load takes it.
+
+**Memory.** The buffer holds up to 64 MiB per output, each packet charged
+its payload and its slot (under 100 bytes): about 50 Mbit/s of TS at a 10 s
+delay, 100 Mbit/s at 5 s. Past that it drops the oldest packets, which are
+the ones due next. Each drop counts into the output's `packets_dropped`,
+and the first of an overflow episode raises a Warning
+`output_delay_overflow` (re-armed once 60 s of the stream pass with nothing
+dropped). A delay the bound cannot hold at the stream's rate drops every
+packet before it is due, so the output sends nothing until the rate falls:
+shorten the delay. Until edge#235 the bound was a packet count,
+`max((delay_s + 2) * 2000, 16384)`, so a 10 s delay held 24 000 datagrams
+(about 25 Mbit/s), and what it dropped was counted nowhere and reported by
+nothing.
 
 #### Egress pacing auto-resolution
 

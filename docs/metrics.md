@@ -53,7 +53,7 @@ Emitted unconditionally at the top of every scrape.
 | `bilbycast_edge_flow_input_fec_recovered_total` | counter | `flow_id` | Packets rebuilt by 2022-1 FEC. A single-leg RTP input counts only what it publishes: a rebuilt packet ahead of every packet it has already published (a late one is withheld and not counted). A 2022-7 RTP input counts every packet an FEC datagram on either leg rebuilds, whether or not the other leg delivered it, and not those rebuilt as a media packet arrives. |
 | `bilbycast_edge_flow_output_packets_total` | counter | `flow_id,output_id` | Packets emitted per output. |
 | `bilbycast_edge_flow_output_bytes_total` | counter | `flow_id,output_id` | Bytes emitted per output. |
-| `bilbycast_edge_flow_output_packets_dropped` | counter | `flow_id,output_id` | Packets dropped by a slow output subscriber. |
+| `bilbycast_edge_flow_output_packets_dropped` | counter | `flow_id,output_id` | Packets dropped by a slow output subscriber, and packets an output `delay` buffer dropped past its 64 MiB bound. |
 | `bilbycast_edge_flow_output_latency_us` | gauge | `flow_id,output_id,stat` | End-to-end output latency (µs), one series each for `stat="min"`/`"avg"`/`"max"`. Emitted only when the output has a latency sample. |
 | `bilbycast_edge_flow_output_latency_frames` | gauge | `flow_id,output_id` | The same latency expressed in video frames. Emitted only when the frame duration is known. |
 

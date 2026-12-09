@@ -3298,6 +3298,11 @@ async fn execute_command(
                 // the runtime at all. NOT authoritative — see the re-check below.
                 validate_port_conflicts_with_output(&cfg, &output)
                     .map_err(|e| CommandError::with_code(e.to_string(), "port_conflict"))?;
+                crate::config::validation::validate_changed_output_delay(
+                    cfg.outputs.iter().find(|o| o.id() == output.id()),
+                    &output,
+                )
+                .map_err(|e| CommandError::from_validation("Invalid output config", e))?;
                 // An existing id keeps its stored flag, which `activate_output`
                 // owns; a command with no `active` key parses as true. A new id
                 // takes the value it was given.
@@ -3848,6 +3853,8 @@ async fn execute_command(
             let output: OutputConfig = serde_json::from_value(action["output"].clone())
                 .map_err(|e| format!("Invalid output config: {e}"))?;
             validate_output(&output).map_err(|e| CommandError::from_validation("Invalid output", e))?;
+            crate::config::validation::validate_changed_output_delay(None, &output)
+                .map_err(|e| CommandError::from_validation("Invalid output", e))?;
             tracing::info!("Manager command: create output '{}' ({})", output.id(), output.type_name());
             let mut cfg = app_config.write().await;
             validate_port_conflicts_with_output(&cfg, &output)
@@ -3882,6 +3889,8 @@ async fn execute_command(
             let mut cfg = app_config.write().await;
             let idx = cfg.outputs.iter().position(|o| o.id() == output_id)
                 .ok_or_else(|| format!("Output '{output_id}' not found"))?;
+            crate::config::validation::validate_changed_output_delay(Some(&cfg.outputs[idx]), &output)
+                .map_err(|e| CommandError::from_validation("Invalid output", e))?;
             validate_port_conflicts_with_output(&cfg, &output)
                 .map_err(|e| CommandError::with_code(e.to_string(), "port_conflict"))?;
             let old_output = cfg.outputs[idx].clone();
@@ -4155,6 +4164,8 @@ async fn execute_command(
             validate_config(&new_config).map_err(|e| CommandError::from_validation("Invalid config", e))?;
             crate::config::validation::validate_changed_assemblies_psi(&old_config, &new_config)
                 .map_err(|e| CommandError::with_code(format!("Invalid config: {e}"), PsiTooLarge::CODE))?;
+            crate::config::validation::validate_changed_output_delays(&old_config, &new_config)
+                .map_err(|e| CommandError::from_validation("Invalid config", e))?;
             hitless_repairs.report(flow_manager.event_sender());
             aac_repairs.report(flow_manager.event_sender());
             rtsp_repairs.report(flow_manager.event_sender());
@@ -12389,5 +12400,67 @@ mod psi_limit_tests {
         assert_eq!(config.flows[0].name, "Held, renamed");
         assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)), "the held flow as it was");
         assert!(fm.get_runtime("new").is_none() && fm.get_runtime("held").is_none());
+    }
+}
+
+#[cfg(test)]
+mod output_delay_range_tests {
+    //! edge#235 on the WS commands that write an output: a `delay` outside
+    //! its documented range is refused where the command brings or changes
+    //! it, and one a stored output already holds is taken.
+    use super::output_diff_live_flow_tests::fm;
+    use super::*;
+    use crate::config::models::OutputConfig;
+
+    fn output(id: &str, name: &str, delay: serde_json::Value) -> OutputConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "type": "udp", "dest_addr": "127.0.0.1:29942", "delay": delay
+        }))
+        .expect("output fixture")
+    }
+
+    #[tokio::test]
+    async fn the_commands_refuse_a_new_or_changed_delay_out_of_range() {
+        let fm = fm();
+        let tm = Arc::new(TunnelManager::new(fm.event_sender().clone()));
+        let sixty_s = serde_json::json!({ "mode": "fixed", "ms": 60_000 });
+        // Held from before the check, as a `config.json` loaded at boot.
+        let cfg = Arc::new(RwLock::new(AppConfig {
+            outputs: vec![output("held", "held", sixty_s.clone())],
+            ..Default::default()
+        }));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config_path, secrets_path) = (dir.path().join("config.json"), dir.path().join("secrets.json"));
+        let webrtc = WebrtcRegistry::default();
+        let command = async |action_type: &str, action: serde_json::Value| {
+            execute_command(action_type, &action, &fm, &tm, &cfg, &config_path, &secrets_path, &webrtc).await
+        };
+        let refused = |result: Result<Option<serde_json::Value>, CommandError>, what: &str| {
+            let e = result.expect_err("refused");
+            assert_eq!(e.code.as_deref(), Some("validation_error"));
+            assert!(e.message.contains(what), "{}", e.message);
+        };
+
+        let new = serde_json::to_value(output("new", "new", sixty_s.clone())).expect("serialise");
+        refused(command("create_output", serde_json::json!({ "output": new })).await, "0-10000 ms");
+        let changed = output("held", "held", serde_json::json!({ "mode": "target_frames", "frames": 400.0 }));
+        refused(
+            command("update_output", serde_json::json!({ "output_id": "held", "output": changed })).await,
+            "0.01-300",
+        );
+        let renamed = output("held", "renamed", sixty_s.clone());
+        let taken = command("update_output", serde_json::json!({ "output_id": "held", "output": renamed })).await;
+        assert!(taken.is_ok(), "an edit that leaves the delay alone: {:?}", taken.err().map(|e| e.message));
+
+        let mut push = serde_json::to_value(&*cfg.read().await).expect("serialise");
+        push["device_name"] = "renamed".into();
+        let taken = command("update_config", serde_json::json!({ "config": push.clone() })).await;
+        assert!(taken.is_ok(), "a held delay left as it was: {:?}", taken.err().map(|e| e.message));
+        push["outputs"]
+            .as_array_mut()
+            .expect("outputs")
+            .push(serde_json::to_value(output("new", "new", serde_json::json!({ "mode": "fixed", "ms": 10_001 }))).expect("serialise"));
+        refused(command("update_config", serde_json::json!({ "config": push })).await, "Output 'new'");
+        assert_eq!(cfg.read().await.outputs, vec![output("held", "renamed", sixty_s)], "nothing else saved");
     }
 }

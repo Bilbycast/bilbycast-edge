@@ -3689,6 +3689,68 @@ pub(crate) fn validate_changed_assemblies_psi(old: &AppConfig, new: &AppConfig) 
     Ok(())
 }
 
+/// Longest output `delay` in milliseconds: `fixed` and `target_ms`, and a
+/// `target_frames` delay's `fallback_ms`.
+const MAX_OUTPUT_DELAY_MS: u64 = 10_000;
+/// Range of a `target_frames` delay's `frames`.
+const OUTPUT_DELAY_FRAMES: std::ops::RangeInclusive<f64> = 0.01..=300.0;
+
+/// The `delay` of an output type that has one (UDP, RTP, SRT, RIST).
+fn output_delay(output: &OutputConfig) -> Option<&OutputDelay> {
+    match output {
+        OutputConfig::Udp(c) => c.delay.as_ref(),
+        OutputConfig::Rtp(c) => c.delay.as_ref(),
+        OutputConfig::Srt(c) => c.delay.as_ref(),
+        OutputConfig::Rist(c) => c.delay.as_ref(),
+        _ => None,
+    }
+}
+
+/// Refuse an output `delay` outside its documented range — `fixed` ms
+/// 0–10000, `target_ms` ms 1–10000, `target_frames` frames 0.01–300 with
+/// `fallback_ms` 0–10000 — when `output` brings it or changes it from what
+/// `held`, the stored definition of that id, carries. Called by `POST` /
+/// `PUT /api/v1/outputs` and the WS `create_output`, `update_output` and
+/// `add_output`. Not by [`validate_output`], which the load runs: earlier
+/// releases took any value, and a delay the output's buffer cannot hold at
+/// its rate is reported when it runs (`output_delay_overflow`) rather than
+/// stopping the node.
+pub(crate) fn validate_changed_output_delay(held: Option<&OutputConfig>, output: &OutputConfig) -> Result<()> {
+    let Some(delay) = output_delay(output) else {
+        return Ok(());
+    };
+    if held.and_then(output_delay) == Some(delay) {
+        return Ok(());
+    }
+    let id = output.id();
+    match delay {
+        OutputDelay::Fixed { ms } if *ms > MAX_OUTPUT_DELAY_MS => {
+            bail!("Output '{id}': delay.ms {ms} out of range; a fixed delay is 0-{MAX_OUTPUT_DELAY_MS} ms")
+        }
+        OutputDelay::TargetMs { ms } if !(1..=MAX_OUTPUT_DELAY_MS).contains(ms) => {
+            bail!("Output '{id}': delay.ms {ms} out of range; a target_ms delay is 1-{MAX_OUTPUT_DELAY_MS} ms")
+        }
+        OutputDelay::TargetFrames { frames, .. } if !OUTPUT_DELAY_FRAMES.contains(frames) => {
+            bail!("Output '{id}': delay.frames {frames} out of range; a target_frames delay is 0.01-300 frames")
+        }
+        OutputDelay::TargetFrames { fallback_ms: Some(ms), .. } if *ms > MAX_OUTPUT_DELAY_MS => {
+            bail!("Output '{id}': delay.fallback_ms {ms} out of range; it is 0-{MAX_OUTPUT_DELAY_MS} ms")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`validate_changed_output_delay`] for a whole config (`PUT
+/// /api/v1/config`, WS `update_config`), over each of its outputs against
+/// the output of that id `old` holds, so a config the manager replays with
+/// a delay an earlier release accepted is not refused for it.
+pub(crate) fn validate_changed_output_delays(old: &AppConfig, new: &AppConfig) -> Result<()> {
+    for output in &new.outputs {
+        validate_changed_output_delay(old.outputs.iter().find(|o| o.id() == output.id()), output)?;
+    }
+    Ok(())
+}
+
 fn validate_flow_assembly(
     assembly: &crate::config::models::FlowAssembly,
     flow_input_ids: &[String],
@@ -16575,5 +16637,75 @@ mod tests {
 
         let again = repair_rtsp_inputs(&mut config);
         assert!(again.is_empty() && again.url_problems.len() == 2, "nothing left to repair; the URLs still reported");
+    }
+}
+
+#[cfg(test)]
+mod output_delay_range_tests {
+    //! edge#235: an output `delay` outside its documented range is refused
+    //! where a write brings or changes it, never at load.
+    use super::*;
+
+    fn output(id: &str, delay: serde_json::Value) -> OutputConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "type": "udp", "dest_addr": "127.0.0.1:29940", "delay": delay
+        }))
+        .expect("output fixture")
+    }
+
+    fn refused(delay: serde_json::Value) -> String {
+        validate_changed_output_delay(None, &output("o", delay))
+            .expect_err("refused")
+            .to_string()
+    }
+
+    #[test]
+    fn each_mode_is_held_to_its_documented_range() {
+        let taken = |delay: serde_json::Value| validate_changed_output_delay(None, &output("o", delay));
+        for delay in [
+            serde_json::json!({ "mode": "fixed", "ms": 0 }),
+            serde_json::json!({ "mode": "fixed", "ms": 10_000 }),
+            serde_json::json!({ "mode": "target_ms", "ms": 1 }),
+            serde_json::json!({ "mode": "target_ms", "ms": 10_000 }),
+            serde_json::json!({ "mode": "target_frames", "frames": 0.01 }),
+            serde_json::json!({ "mode": "target_frames", "frames": 300.0, "fallback_ms": 10_000 }),
+            serde_json::json!({ "mode": "target_frames", "frames": 3.0, "fallback_ms": 0 }),
+        ] {
+            assert!(taken(delay.clone()).is_ok(), "{delay}");
+        }
+        assert!(refused(serde_json::json!({ "mode": "fixed", "ms": 10_001 })).contains("0-10000 ms"));
+        assert!(refused(serde_json::json!({ "mode": "target_ms", "ms": 0 })).contains("1-10000 ms"));
+        assert!(refused(serde_json::json!({ "mode": "target_ms", "ms": 600_000 })).contains("1-10000 ms"));
+        assert!(refused(serde_json::json!({ "mode": "target_frames", "frames": 0.0 })).contains("0.01-300"));
+        assert!(refused(serde_json::json!({ "mode": "target_frames", "frames": 301.0 })).contains("0.01-300"));
+        assert!(
+            refused(serde_json::json!({ "mode": "target_frames", "frames": 3.0, "fallback_ms": 10_001 }))
+                .contains("fallback_ms")
+        );
+    }
+
+    /// A stored output keeps a delay an earlier release accepted through an
+    /// edit that leaves it alone and through a whole config that carries it
+    /// unchanged; changing it, or a new output with one, is refused. The
+    /// load takes it.
+    #[test]
+    fn a_held_delay_is_judged_only_when_it_changes() {
+        let held = output("held", serde_json::json!({ "mode": "fixed", "ms": 60_000 }));
+        let mut renamed = held.clone();
+        if let OutputConfig::Udp(c) = &mut renamed {
+            c.name = "renamed".into();
+        }
+        assert!(validate_changed_output_delay(Some(&held), &renamed).is_ok());
+        let changed = output("held", serde_json::json!({ "mode": "fixed", "ms": 60_001 }));
+        assert!(validate_changed_output_delay(Some(&held), &changed).is_err());
+
+        let old = AppConfig { outputs: vec![held.clone()], ..Default::default() };
+        assert!(validate_config(&old).is_ok(), "the load is not stricter");
+        let mut new = old.clone();
+        new.device_name = Some("renamed".into());
+        assert!(validate_changed_output_delays(&old, &new).is_ok());
+        new.outputs.push(output("new", serde_json::json!({ "mode": "target_ms", "ms": 20_000 })));
+        let err = validate_changed_output_delays(&old, &new).expect_err("refused").to_string();
+        assert!(err.contains("Output 'new'"), "{err}");
     }
 }

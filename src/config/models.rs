@@ -3917,26 +3917,27 @@ pub const MAX_EPOCH_LOCK_OFFSET_MS: u32 = 800;
 
 /// Configurable output delay for stream synchronization.
 ///
-/// Supports three modes:
-/// - **Fixed**: adds a constant delay in milliseconds on top of the base latency.
-/// - **TargetMs**: sets a target end-to-end latency in milliseconds. The system
-///   holds each packet until `recv_time_us + target` has elapsed, so the total
-///   output latency converges on the target regardless of base latency variations.
-/// - **TargetFrames**: like `TargetMs` but the target is expressed in video frames.
-///   Converted to milliseconds using the detected video frame rate. Falls back to
-///   `fallback_ms` if no frame rate is detected within 5 seconds of output start.
+/// Every mode holds each packet until `recv_time_us + delay` — `delay` after
+/// the input received it — so the output's latency from the input is the
+/// delay, not the delay on top of the processing ahead of the buffer:
+/// - **Fixed** and **TargetMs** run the same code; `Fixed` also takes 0.
+/// - **TargetFrames**: the delay is expressed in video frames, converted to
+///   milliseconds at the frame rate detected within 5 seconds of output start
+///   (once, at start), else `fallback_ms`.
+///
+/// The ranges on each field are refused by the write routes
+/// (`validation::validate_changed_output_delay`), not at load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode")]
 pub enum OutputDelay {
-    /// Fixed delay added on top of the existing processing latency.
+    /// Each packet leaves `ms` after the input received it.
     #[serde(rename = "fixed")]
     Fixed {
         /// Delay in milliseconds (0–10000).
         ms: u64,
     },
-    /// Target end-to-end latency. Each packet is released exactly this many
-    /// milliseconds after it was received at the input, dynamically absorbing
-    /// base latency variations.
+    /// Each packet leaves `ms` after the input received it — the same delay
+    /// as `Fixed`.
     #[serde(rename = "target_ms")]
     TargetMs {
         /// Target end-to-end latency in milliseconds (1–10000).
@@ -3948,8 +3949,8 @@ pub enum OutputDelay {
     TargetFrames {
         /// Number of frames of end-to-end latency (0.01–300.0).
         frames: f64,
-        /// Fallback delay in milliseconds if no frame rate is detected
-        /// within 5 seconds of output start.
+        /// Fallback delay in milliseconds (0–10000) if no frame rate is
+        /// detected within 5 seconds of output start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback_ms: Option<u64>,
     },

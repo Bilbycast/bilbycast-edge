@@ -381,7 +381,7 @@ pub fn spawn_rtp_output(
 
     tokio::spawn(async move {
         let result = if config.redundancy.is_some() {
-            rtp_output_redundant_loop(&config, &mut rx, output_stats, cancel, frame_rate_rx, active_input_rx).await
+            rtp_output_redundant_loop(&config, &mut rx, output_stats, cancel, frame_rate_rx, &events, active_input_rx).await
         } else {
             rtp_output_loop(&config, &mut rx, output_stats, cancel, frame_rate_rx, &events, active_input_rx).await
         };
@@ -732,7 +732,7 @@ async fn rtp_output_loop(
                         };
 
                         if let Some(ref mut db) = delay_buf {
-                            db.push(packet);
+                            db.push_for_output(packet, &stats, events, &config.id);
                             // Don't send yet — the delay_sleep branch will drain
                         } else {
                             packets_to_send.push(packet);
@@ -868,6 +868,7 @@ async fn rtp_output_redundant_loop(
     stats: Arc<OutputStatsAccumulator>,
     cancel: CancellationToken,
     frame_rate_rx: Option<tokio::sync::watch::Receiver<Option<f64>>>,
+    events: &EventSender,
     // Redundant 2022-7 path is passthrough-only (no replacers); the
     // input-switch watcher would have nothing to flip. Accepted for
     // signature parity with `rtp_output_loop`.
@@ -1083,7 +1084,7 @@ async fn rtp_output_redundant_loop(
                         };
 
                         if let Some(ref mut db) = delay_buf {
-                            db.push(packet);
+                            db.push_for_output(packet, &stats, events, &config.id);
                         } else {
                             packets_to_send.push(packet);
                         }

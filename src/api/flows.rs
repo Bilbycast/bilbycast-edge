@@ -858,6 +858,8 @@ pub async fn replace_config(
     validate_config(&new_config).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     crate::config::validation::validate_changed_assemblies_psi(&config, &new_config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    crate::config::validation::validate_changed_output_delays(&config, &new_config)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     validate_changed_tunnels(&config.tunnels, &new_config.tunnels)?;
     repairs.report(state.flow_manager.event_sender());
     aac_repairs.report(state.flow_manager.event_sender());
@@ -2151,5 +2153,80 @@ mod psi_limit_tests {
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed.into_panic());
         }
+    }
+}
+
+#[cfg(test)]
+mod output_delay_range_tests {
+    //! edge#235 on the REST routes that write an output: a `delay` outside
+    //! its documented range is refused where the write brings or changes it.
+    use super::*;
+
+    use super::whole_config_tests::state;
+    use crate::api::outputs::{create_output, update_output};
+    use crate::config::models::OutputConfig;
+
+    fn output(id: &str, name: &str, delay: serde_json::Value) -> OutputConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "type": "udp", "dest_addr": "127.0.0.1:29941", "delay": delay
+        }))
+        .expect("output fixture")
+    }
+
+    fn refusal<T>(result: Result<T, ApiError>) -> String {
+        match result {
+            Err(ApiError::BadRequest(e)) => e,
+            Err(ApiError::NotFound(e) | ApiError::Conflict(e) | ApiError::Internal(e)) => {
+                panic!("not a 400: {e}")
+            }
+            Ok(_) => panic!("taken"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_routes_refuse_a_new_or_changed_delay_out_of_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _events) = state(dir.path());
+        let sixty_s = serde_json::json!({ "mode": "fixed", "ms": 60_000 });
+        // Held from before the check, as a `config.json` loaded at boot.
+        state.config.write().await.outputs = vec![output("held", "held", sixty_s.clone())];
+
+        let created = create_output(State(state.clone()), RequireAdmin, Json(output("new", "new", sixty_s.clone()))).await;
+        assert!(refusal(created).contains("0-10000 ms"));
+        let changed = update_output(
+            State(state.clone()),
+            RequireAdmin,
+            Path("held".to_string()),
+            Json(output("held", "held", serde_json::json!({ "mode": "target_ms", "ms": 0 }))),
+        )
+        .await;
+        assert!(refusal(changed).contains("1-10000 ms"));
+        let renamed = update_output(
+            State(state.clone()),
+            RequireAdmin,
+            Path("held".to_string()),
+            Json(output("held", "renamed", sixty_s.clone())),
+        )
+        .await;
+        assert!(renamed.is_ok(), "an edit that leaves the delay alone: {}", refusal(renamed));
+
+        let current = state.config.read().await.clone();
+        let whole = |change: &dyn Fn(&mut AppConfig)| {
+            let mut config = current.clone();
+            config.device_name = Some("renamed".into());
+            change(&mut config);
+            serde_json::to_value(config).expect("serialise")
+        };
+        let replaced = replace_config(RequireAdmin, State(state.clone()), Json(whole(&|_| {}))).await;
+        assert!(replaced.is_ok(), "a held delay left as it was: {}", refusal(replaced));
+        let refused = replace_config(
+            RequireAdmin,
+            State(state.clone()),
+            Json(whole(&|c| c.outputs.push(output("new", "new", serde_json::json!({ "mode": "fixed", "ms": 10_001 }))))),
+        )
+        .await;
+        assert!(refusal(refused).contains("Output 'new'"));
+        let outputs = state.config.read().await.outputs.clone();
+        assert_eq!(outputs, vec![output("held", "renamed", sixty_s)], "nothing else saved");
     }
 }

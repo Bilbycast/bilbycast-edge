@@ -6,7 +6,9 @@ use axum::extract::{Path, State};
 
 use crate::config::models::OutputConfig;
 use crate::config::persistence::save_config_split_async;
-use crate::config::validation::{validate_output, validate_port_conflicts_with_output};
+use crate::config::validation::{
+    validate_changed_output_delay, validate_output, validate_port_conflicts_with_output,
+};
 use crate::manager::client::running_flow_listing_output;
 
 use super::auth::RequireAdmin;
@@ -58,6 +60,8 @@ pub async fn create_output(
     Json(output): Json<OutputConfig>,
 ) -> Result<Json<ApiResponse<OutputConfig>>, ApiError> {
     validate_output(&output)
+        .map_err(|e| ApiError::BadRequest(format!("Validation failed: {e}")))?;
+    validate_changed_output_delay(None, &output)
         .map_err(|e| ApiError::BadRequest(format!("Validation failed: {e}")))?;
 
     let mut config = state.config.write().await;
@@ -123,6 +127,8 @@ pub async fn update_output(
         .iter()
         .position(|o| o.id() == output_id)
         .ok_or_else(|| ApiError::NotFound(format!("Output '{output_id}' not found")))?;
+    validate_changed_output_delay(Some(&config.outputs[idx]), &output)
+        .map_err(|e| ApiError::BadRequest(format!("Validation failed: {e}")))?;
 
     // After the existence check, so editing a non-existent output still reports
     // 404 rather than a port conflict against a phantom entity.

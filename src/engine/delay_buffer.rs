@@ -16,14 +16,20 @@
 //! - **Non-blocking**: packets are consumed from the broadcast channel
 //!   immediately; only the socket send is deferred.
 //! - **Zero-copy**: `RtpPacket.data` uses `bytes::Bytes` — moving
-//!   packets into/out of the VecDeque copies only the 40-byte struct.
+//!   packets into/out of the VecDeque copies only the struct, not the
+//!   payload.
 //! - **O(1) amortized** push/pop (VecDeque ring buffer).
-//! - Overflow protection drops the oldest packets when the buffer
-//!   exceeds capacity.
+//! - Bounded by bytes, not packets: past [`DELAY_BUFFER_MAX_BYTES`] the
+//!   oldest packets are dropped, each counted into the output's
+//!   `packets_dropped`, and an overflow episode raises one Warning
+//!   `output_delay_overflow` ([`DelayBuffer::push_for_output`]).
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 
 use super::packet::RtpPacket;
+use crate::manager::events::{EventSender, EventSeverity, category};
+use crate::stats::collector::OutputStatsAccumulator;
 
 /// A FIFO delay buffer that holds packets until their scheduled
 /// release time (`recv_time_us + delay_us`) has passed.
@@ -34,98 +40,163 @@ use super::packet::RtpPacket;
 pub struct DelayBuffer {
     delay_us: u64,
     buffer: VecDeque<RtpPacket>,
-    max_capacity: usize,
     max_bytes: usize,
     queued_bytes: usize,
     overflow_dropped: u64,
     overflow_dropped_bytes: u64,
+    /// `recv_time_us` of the packet whose push last shed one, so the next
+    /// shed can tell whether it continues that overflow episode.
+    last_shed_us: Option<u64>,
 }
 
-/// Byte ceiling for a delay buffer, mirroring the SRT egress queue's
-/// `SRT_SEND_QUEUE_MAX_BYTES`.
+/// Byte bound of a delay buffer, each packet charged its payload and its
+/// slot ([`charge`]).
 ///
-/// [`DelayBuffer::auto_capacity`] is a **packet count**, and its own
-/// rationale reasons in "~2 000 pkt/s" — i.e. it assumes a ~1316 B TS
-/// datagram per slot. That assumption does not hold: an `RtpPacket` is
-/// whatever the publisher produced, and RTMP/RTSP publish a whole access
-/// unit per packet (measured IDRs 123-144 KB). At the 16 384-slot floor
-/// that is ~2.1 GB resident, on the same output whose egress queue is
-/// capped at 8 MiB and five lines below it.
+/// The bound used to be a packet count, `max((delay_s + 2) * 2000, 16384)`,
+/// which reasoned in about 2 000 TS datagrams a second: a 10 s delay held
+/// 24 000 datagrams and dropped packets above about 25 Mbit/s, a 5 s delay
+/// above 34 Mbit/s. Counted in bytes the bound does not depend on the rate
+/// or on the item shape (RTMP / RTSP publish a whole access unit per
+/// packet), and a 10 s delay holds up to about 50 Mbit/s of 1316-byte
+/// datagrams.
 ///
-/// 64 MiB rather than the queue's 8 MiB because this buffer's whole job is
-/// to hold seconds of stream: 2 s of a 200 Mbps contribution feed is 50 MB,
-/// and clipping that would break the feature. It is a backstop against the
-/// item-shape blowup, not a working-set limit — a delay that genuinely needs
-/// more than 64 MiB is misconfigured, and shedding beats an OOM.
+/// 64 MiB because this buffer's whole job is to hold seconds of stream; a
+/// delay that needs more at its rate is past what one output may hold, and
+/// shedding (counted and reported) beats an OOM.
 const DELAY_BUFFER_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Stream time without a shed packet after which the next shed begins a
+/// new overflow episode, with a Warning of its own.
+const OVERFLOW_EPISODE_QUIET_US: u64 = 60_000_000;
+
+/// What a packet costs against [`DELAY_BUFFER_MAX_BYTES`]: its payload and
+/// the slot that holds it.
+fn charge(packet: &RtpPacket) -> usize {
+    packet.data.len() + std::mem::size_of::<RtpPacket>()
+}
+
+/// What one [`DelayBuffer::push`] shed to stay within the bound.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Shed {
+    /// Packets dropped from the front.
+    pub packets: u64,
+    /// Their payload bytes.
+    pub bytes: u64,
+    /// The first shed after [`OVERFLOW_EPISODE_QUIET_US`] without one.
+    pub episode_began: bool,
+}
 
 #[allow(dead_code)]
 impl DelayBuffer {
-    /// Create a new delay buffer.
-    ///
-    /// `delay_ms` is the output delay in milliseconds. `max_capacity`
-    /// limits the buffer size in packets; excess packets are dropped from
-    /// the front (oldest first). A byte ceiling of
-    /// [`DELAY_BUFFER_MAX_BYTES`] applies alongside it — see that constant
-    /// for why a packet count alone is not a memory bound.
-    pub fn new(delay_ms: u64, max_capacity: usize) -> Self {
+    /// Create a delay buffer for `delay_ms`, bounded by
+    /// [`DELAY_BUFFER_MAX_BYTES`].
+    pub fn new(delay_ms: u64) -> Self {
+        Self::bounded(delay_ms, DELAY_BUFFER_MAX_BYTES)
+    }
+
+    fn bounded(delay_ms: u64, max_bytes: usize) -> Self {
         Self {
-            delay_us: delay_ms * 1000,
-            buffer: VecDeque::with_capacity(max_capacity.min(16384)),
-            max_capacity,
-            max_bytes: DELAY_BUFFER_MAX_BYTES,
+            delay_us: delay_ms.saturating_mul(1000),
+            buffer: VecDeque::new(),
+            max_bytes,
             queued_bytes: 0,
             overflow_dropped: 0,
             overflow_dropped_bytes: 0,
+            last_shed_us: None,
         }
     }
 
-    /// Compute a reasonable max capacity for the given delay.
+    /// Enqueue a packet, evicting oldest-first until the byte bound is
+    /// satisfied, and say what was shed.
     ///
-    /// A 1080p50 MPEG-TS stream at ~20 Mbps produces ~1,700 pkt/s;
-    /// at 100 Mbps it's ~9,500 pkt/s. We budget 2,000 pkt/s per
-    /// second of delay plus 2 seconds of headroom.
-    ///
-    /// This is a **packet count and therefore not a memory bound** — the
-    /// per-packet size assumption behind it holds only for TS-datagram
-    /// publishers. [`DELAY_BUFFER_MAX_BYTES`] is the companion bound.
-    pub fn auto_capacity(delay_ms: u64) -> usize {
-        let secs = delay_ms / 1000 + 2;
-        (secs as usize * 2000).max(16384)
-    }
-
-    /// Enqueue a packet, evicting oldest-first until **both** the packet
-    /// count and the byte ceiling are satisfied.
-    ///
-    /// Eviction is from the front so the buffer keeps the newest content,
-    /// matching the pre-existing overflow behaviour. A single packet larger
-    /// than the whole ceiling is still admitted to an empty buffer — the
-    /// alternative is dropping it forever, and a delay buffer that can
-    /// never pass an oversized frame silently blanks the output.
-    pub fn push(&mut self, packet: RtpPacket) {
-        let n = packet.data.len();
-        while self.buffer.len() >= self.max_capacity
-            || (!self.buffer.is_empty() && self.queued_bytes + n > self.max_bytes)
-        {
-            match self.buffer.pop_front() {
-                Some(dropped) => {
-                    self.queued_bytes = self.queued_bytes.saturating_sub(dropped.data.len());
-                    self.overflow_dropped += 1;
-                    self.overflow_dropped_bytes += dropped.data.len() as u64;
-                }
-                None => break,
-            }
+    /// Eviction is from the front so the buffer keeps the newest content.
+    /// A single packet larger than the whole bound is still admitted to an
+    /// empty buffer — the alternative is dropping it forever, and a delay
+    /// buffer that can never pass an oversized frame silently blanks the
+    /// output.
+    pub fn push(&mut self, packet: RtpPacket) -> Shed {
+        let n = charge(&packet);
+        let mut shed = Shed::default();
+        while !self.buffer.is_empty() && self.queued_bytes + n > self.max_bytes {
+            let Some(dropped) = self.buffer.pop_front() else { break };
+            self.queued_bytes = self.queued_bytes.saturating_sub(charge(&dropped));
+            shed.packets += 1;
+            shed.bytes += dropped.data.len() as u64;
+        }
+        if shed.packets > 0 {
+            let now = packet.recv_time_us;
+            shed.episode_began = self
+                .last_shed_us
+                .is_none_or(|last| now.saturating_sub(last) >= OVERFLOW_EPISODE_QUIET_US);
+            self.last_shed_us = Some(now);
+            self.overflow_dropped += shed.packets;
+            self.overflow_dropped_bytes += shed.bytes;
         }
         self.queued_bytes += n;
         self.buffer.push_back(packet);
+        shed
     }
 
-    /// Bytes currently held.
+    /// [`Self::push`] for output `output_id`: every packet shed counts into
+    /// its `packets_dropped`, and the first shed of an overflow episode
+    /// raises a Warning `output_delay_overflow` (category `flow`,
+    /// output-scoped). The episode lasts until
+    /// [`OVERFLOW_EPISODE_QUIET_US`] of stream time passes with nothing
+    /// shed.
+    pub fn push_for_output(
+        &mut self,
+        packet: RtpPacket,
+        stats: &OutputStatsAccumulator,
+        events: &EventSender,
+        output_id: &str,
+    ) {
+        let shed = self.push(packet);
+        if shed.packets == 0 {
+            return;
+        }
+        stats.packets_dropped.fetch_add(shed.packets, Ordering::Relaxed);
+        if shed.episode_began {
+            let delay_ms = self.delay_us / 1000;
+            let held_ms = self.held_us() / 1000;
+            let max_mib = self.max_bytes / (1024 * 1024);
+            tracing::warn!(
+                "Output '{output_id}': delay buffer full at {max_mib} MiB, holding {held_ms} ms \
+                 of its {delay_ms} ms delay; dropping the oldest packets"
+            );
+            events.emit_output_with_details(
+                EventSeverity::Warning,
+                category::FLOW,
+                format!(
+                    "Output '{output_id}': its {delay_ms} ms delay needs more than the delay \
+                     buffer's {max_mib} MiB at this bitrate; the oldest packets are being dropped"
+                ),
+                output_id,
+                serde_json::json!({
+                    "error_code": "output_delay_overflow",
+                    "output_id": output_id,
+                    "delay_ms": delay_ms,
+                    "held_ms": held_ms,
+                    "max_bytes": self.max_bytes,
+                    "dropped_packets": shed.packets,
+                }),
+            );
+        }
+    }
+
+    /// Stream time the buffer spans, oldest packet to newest.
+    fn held_us(&self) -> u64 {
+        match (self.buffer.front(), self.buffer.back()) {
+            (Some(oldest), Some(newest)) => newest.recv_time_us.saturating_sub(oldest.recv_time_us),
+            _ => 0,
+        }
+    }
+
+    /// Bytes currently charged against the bound (payload and slots).
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes
     }
 
-    /// Total bytes shed by either overflow bound.
+    /// Total payload bytes shed by the bound.
     pub fn overflow_dropped_bytes(&self) -> u64 {
         self.overflow_dropped_bytes
     }
@@ -148,7 +219,7 @@ impl DelayBuffer {
     /// Use this to set the `tokio::time::Sleep` deadline. Returns
     /// `recv_time_us + delay_us` of the front packet.
     pub fn next_release_time(&self) -> Option<u64> {
-        self.buffer.front().map(|p| p.recv_time_us + self.delay_us)
+        self.buffer.front().map(|p| p.recv_time_us.saturating_add(self.delay_us))
     }
 
     /// Number of packets currently buffered. No `is_empty()` companion:
@@ -204,9 +275,9 @@ impl<'a> Iterator for DrainReady<'a> {
 
     fn next(&mut self) -> Option<RtpPacket> {
         let front = self.buffer.front()?;
-        if front.recv_time_us + self.delay_us <= self.deadline_us {
+        if front.recv_time_us.saturating_add(self.delay_us) <= self.deadline_us {
             let packet = self.buffer.pop_front()?;
-            *self.queued_bytes = self.queued_bytes.saturating_sub(packet.data.len());
+            *self.queued_bytes = self.queued_bytes.saturating_sub(charge(&packet));
             Some(packet)
         } else {
             None
@@ -223,9 +294,9 @@ impl<'a> Iterator for DrainReady<'a> {
 /// For `TargetFrames`: waits up to 5 seconds for the frame rate to be
 /// detected via the `frame_rate_rx` watch channel. If detected, computes
 /// `target_ms = frames * 1000 / fps`. If not detected, falls back to
-/// `fallback_ms`. The returned `DelayBuffer` also stores the
-/// `frame_rate_rx` so the output loop can periodically check for fps
-/// changes and call `set_delay_us()`.
+/// `fallback_ms`. The delay is worked out once: the `frame_rate_rx` handed
+/// back beside the buffer is held by the output loops and read by none of
+/// them.
 pub async fn resolve_output_delay(
     delay: &crate::config::models::OutputDelay,
     output_id: &str,
@@ -243,7 +314,7 @@ pub async fn resolve_output_delay(
                 "Output '{}': fixed output delay enabled, {} ms",
                 output_id, ms
             );
-            let buf = DelayBuffer::new(*ms, DelayBuffer::auto_capacity(*ms));
+            let buf = DelayBuffer::new(*ms);
             Some((buf, None))
         }
         OutputDelay::TargetMs { ms } => {
@@ -251,7 +322,7 @@ pub async fn resolve_output_delay(
                 "Output '{}': target end-to-end latency enabled, {} ms",
                 output_id, ms
             );
-            let buf = DelayBuffer::new(*ms, DelayBuffer::auto_capacity(*ms));
+            let buf = DelayBuffer::new(*ms);
             Some((buf, None))
         }
         OutputDelay::TargetFrames { frames, fallback_ms } => {
@@ -306,7 +377,7 @@ pub async fn resolve_output_delay(
 
             match resolved_ms {
                 Some(ms) if ms > 0 => {
-                    let buf = DelayBuffer::new(ms, DelayBuffer::auto_capacity(ms));
+                    let buf = DelayBuffer::new(ms);
                     Some((buf, frame_rate_rx))
                 }
                 _ => {
@@ -341,7 +412,7 @@ mod tests {
 
     #[test]
     fn drain_releases_after_delay() {
-        let mut buf = DelayBuffer::new(100, 1024); // 100ms = 100_000us
+        let mut buf = DelayBuffer::new(100); // 100ms = 100_000us
 
         buf.push(make_packet(1_000_000, 1)); // recv at 1.0s
         buf.push(make_packet(1_050_000, 2)); // recv at 1.05s
@@ -367,14 +438,14 @@ mod tests {
 
     #[test]
     fn drain_empty_buffer() {
-        let mut buf = DelayBuffer::new(100, 1024);
+        let mut buf = DelayBuffer::new(100);
         let ready: Vec<_> = buf.drain_ready(1_000_000).collect();
         assert!(ready.is_empty());
     }
 
     #[test]
     fn drain_nothing_ready() {
-        let mut buf = DelayBuffer::new(1000, 1024); // 1 second delay
+        let mut buf = DelayBuffer::new(1000); // 1 second delay
         buf.push(make_packet(1_000_000, 1));
 
         // At 1.5s: not ready yet (1.0 + 1.0 = 2.0)
@@ -385,7 +456,7 @@ mod tests {
 
     #[test]
     fn drain_multiple_at_once() {
-        let mut buf = DelayBuffer::new(100, 1024);
+        let mut buf = DelayBuffer::new(100);
 
         buf.push(make_packet(1_000_000, 1));
         buf.push(make_packet(1_010_000, 2));
@@ -401,15 +472,17 @@ mod tests {
 
     #[test]
     fn overflow_drops_oldest() {
-        let mut buf = DelayBuffer::new(100, 3);
+        let per_packet = charge(&make_packet(0, 0));
+        let mut buf = DelayBuffer::bounded(100, 3 * per_packet);
 
-        buf.push(make_packet(1_000_000, 1));
+        assert_eq!(buf.push(make_packet(1_000_000, 1)), Shed::default());
         buf.push(make_packet(1_010_000, 2));
         buf.push(make_packet(1_020_000, 3));
         assert_eq!(buf.overflow_dropped(), 0);
 
         // Pushing a 4th drops the oldest
-        buf.push(make_packet(1_030_000, 4));
+        let shed = buf.push(make_packet(1_030_000, 4));
+        assert_eq!(shed, Shed { packets: 1, bytes: 4, episode_began: true });
         assert_eq!(buf.overflow_dropped(), 1);
         assert_eq!(buf.len(), 3);
 
@@ -421,7 +494,7 @@ mod tests {
 
     #[test]
     fn clear_empties_buffer() {
-        let mut buf = DelayBuffer::new(100, 1024);
+        let mut buf = DelayBuffer::new(100);
         buf.push(make_packet(1_000_000, 1));
         buf.push(make_packet(1_010_000, 2));
         assert_eq!(buf.len(), 2);
@@ -433,7 +506,7 @@ mod tests {
 
     #[test]
     fn next_release_time_correct() {
-        let mut buf = DelayBuffer::new(200, 1024); // 200ms
+        let mut buf = DelayBuffer::new(200); // 200ms
 
         assert!(buf.next_release_time().is_none());
 
@@ -444,23 +517,6 @@ mod tests {
         // Still returns the front packet's release time
         assert_eq!(buf.next_release_time(), Some(1_200_000));
     }
-
-    #[test]
-    fn auto_capacity_scales() {
-        // 1s delay → (1+2)*2000 = 6000, but min is 16384
-        assert_eq!(DelayBuffer::auto_capacity(1000), 16384);
-        // 10s delay → (10+2)*2000 = 24000
-        assert_eq!(DelayBuffer::auto_capacity(10000), 24000);
-        // 0ms delay → (0+2)*2000 = 4000, but min is 16384
-        assert_eq!(DelayBuffer::auto_capacity(0), 16384);
-    }
-
-    // ── Byte ceiling (issue #98) ──────────────────────────────────────
-    //
-    // `auto_capacity` is a packet count whose rationale assumes a ~1316 B
-    // TS datagram per slot. RTMP/RTSP publish a whole access unit per
-    // packet, so the slot floor of 16 384 is ~2.1 GB at a measured 130 KB
-    // IDR — on the same output whose egress queue is capped at 8 MiB.
 
     fn make_sized_packet(recv_time_us: u64, seq: u16, bytes: usize) -> RtpPacket {
         RtpPacket {
@@ -475,56 +531,64 @@ mod tests {
         }
     }
 
+    /// A packet's slot as well as its payload counts against the bound.
+    const SLOT: usize = std::mem::size_of::<RtpPacket>();
+
+    /// edge#235: a 10 s delay on 40 Mbit/s of 1316-byte datagrams (3 800 a
+    /// second) holds 38 000 of them, about 53 MB. The packet-count bound
+    /// held 24 000 and dropped the oldest — the ones due next — so no
+    /// packet was ever released.
     #[test]
-    fn whole_access_unit_packets_are_bounded_by_bytes_not_slots() {
-        // 16 384 slots x 130 KB would be ~2.1 GB. The byte ceiling must
-        // bind long before the slot count for this publisher class.
-        let cap = DelayBuffer::auto_capacity(2000);
-        let mut buf = DelayBuffer::new(2000, cap);
+    fn a_ten_second_delay_holds_forty_megabits_a_second() {
+        let mut buf = DelayBuffer::new(10_000);
+        let gap_us = 1_000_000 / 3_800;
+        let mut released = 0u32;
+        for i in 0..60_000u32 {
+            let t = u64::from(i) * gap_us;
+            assert_eq!(buf.push(make_sized_packet(t, i as u16, 1316)), Shed::default(), "packet {i}");
+            for p in buf.drain_ready(t) {
+                assert_eq!(p.recv_time_us, u64::from(released) * gap_us, "in order, none missing");
+                assert!(t < p.recv_time_us + 10_000_000 + gap_us, "released when due");
+                released += 1;
+            }
+        }
+        assert!(released > 20_000, "released {released}");
+        assert_eq!(buf.overflow_dropped(), 0);
+        assert!(buf.queued_bytes() <= DELAY_BUFFER_MAX_BYTES);
+    }
+
+    #[test]
+    fn whole_access_unit_packets_are_bounded_by_bytes() {
+        // 1000 access units of 130 KB is ~133 MB; the bound holds 64 MiB.
+        let mut buf = DelayBuffer::new(2000);
         let au = 130 * 1024;
         for i in 0..1000 {
             buf.push(make_sized_packet(i as u64 * 1000, i as u16, au));
         }
         assert!(buf.queued_bytes() <= DELAY_BUFFER_MAX_BYTES);
-        assert!(
-            buf.len() < cap,
-            "the byte ceiling, not the slot count, must be what bound it"
-        );
-        assert!(buf.overflow_dropped() > 0);
-        assert!(buf.overflow_dropped_bytes() > 0);
-    }
-
-    #[test]
-    fn ts_datagram_packets_are_still_bounded_by_slots() {
-        // The pre-existing behaviour for the publisher class the capacity
-        // heuristic was written for must be untouched: 16 384 x 1316 B is
-        // ~21 MB, well under the ceiling, so slots still bind.
-        let mut buf = DelayBuffer::new(0, DelayBuffer::auto_capacity(0));
-        for i in 0..20_000u32 {
-            buf.push(make_sized_packet(i as u64 * 100, i as u16, 1316));
-        }
-        assert_eq!(buf.len(), 16384, "slot cap must be what bound it");
-        assert!(buf.queued_bytes() < DELAY_BUFFER_MAX_BYTES);
+        assert_eq!(buf.len(), DELAY_BUFFER_MAX_BYTES / (au + SLOT));
+        assert_eq!(buf.overflow_dropped(), 1000 - buf.len() as u64);
+        assert_eq!(buf.overflow_dropped_bytes(), buf.overflow_dropped() * au as u64);
     }
 
     #[test]
     fn draining_releases_the_byte_count() {
-        let mut buf = DelayBuffer::new(0, 1024);
+        let mut buf = DelayBuffer::new(0);
         for i in 0..10u32 {
             buf.push(make_sized_packet(i as u64, i as u16, 4096));
         }
-        assert_eq!(buf.queued_bytes(), 10 * 4096);
+        assert_eq!(buf.queued_bytes(), 10 * (4096 + SLOT));
         let drained: Vec<_> = buf.drain_ready(u64::MAX).collect();
         assert_eq!(drained.len(), 10);
         assert_eq!(buf.queued_bytes(), 0, "a full drain must zero the byte count");
         // ...and the buffer is reusable rather than wedged at its ceiling.
         buf.push(make_sized_packet(0, 0, 4096));
-        assert_eq!(buf.queued_bytes(), 4096);
+        assert_eq!(buf.queued_bytes(), 4096 + SLOT);
     }
 
     #[test]
     fn clear_zeroes_the_byte_count() {
-        let mut buf = DelayBuffer::new(1000, 1024);
+        let mut buf = DelayBuffer::new(1000);
         for i in 0..10u32 {
             buf.push(make_sized_packet(i as u64, i as u16, 4096));
         }
@@ -537,13 +601,67 @@ mod tests {
     fn a_packet_larger_than_the_whole_ceiling_is_admitted_to_an_empty_buffer() {
         // Same liveness rule as the SRT egress queue: rejecting it outright
         // would blank the output for that frame forever rather than shed it.
-        let mut buf = DelayBuffer::new(1000, 1024);
+        let mut buf = DelayBuffer::new(1000);
         buf.push(make_sized_packet(0, 0, DELAY_BUFFER_MAX_BYTES + 1));
         assert_eq!(buf.len(), 1);
         assert!(buf.queued_bytes() > DELAY_BUFFER_MAX_BYTES);
         // The next push evicts it rather than growing without bound.
         buf.push(make_sized_packet(1, 1, 1316));
         assert_eq!(buf.len(), 1);
-        assert_eq!(buf.queued_bytes(), 1316);
+        assert_eq!(buf.queued_bytes(), 1316 + SLOT);
+    }
+
+    /// A delay past what microseconds hold in a u64 saturates rather than
+    /// overflowing: nothing is released.
+    #[test]
+    fn a_delay_past_the_clock_range_saturates() {
+        let mut buf = DelayBuffer::new(u64::MAX / 10);
+        buf.push(make_packet(1_000_000, 1));
+        assert_eq!(buf.next_release_time(), Some(u64::MAX));
+        assert_eq!(buf.drain_ready(u64::MAX - 1).count(), 0);
+    }
+
+    /// Sheds count into `packets_dropped`; one Warning per episode, a new
+    /// episode after 60 s of stream time with nothing shed.
+    #[test]
+    fn an_output_counts_what_is_shed_and_is_warned_once_an_episode() {
+        let (events, mut rx) = crate::manager::events::event_channel();
+        let stats = OutputStatsAccumulator::new("o1".into(), "o1".into(), "udp".into());
+        let per_packet = charge(&make_sized_packet(0, 0, 1316));
+        let mut buf = DelayBuffer::bounded(5_000, 10 * per_packet);
+        let push = |buf: &mut DelayBuffer, t: u64| {
+            buf.push_for_output(make_sized_packet(t, 0, 1316), &stats, &events, "o1");
+        };
+        for i in 0..30u64 {
+            push(&mut buf, i * 1_000);
+        }
+        assert_eq!(stats.packets_dropped.load(Ordering::Relaxed), 20);
+        let event = rx.try_recv().expect("a Warning");
+        assert_eq!(event.severity, EventSeverity::Warning);
+        assert_eq!(event.category, category::FLOW);
+        assert_eq!(event.output_id.as_deref(), Some("o1"));
+        let details = event.details.expect("details");
+        assert_eq!(details["error_code"], "output_delay_overflow");
+        assert_eq!(details["delay_ms"], 5_000);
+        assert_eq!(details["held_ms"], 9);
+        assert_eq!(details["max_bytes"], 10 * per_packet);
+        assert!(rx.try_recv().is_err(), "one Warning for the episode");
+
+        // Shedding again within 60 s of the last shed is the same episode.
+        push(&mut buf, 59_000_000);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(buf.drain_ready(u64::MAX).count(), 10);
+        // The eleventh sheds at 100.00001 s, 41 s after the last shed.
+        for i in 0..11u64 {
+            push(&mut buf, 100_000_000 + i);
+        }
+        assert!(rx.try_recv().is_err(), "the same episode");
+        // 60 s with nothing shed: the next shed is a new episode.
+        assert_eq!(buf.drain_ready(u64::MAX).count(), 10);
+        for i in 0..11u64 {
+            push(&mut buf, 160_000_010 + i);
+        }
+        assert_eq!(rx.try_recv().expect("a second Warning").details.unwrap()["error_code"], "output_delay_overflow");
+        assert_eq!(stats.packets_dropped.load(Ordering::Relaxed), 23);
     }
 }
