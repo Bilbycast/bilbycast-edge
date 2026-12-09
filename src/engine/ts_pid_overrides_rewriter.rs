@@ -253,8 +253,15 @@ impl TsPidOverridesRewriter {
     }
 
     /// Parse PAT, learn program → PMT_PID mapping, and seed remaps for
-    /// programs whose entries override `pmt_pid`.
+    /// programs whose entries override `pmt_pid`. A PAT announcing the next
+    /// one (`current_next_indicator` 0) is rewritten on its way out like any
+    /// PAT, but teaches nothing: read as the PAT in force, one naming other
+    /// PMT PIDs took the program's real PMT out of the map, so it went out
+    /// unedited until the next PAT in force.
     fn observe_pat(&mut self, pkt: &[u8]) {
+        if crate::engine::ts_parse::pat_announces_next(pkt) {
+            return;
+        }
         // Skip if the version hasn't bumped.
         let version = pat_version(pkt);
         if version.is_some() && self.last_pat_version == version {
@@ -489,7 +496,13 @@ impl TsPidOverridesRewriter {
             else {
                 continue;
             };
-            self.observe_pmt(&section, program_number);
+            // A PMT announcing the next one (`current_next_indicator` 0) is
+            // rewritten like the PMT in force, but teaches nothing: learned
+            // from, it re-seeded the remaps from the announced streams, and
+            // back, at every repetition.
+            if !crate::engine::ts_parse::announces_next(&section, 0) {
+                self.observe_pmt(&section, program_number);
+            }
             let (Some(o), state) =
                 (self.overrides.get(&program_number), self.programs.get(&program_number))
             else {
@@ -981,6 +994,40 @@ mod tests {
             0x203,
             "ES audio (source 0x104) must remap to 0x203"
         );
+    }
+
+    /// A PMT naming another video PID and a PAT naming another PMT PID,
+    /// each announcing the next table (`current_next_indicator` 0), teach
+    /// the rewriter nothing: the program's video stays renamed, and the
+    /// announced video is not renamed onto it. Learned from, the PMT seeded
+    /// the remaps from the announced streams — two streams on the one
+    /// output PID — and the PAT took the program's PMT PID away, so its PMT
+    /// went out unrewritten.
+    #[test]
+    fn announced_tables_teach_nothing() {
+        use crate::engine::ts_test_fixtures::announced;
+        let mut m = TsPidOverridesMap::new();
+        m.insert(1, TsPidOverridesEntry { video_pid: Some(0x300), ..Default::default() });
+        let mut r = TsPidOverridesRewriter::new(&m);
+        let mut out = Vec::new();
+        r.process(&build_pat_packet(&[(1, 0x100)], 0), &mut out);
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+        r.process(&announced(build_pmt_packet(0x100, &[(0x1B, 0x105)], 1)), &mut out);
+        out.clear();
+        r.process(&build_es_packet(0x101), &mut out);
+        assert_eq!(ts_pid(&out), 0x300, "the program's video still renamed");
+        out.clear();
+        r.process(&build_es_packet(0x105), &mut out);
+        assert_eq!(ts_pid(&out), 0x105, "the announced video is not the program's yet");
+        r.process(&announced(build_pat_packet(&[(1, 0x110)], 1)), &mut out);
+        out.clear();
+        r.process(&build_pmt_packet(0x100, &[(0x1B, 0x101)], 0), &mut out);
+        let secs = sections_on(&out, 0x100);
+        let v = crate::engine::ts_pmt_edit::parse_pmt(&secs[0]).unwrap();
+        assert_eq!(v.es[0].pid, 0x300, "the program's PMT still rewritten");
+        out.clear();
+        r.process(&build_es_packet(0x101), &mut out);
+        assert_eq!(ts_pid(&out), 0x300, "the program's video still renamed");
     }
 
     #[test]

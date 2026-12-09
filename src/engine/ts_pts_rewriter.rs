@@ -142,11 +142,11 @@ use std::sync::Arc;
 
 use super::av_sync_mux::AvSyncPacer;
 use super::ts_parse::{
-    clear_pcr, descriptor_audio_kind, extract_pcr, extract_pes_dts, extract_pes_pts, mpeg2_crc32,
-    parse_pat_programs, pcr_add_27mhz, pcr_diff_27mhz, pcr_fwd_27mhz, set_discontinuity_indicator,
-    strip_to_af_only, ts_discontinuity_indicator, ts_has_adaptation, ts_has_payload, ts_pid, ts_pusi,
-    CcRenumber,
-    PmtUnitCollector, NULL_PID, PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
+    announces_next, clear_pcr, descriptor_audio_kind, extract_pcr, extract_pes_dts, extract_pes_pts,
+    mpeg2_crc32, parse_pat_programs, pat_announces_next, pcr_add_27mhz, pcr_diff_27mhz,
+    pcr_fwd_27mhz, set_discontinuity_indicator, strip_to_af_only, ts_discontinuity_indicator,
+    ts_has_adaptation, ts_has_payload, ts_pid, ts_pusi, CcRenumber, PsiUnitCollector, NULL_PID,
+    PAT_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
 };
 
 /// PCR pre-roll in 27 MHz ticks. Matches `av_sync_mux::PCR_PREROLL_27MHZ`.
@@ -345,17 +345,18 @@ pub struct TsPtsRewriter {
     /// with the last PES-bearing packet on the PID avoids CC errors
     /// at the receiver).
     last_cc_on_pcr_pid: HashMap<u16, u8>,
-    /// Cached most-recent PAT packet for PSI_RR injection.
+    /// Cached most-recent PAT packet in force for PSI_RR injection.
     cached_pat: Option<[u8; TS_PACKET_SIZE]>,
     /// Cached most-recent complete PMT unit — every packet of it — keyed
-    /// by PMT PID. A PMT may span packets; the cache used to hold only the
-    /// PUSI packet, so PSI_RR re-emitted a multi-packet PMT truncated.
+    /// by PMT PID, carrying a PMT in force ([`PsiUnitCollector`]). A PMT
+    /// may span packets; the cache used to hold only the PUSI packet, so
+    /// PSI_RR re-emitted a multi-packet PMT truncated.
     cached_pmts: HashMap<u16, Vec<[u8; TS_PACKET_SIZE]>>,
     /// Section reassembly and unit collection per PMT PID. Every section a
     /// packet completes is considered — a PMT PID may carry other tables
     /// ahead of the PMT (ATSC / DigiCipher 0xC0 sections), and a PMT may
     /// span packets.
-    pmt_units: HashMap<u16, PmtUnitCollector>,
+    pmt_units: HashMap<u16, PsiUnitCollector>,
     /// True once a PMT section has been parsed (roles learned). Cleared
     /// again when the PAT drops every PMT PID a PMT was learned from (a
     /// playlist item or a re-muxed upstream moving to a new program), so
@@ -1510,7 +1511,17 @@ impl TsPtsRewriter {
         (new_pts, new_dts)
     }
 
+    /// Learn the PMT PIDs from a PAT, and cache it for PSI_RR. A PAT
+    /// announcing the next one (`current_next_indicator` 0) is neither: read
+    /// as the PAT, one naming other PMT PIDs made the rewriter forget the
+    /// program it had learned — its roles, the PCR PID — and a PSI_RR
+    /// repetition could re-send it as the last copy of the PAT, which no
+    /// receiver honouring the indicator takes for the PAT in force; one
+    /// naming two programs latched the MPTS passthrough for good (edge#212).
     fn observe_pat(&mut self, pkt: &[u8]) {
+        if pat_announces_next(pkt) {
+            return;
+        }
         // Always cache the bytes so PSI_RR injection has something to
         // emit when source PSI cadence is sparse — independent of
         // whether the version actually changed.
@@ -1622,15 +1633,20 @@ impl TsPtsRewriter {
     }
 
     /// Feed one packet on a PMT PID through its unit collector: cache each
-    /// complete PMT unit (every packet of it) for PSI_RR injection, and
-    /// learn PCR PIDs and ES roles from every complete PMT section. Walking
-    /// every section (not just the one at the pointer target) is what finds
-    /// a PMT sitting behind a user-private table on its PID.
+    /// complete PMT unit (every packet of it) carrying a PMT in force for
+    /// PSI_RR injection, and learn PCR PIDs and ES roles from every
+    /// complete PMT section in force. Walking every section (not just the
+    /// one at the pointer target) is what finds a PMT sitting behind a
+    /// user-private table on its PID. A PMT announcing the next one
+    /// (`current_next_indicator` 0) teaches nothing: read as the table, it
+    /// alternated with the one in force, so its version read as a change at
+    /// every repetition and its streams' roles replaced the program's.
     fn observe_pmt(&mut self, pkt: &[u8]) {
         let pmt_pid = ts_pid(pkt);
         let mut sections: Vec<Vec<u8>> = Vec::new();
-        let unit = self.pmt_units.entry(pmt_pid).or_default().push_packet(pkt, |s| {
-            if s.first() == Some(&0x02) && s.len() >= 16 {
+        let collector = self.pmt_units.entry(pmt_pid).or_insert_with(PsiUnitCollector::pmt);
+        let unit = collector.push_packet(pkt, |s| {
+            if s.first() == Some(&0x02) && s.len() >= 16 && !announces_next(s, 0) {
                 sections.push(s.to_vec());
             }
         });
@@ -3321,6 +3337,46 @@ mod tests {
         }
         assert_eq!(got, vec![sec.clone()], "the injected packets reassemble the source PMT");
         assert_eq!(mpeg2_crc32(&got[0]), 0);
+    }
+
+    /// A PAT and a PMT announcing the next ones (`current_next_indicator` 0)
+    /// teach the rewriter nothing and are never what PSI_RR repeats. Read as
+    /// the PAT, this one — two programs, other PMT PIDs — latched the MPTS
+    /// passthrough for good and made the rewriter forget the program it had
+    /// learned; read as the PMT, this one put its PCR PID among the
+    /// program's; cached, either was the last copy of its table a PSI_RR
+    /// repetition re-sent, which no receiver honouring the indicator takes
+    /// for the table in force.
+    #[test]
+    fn announced_tables_teach_nothing_and_are_not_repeated() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        const PMT_PID: u16 = 0x1000;
+        let pat = pat_packet(&[(1, PMT_PID)], 0, 0);
+        let pmt = packetize_sections(PMT_PID, &[&pmt_section(1, 0, 0x100, &[], &[(0x1B, 0x100, &[])])], 0);
+        let next_pmt = announced_section(pmt_section(1, 1, 0x101, &[], &[(0x24, 0x101, &[])]));
+        let next_pmt = packetize_sections(PMT_PID, &[&next_pmt], 1);
+        let next_pat = announced(pat_packet(&[(1, 0x1001), (2, 0x1002)], 1, 1));
+        let pacer = make_wallclock_pacer();
+        let mut r = TsPtsRewriter::new(pacer.clone());
+        let mut natural = Vec::new();
+        for pkt in [pat, pmt[0], next_pmt[0], next_pat] {
+            r.process(&pkt, &mut natural);
+        }
+        assert!(!r.mpts_passthrough_latch, "one program in force");
+        assert_eq!(r.pmt_pids, HashSet::from([PMT_PID]));
+        assert_eq!(r.pcr_pids, HashSet::from([0x100]));
+        assert_eq!(r.cached_pat, Some(pat));
+        assert_eq!(r.cached_pmts.get(&PMT_PID), Some(&pmt));
+
+        r.last_psi_emit_master_27mhz = Some(pcr_add_27mhz(pacer.now_27mhz(), -600 * 27_000));
+        let mut out = Vec::new();
+        r.process(&build_pcr_packet(0x100, 50_000_000), &mut out);
+        let pkts: Vec<&[u8]> = out.chunks(TS_PACKET_SIZE).collect();
+        assert_eq!(pkts.len(), 3, "PAT, PMT, then source");
+        assert_eq!(&pkts[0][4..], &pat[4..], "the PAT in force");
+        assert_eq!(&pkts[1][4..], &pmt[0][4..], "the PMT in force");
     }
 
     /// First-emit CC seeding — the rewriter's first emit on a PSI PID

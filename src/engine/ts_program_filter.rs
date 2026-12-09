@@ -173,6 +173,15 @@ impl TsProgramFilter {
     // ── Internal helpers ────────────────────────────────────────────────
 
     fn handle_pat(&mut self, pkt: &[u8]) {
+        // A PAT announcing the next one (`current_next_indicator` 0) is not
+        // the PAT in force, nor is a PMT so announced the program's
+        // (`extract_pmt_streams` finds the PMT in force). Read as the PAT,
+        // one leaving out the target program emptied the allowed PIDs, so
+        // every ES packet was dropped until the next PAT and PMT in force,
+        // at every repetition.
+        if super::ts_parse::pat_announces_next(pkt) {
+            return;
+        }
         // Locate the PSI section header to read transport_stream_id and version
         let mut sec_off = 4;
         if ts_has_adaptation(pkt) {
@@ -486,6 +495,31 @@ mod tests {
         filter.filter_into(&input, &mut out);
         let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
         assert_eq!(pids, vec![0, 0x31, 0x0E0F, 0x0E10, 0x0E11]);
+    }
+
+    /// A PAT that leaves the target program out, and a PMT for it naming
+    /// other streams, each announcing the next table
+    /// (`current_next_indicator` 0), change nothing: the program's streams
+    /// still pass, and the PAT the filter sends is the one in force. Read as
+    /// the tables in force, the PAT emptied the allowed PIDs and the PMT
+    /// swapped them, and every ES packet was dropped until the source sent
+    /// the tables in force again.
+    #[test]
+    fn announced_tables_leave_the_programs_streams_passing() {
+        use crate::engine::ts_test_fixtures::{announced, announced_section, packetize_sections, pmt_section};
+        let mut filter = TsProgramFilter::new(2);
+        let mut out = Vec::new();
+        filter.filter_into(&make_mpts_2programs(0, 0), &mut out);
+        let next_pmt = announced_section(pmt_section(2, 1, 0x1602, &[], &[(0x1B, 0x1602, &[])]));
+        let mut input = announced(build_pat_packet(&[(1, 0x1000)], false, 1)).to_vec();
+        input.extend_from_slice(&packetize_sections(0x1500, &[&next_pmt], 1)[0]);
+        input.extend_from_slice(&build_es_packet(0x1600, 1));
+        input.extend_from_slice(&build_es_packet(0x1602, 0));
+        let mut out = Vec::new();
+        filter.filter_into(&input, &mut out);
+        let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
+        assert_eq!(pids, vec![PAT_PID, 0x1500, 0x1600]);
+        assert_eq!(parse_pat_programs(&out[..TS_PACKET_SIZE]), vec![(2, 0x1500)], "the PAT in force");
     }
 
     /// Two programs sharing one PMT PID: each program's filter follows its

@@ -1225,11 +1225,15 @@ impl TsAudioReplacer {
 
         let pid = ts_pid(pkt);
 
-        // Learn the PMT PID from every PAT. A PMT-PID change means
+        // Learn the PMT PID from every PAT in force. A PMT-PID change means
         // the input switched to an input with a different program
         // layout — reset source-side state so the pipeline
-        // re-learns everything from the new program.
-        if pid == PAT_PID && ts_pusi(pkt) {
+        // re-learns everything from the new program. A PAT announcing the
+        // next one (`current_next_indicator` 0) is not the PAT in force, nor
+        // is a PMT so announced the program's (`pmt_index`): read as the
+        // table, one naming another PMT PID, audio PID or codec reset the
+        // source state at every repetition.
+        if pid == PAT_PID && ts_pusi(pkt) && !super::ts_parse::pat_announces_next(pkt) {
             let mut programs = parse_pat_programs(pkt);
             if !programs.is_empty() {
                 programs.sort_by_key(|(num, _)| *num);
@@ -3529,6 +3533,31 @@ mod tests {
         assert_eq!(r.audio_pid, None, "audio_pid must be cleared pending new PMT");
         assert!(!r.codecs_ready);
         assert!(!r.timeline.anchored);
+    }
+
+    /// A PAT naming another PMT PID and a PMT naming another audio PID and
+    /// codec, each announcing the next table (`current_next_indicator` 0),
+    /// reset nothing; the announced PMT goes out as it came. Read as the
+    /// tables in force, each reset the decoder, encoder and timeline at
+    /// every repetition, and the PMT was rebuilt as the program's.
+    #[test]
+    fn announced_tables_reset_nothing() {
+        use crate::engine::ts_test_fixtures::{announced, announced_section};
+        let mut r = TsAudioReplacer::new(&enc("aac_lc"), None).unwrap();
+        let mut out = Vec::new();
+        r.process(&synth_pat(0x1000), &mut out);
+        r.process(&synth_pmt_audio(0x1000, 0x0101, 0x0F), &mut out);
+        r.codecs_ready = true;
+        r.timeline.anchored = true;
+        let next = announced_section(pmt_section(1, 1, 0x102, &[], &[(0x81, 0x102, &[])]));
+        let next = packetize_sections(0x1000, &[&next], 1)[0];
+        out.clear();
+        r.process(&next, &mut out);
+        assert_eq!(out, next.to_vec(), "the next PMT as it came");
+        r.process(&announced(synth_pat(0x1001)), &mut out);
+        assert_eq!((r.pmt_pid, r.audio_pid), (Some(0x1000), Some(0x0101)));
+        assert!(r.codecs_ready);
+        assert!(r.timeline.anchored);
     }
 
     #[test]

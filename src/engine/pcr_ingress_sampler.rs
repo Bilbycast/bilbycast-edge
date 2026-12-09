@@ -523,10 +523,14 @@ impl PllPcrPid {
         if !ts_pusi(pkt) {
             return false;
         }
+        // Only the tables in force: a PAT or PMT announcing the next one
+        // (`current_next_indicator` 0) is passed over. Read as the PMT, one
+        // naming another PCR_PID moved the PLL to it and back at every
+        // repetition.
         let pid = ts_pid(pkt);
         if pid == 0 {
             let programs = crate::engine::ts_parse::parse_pat_programs(pkt);
-            if !programs.is_empty() {
+            if !programs.is_empty() && !crate::engine::ts_parse::pat_announces_next(pkt) {
                 self.pmt_pids = programs.iter().map(|(_, p)| *p).collect();
             }
             return false;
@@ -534,7 +538,7 @@ impl PllPcrPid {
         if !self.pmt_pids.contains(&pid) {
             return false;
         }
-        let Some(sec) = crate::engine::ts_parse::find_section_in_packet(pkt, 0x02, None) else {
+        let Some(sec) = crate::engine::ts_parse::find_section_in_force(pkt, 0x02, None) else {
             return false;
         };
         if !sec.complete || !crate::engine::ts_parse::verify_psi_crc(pkt, sec.start) {
@@ -880,6 +884,29 @@ mod tests {
         assert!(!follow.pmt(7, 0x0700, us));
         assert!(!follow.pmt(7, 0x0701, us));
         assert_eq!(followed(&follow), Some(0x0101));
+    }
+
+    /// A PMT announcing the next one (`current_next_indicator` 0), naming
+    /// another PCR_PID, moves the PLL nowhere, and a PAT so announced moves
+    /// no PMT PID: the PMT in force is still read. Read as the PMT, it moved
+    /// the PLL to the announced PID and back at every repetition.
+    #[test]
+    fn announced_tables_move_the_pll_nowhere() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let pmt = |pcr: u16, version: u8| pmt_section(1, version, pcr, &[], &[(0x1B, pcr, &[])]);
+        let mut f = PllPcrPid::default();
+        assert!(!f.psi(&pat_packet(&[(1, 0x1000)], 0, 0), 0));
+        assert!(!f.psi(&packetize_sections(0x1000, &[&pmt(0x100, 0)], 0)[0], 0));
+        assert_eq!(f.admit(0x100, 0), (true, false));
+        let next = packetize_sections(0x1000, &[&announced_section(pmt(0x200, 1))], 1)[0];
+        assert!(!f.psi(&next, 10_000), "the next PMT's PCR_PID is not followed");
+        assert_eq!(f.followed.map(|(p, _)| p), Some(0x100));
+        assert!(!f.psi(&announced(pat_packet(&[(1, 0x1001)], 1, 1)), 20_000));
+        let moved = packetize_sections(0x1000, &[&pmt(0x200, 1)], 2)[0];
+        assert!(f.psi(&moved, 30_000), "the PMT in force moves it");
+        assert_eq!(f.followed.map(|(p, _)| p), Some(0x200));
     }
 
     /// Fed every program's PCR, the PLL read the inter-program skew as a

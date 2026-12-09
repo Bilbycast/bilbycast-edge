@@ -9,7 +9,7 @@
 //! offset 29. Every PMT parser that assumed "the pointer target is the PMT"
 //! found nothing on this stream.
 
-use super::ts_parse::{mpeg2_crc32, TS_PACKET_SIZE, TS_SYNC_BYTE};
+use super::ts_parse::{mpeg2_crc32, sections_in_packet, TS_PACKET_SIZE, TS_SYNC_BYTE};
 
 fn hex_packet(hex: &str) -> [u8; TS_PACKET_SIZE] {
     let hex: String = hex.split_whitespace().collect();
@@ -156,6 +156,34 @@ pub fn packetize_sections(pid: u16, sections: &[&[u8]], cc_start: u8) -> Vec<[u8
         cc = (cc + 1) & 0x0F;
     }
     out
+}
+
+/// A complete long-form section (table_id .. CRC_32) made to announce the
+/// table its source will apply next (`current_next_indicator` 0), its
+/// CRC_32 recomputed.
+pub fn announced_section(mut sec: Vec<u8>) -> Vec<u8> {
+    announce(&mut sec);
+    sec
+}
+
+/// `pkt` (PUSI=1) with every long-form section that starts and ends in it
+/// made to announce the next table, as [`announced_section`].
+pub fn announced(mut pkt: [u8; TS_PACKET_SIZE]) -> [u8; TS_PACKET_SIZE] {
+    let spans: Vec<(usize, usize)> = sections_in_packet(&pkt)
+        .filter(|s| s.ssi && s.complete)
+        .map(|s| (s.start, s.start + 3 + s.section_length))
+        .collect();
+    for (start, end) in spans {
+        announce(&mut pkt[start..end]);
+    }
+    pkt
+}
+
+fn announce(sec: &mut [u8]) {
+    sec[5] &= !0x01;
+    let n = sec.len();
+    let crc = mpeg2_crc32(&sec[..n - 4]);
+    sec[n - 4..].copy_from_slice(&crc.to_be_bytes());
 }
 
 /// One-packet PAT for `programs` on PID 0 with CC `cc`.

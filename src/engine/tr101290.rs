@@ -369,15 +369,23 @@ fn process_ts_packet(
                     stats.window_crc_errors.fetch_add(1, Ordering::Relaxed);
                 }
 
-            let pmt_pids = parse_pat_pmt_pids(pkt);
-            // Update known PMT PIDs — add new ones, keep existing timestamps
-            for &pmt_pid in &pmt_pids {
-                state.pmt_pids.entry(pmt_pid).or_insert(None);
+            // The PMT PIDs PMT_error watches are the PAT in force's: one
+            // announcing the next PAT (`current_next_indicator` 0) counts as
+            // a PAT above, CRC and all, but names no PMT PID. Read as the
+            // PAT, one naming other PMT PIDs dropped the program's own from
+            // the watch at every repetition. (The ES PIDs PID_error watches
+            // come from the PMT in force alike: `pmt_section_offset`.)
+            if !crate::engine::ts_parse::pat_announces_next(pkt) {
+                let pmt_pids = parse_pat_pmt_pids(pkt);
+                // Update known PMT PIDs — add new ones, keep existing timestamps
+                for &pmt_pid in &pmt_pids {
+                    state.pmt_pids.entry(pmt_pid).or_insert(None);
+                }
+                // Remove PMT PIDs no longer referenced by PAT
+                let pmt_set: std::collections::HashSet<u16> = pmt_pids.into_iter().collect();
+                state.pmt_pids.retain(|pid, _| pmt_set.contains(pid));
+                state.pmt_errored.retain(|pid| pmt_set.contains(pid));
             }
-            // Remove PMT PIDs no longer referenced by PAT
-            let pmt_set: std::collections::HashSet<u16> = pmt_pids.into_iter().collect();
-            state.pmt_pids.retain(|pid, _| pmt_set.contains(pid));
-            state.pmt_errored.retain(|pid| pmt_set.contains(pid));
         }
     }
 
@@ -1118,6 +1126,35 @@ mod tests {
         bad[3] = (bad[3] & 0xF0) | ((bad[3] + 1) & 0x0F);
         process_ts_packet(&bad, now, &stats, &mut state);
         assert_eq!(stats.crc_errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// A PAT naming another PMT PID and a PMT naming other streams, each
+    /// announcing the next table (`current_next_indicator` 0), move nothing
+    /// the analyser watches; both are still counted and CRC-checked. Read as
+    /// the tables in force, the PAT dropped the program's PMT PID from the
+    /// watch and the PMT replaced its ES PIDs, at every repetition.
+    #[test]
+    fn announced_tables_move_nothing_watched() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let stats = Arc::new(Tr101290Accumulator::new());
+        let now = Instant::now();
+        let mut state = stats.state.lock().unwrap();
+        let pmt = pmt_section(1, 0, 0x100, &[], &[(0x1B, 0x100, &[])]);
+        let next_pmt = announced_section(pmt_section(1, 1, 0x200, &[], &[(0x1B, 0x200, &[])]));
+        for pkt in [
+            pat_packet(&[(1, 0x1000)], 0, 0),
+            packetize_sections(0x1000, &[&pmt], 0)[0],
+            announced(pat_packet(&[(1, 0x1001)], 1, 1)),
+            packetize_sections(0x1000, &[&next_pmt], 1)[0],
+        ] {
+            process_ts_packet(&pkt, now, &stats, &mut state);
+        }
+        assert_eq!(state.pmt_pids.keys().copied().collect::<Vec<_>>(), [0x1000]);
+        assert_eq!(state.es_pids.keys().copied().collect::<Vec<_>>(), [0x100]);
+        assert_eq!(stats.pat_count.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.crc_errors.load(Ordering::Relaxed), 0);
     }
 
     #[test]

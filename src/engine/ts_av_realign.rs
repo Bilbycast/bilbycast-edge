@@ -135,7 +135,11 @@ impl TsAvRealigner {
             let pid = ts_pid(pkt);
 
             // ── PID discovery ──
+            // The PAT in force (one announcing the next, with
+            // `current_next_indicator` 0, is not), and the PMT in force
+            // (`refresh_audio_pids_from_pmt` finds it).
             if pid == 0 && ts_pusi(pkt)
+                && !crate::engine::ts_parse::pat_announces_next(pkt)
                 && let Some((_, pmt)) = parse_pat_programs(pkt).into_iter().next() {
                     self.pmt_pid = Some(pmt);
                 }
@@ -279,6 +283,28 @@ mod tests {
 
     fn count_pid(buf: &[u8], pid: u16) -> usize {
         buf.chunks(TS_PACKET).filter(|c| c.len() == TS_PACKET && ts_pid(c) == pid).count()
+    }
+
+    /// A PAT naming another PMT PID and a PMT naming another audio PID,
+    /// each announcing the next table (`current_next_indicator` 0), leave
+    /// the realigner on the program's audio. Read as the tables in force,
+    /// either took the audio off the PIDs it holds back.
+    #[test]
+    fn announced_tables_leave_the_audio_pids() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let pmt = |audio: u16, version: u8| {
+            pmt_section(1, version, 0x100, &[], &[(0x1B, 0x100, &[]), (0x0F, audio, &[])])
+        };
+        let mut input = pat_packet(&[(1, 0x1000)], 0, 0).to_vec();
+        input.extend_from_slice(&packetize_sections(0x1000, &[&pmt(0x101, 0)], 0)[0]);
+        input.extend_from_slice(&packetize_sections(0x1000, &[&announced_section(pmt(0x201, 1))], 1)[0]);
+        input.extend_from_slice(&announced(pat_packet(&[(1, 0x1001)], 1, 1)));
+        let mut r = TsAvRealigner::new();
+        r.process(&input, &mut Vec::new());
+        assert_eq!(r.pmt_pid, Some(0x1000));
+        assert_eq!(r.audio_pids, HashSet::from([0x101]));
     }
 
     #[test]

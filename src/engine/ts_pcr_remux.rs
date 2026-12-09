@@ -649,9 +649,13 @@ impl TsPcrRemux {
         }
     }
 
+    /// The program and its PMT PID, from the PAT in force: one announcing
+    /// the next PAT (`current_next_indicator` 0) is passed over, as an
+    /// announced PMT is in [`Self::observe_pmt`]. Read as the table, either
+    /// moved the PCR PID this stage follows, and back, at every repetition.
     fn observe_pat(&mut self, pkt: &[u8]) {
         let mut programs = parse_pat_programs(pkt);
-        if programs.is_empty() {
+        if programs.is_empty() || super::ts_parse::pat_announces_next(pkt) {
             return;
         }
         programs.sort_by_key(|(n, _)| *n);
@@ -675,6 +679,7 @@ impl TsPcrRemux {
             let ours = is_pmt_for(sec, program) || (!shared && long_pmt);
             if ours
                 && mpeg2_crc32(sec) == 0
+                && !super::ts_parse::announces_next(sec, 0)
                 && let Some(v) = parse_pmt(sec)
             {
                 found = Some((v.pcr_pid, v.es.iter().map(|e| e.pid).collect::<Vec<_>>()));
@@ -1332,6 +1337,24 @@ mod tests {
         stage.set_replaced_pids(None, Some(V));
         stage.process(input, &mut out);
         out
+    }
+
+    /// A PAT naming another PMT PID and a PMT naming another PCR PID, each
+    /// announcing the next table (`current_next_indicator` 0), leave the
+    /// stage on the program's PCR PID and streams. Read as the tables in
+    /// force, the PMT moved the PCR the stage shifts to its PID and back at
+    /// every repetition.
+    #[test]
+    fn announced_tables_leave_the_pcr_pid() {
+        use crate::engine::ts_test_fixtures::{announced, announced_section};
+        let next = announced_section(pmt_section(1, 1, A, &[], &[(0x0F, A, &[])]));
+        let mut input = psi(V);
+        input.extend_from_slice(&packetize_sections(PMT, &[&next], 1)[0]);
+        input.extend_from_slice(&announced(pat_packet(&[(1, 0x1001)], 1, 1)));
+        let mut s = TsPcrRemux::new();
+        s.process(&input, &mut Vec::new());
+        assert_eq!((s.pmt_pid, s.pcr_pid), (Some(PMT), Some(V)));
+        assert_eq!(s.program_es, [V, A]);
     }
 
     #[test]

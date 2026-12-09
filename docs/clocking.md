@@ -360,13 +360,18 @@ PSI PID never mixes rewriter-owned and source CCs.
 (TR 101 290 PAT_error / PMT_error) the rewriter injects its cached PAT and
 PMTs ahead of the next packet, each on the next owned CC. The PMT cache
 holds the **whole payload unit** the PMT arrived in — every packet of a PMT
-that spans packets — replaced only by a later unit in which a PMT with a
-valid CRC_32 completed and nothing aborted it (a CC gap mid-unit, a failed
-CRC), the rule the TS continuity fixer's switch cache already followed; both
-now share `ts_parse::PmtUnitCollector`. It used to cache only the PMT's
-first packet, so on a multi-packet PMT (a broadcast MPTS program with a
-dozen ES and their descriptors) the repetition was a lone first packet no
-receiver could complete.
+that spans packets — replaced only by a later unit in which a PMT in force
+with a valid CRC_32 completed and nothing aborted it (a CC gap mid-unit, a
+failed CRC), the rule the TS continuity fixer's switch cache already
+followed; both now share `ts_parse::PsiUnitCollector`. It used to cache only
+the PMT's first packet, so on a multi-packet PMT (a broadcast MPTS program
+with a dozen ES and their descriptors) the repetition was a lone first
+packet no receiver could complete. A PAT or PMT announcing the table the
+source will apply next (`current_next_indicator` 0) is neither cached nor
+learned from: cached, it was the last copy of its table the repetition
+re-sent, which no receiver honouring the indicator takes for the table in
+force, and read as the PAT, one naming several programs latched the MPTS
+passthrough for good.
 
 **PCR is never regenerated for long without roles.** PCR re-anchoring
 starts at the first PCR, before the PMT is known. If no PMT has been

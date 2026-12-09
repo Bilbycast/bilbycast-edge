@@ -2082,8 +2082,11 @@ loop, each playlist transition — continues one wire timeline:
   7-packet datagrams, so across a splice a lone table waits for six more
   (Spain program 186's copies arrived up to 131 ms after their deadline
   when due at 400 ms).
-  Within a file nothing is added. A playlist file whose PAT drops a PMT PID
-  drops that table at once. A table the new file has started to send is
+  Within a file nothing is added. The copy is of the table in force: a PAT
+  or PMT announcing the table the source will apply next
+  (`current_next_indicator` 0) is never the one repeated, nor does it count
+  as the new file sending its table. A playlist file whose PAT drops a PMT
+  PID drops that table at once. A table the new file has started to send is
   not repeated until that unit is through — a copy of the old one landing
   between the packets of a multi-packet PMT on the same PID cut the new
   section short, and the receiver kept the old PMT for a whole interval.

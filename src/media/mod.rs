@@ -278,7 +278,10 @@ pub fn scan_programs_in_buf(buf: &[u8]) -> MediaScanResult {
         if ts_pid(pkt) != 0 {
             continue;
         }
-        if !ts_pusi(pkt) {
+        // The PAT in force: one announcing the next
+        // (`current_next_indicator` 0) is not. (`scan_pmt_in_buf` reads the
+        // PMT in force alike.)
+        if !ts_pusi(pkt) || crate::engine::ts_parse::pat_announces_next(pkt) {
             continue;
         }
         let entries = parse_pat_programs(pkt);
@@ -1118,6 +1121,20 @@ mod tests {
         assert!(res.is_ts);
         let nums: Vec<u16> = res.programs.iter().map(|p| p.program_number).collect();
         assert_eq!(nums, vec![101, 202, 303]);
+    }
+
+    /// A PAT announcing the next one (`current_next_indicator` 0) ahead of
+    /// the PAT in force is passed over: the file's programs are the ones in
+    /// force. The scan used to stop at the first PAT and list the announced
+    /// programs.
+    #[test]
+    fn scan_in_buf_lists_the_programs_in_force() {
+        let mut buf = crate::engine::ts_test_fixtures::announced(build_pat_packet(&[(202, 0x1200)])).to_vec();
+        buf.extend_from_slice(&build_pat_packet(&[(101, 0x1100)]));
+        let res = scan_programs_in_buf(&buf);
+        assert!(res.is_ts);
+        let found: Vec<(u16, u16)> = res.programs.iter().map(|p| (p.program_number, p.pmt_pid)).collect();
+        assert_eq!(found, [(101, 0x1100)]);
     }
 
     #[test]

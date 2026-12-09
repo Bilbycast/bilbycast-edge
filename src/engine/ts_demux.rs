@@ -114,7 +114,7 @@ pub enum DemuxedFrame {
     /// lost to every consumer, where the demuxer used to carry on across
     /// it. The WebRTC output, which ignores this variant, decodes with
     /// artefacts until the next IDR when that picture was a reference. A
-    /// PMT announcing the table the source will apply next
+    /// PAT or PMT announcing the table the source will apply next
     /// (`current_next_indicator` 0) is no change and is ignored; the change
     /// is the source applying it.
     Discontinuity,
@@ -884,17 +884,23 @@ impl TsDemuxer {
 
         // PAT — pick the program we want to lock onto. Sections are
         // reassembled across TS packets so muxes whose PAT / PMT exceed
-        // one packet (big DTT / cable line-ups) still parse.
+        // one packet (big DTT / cable line-ups) still parse. A PAT with
+        // `current_next_indicator` 0, the one the source will apply next,
+        // is passed over as the PMT is below: read as the PAT, one naming
+        // another PMT PID for the program re-pointed the demuxer there,
+        // cutting what each PID had in flight and emitting a Discontinuity,
+        // and back at the next PAT in force — at every repetition.
         if pid == PAT_PID {
             let Some(payload) = Self::psi_payload(pkt) else {
                 return Vec::new();
             };
             // The assembler yields every section the packet completed;
-            // keep the last complete PAT.
+            // keep the last complete PAT in force.
             let Some(mut programs) = self
                 .pat_section
                 .feed(ts_pusi(pkt), payload)
                 .filter(|s| s.first() == Some(&0x00))
+                .filter(|s| !announces_next(s, 0))
                 .map(crate::engine::ts_parse::parse_pat_section_programs)
                 .last()
             else {
@@ -976,7 +982,7 @@ impl TsDemuxer {
                     .feed(ts_pusi(pkt), payload)
                     .filter(|s| s.first() == Some(&0x02))
                     .filter(|s| mpeg2_crc32(s) == 0)
-                    .filter(|s| s.get(5).is_some_and(|b| b & 0x01 != 0))
+                    .filter(|s| !announces_next(s, 0))
                     .map(|s| s.to_vec())
                     .collect();
                 let chosen = match self.selected_program {
@@ -2428,6 +2434,42 @@ mod tests {
         }
         // The source applies it.
         ts.extend(build_pmt(0x100, 0x200, 0x300, 1));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x22), 1_100_000, &mut cc));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x33), 1_103_600, &mut cc));
+        expected.push("discontinuity".to_string());
+        expected.push("h264@1100000".to_string());
+
+        let labels: Vec<_> = demux_both_ways(&ts).iter().filter_map(switch_label).collect();
+        assert_eq!(labels, expected);
+    }
+
+    /// A PAT announcing the next one (`current_next_indicator` 0), naming
+    /// another PMT PID for the program, is not the PAT: the demuxer stays on
+    /// the program's PMT and nothing is cut. Read as the PAT, it re-pointed
+    /// the demuxer at every repetition — a Discontinuity there and back, and
+    /// every picture in flight across either lost. The source applying it,
+    /// with the PAT in force, is the one discontinuity.
+    #[test]
+    fn an_announced_pat_is_no_discontinuity() {
+        use crate::engine::ts_test_fixtures::{announced, pes_packets};
+        let next_pat = announced(build_pat(0x101));
+        let mut cc = 0;
+        let mut ts = build_pat(0x100).to_vec();
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 0));
+        let mut expected = Vec::new();
+        for i in 0..40u64 {
+            let pts = 900_000 + i * 3_600;
+            let pes = pes_packets(0x200, 0xE0, &idr_au(400, 0x11), pts, &mut cc);
+            // The source repeats the PAT in force and announces the next,
+            // inside a picture's PES, as a muxer interleaves its PSI.
+            ts.extend(&pes[..TS_PACKET_SIZE]);
+            ts.extend(if i % 2 == 0 { next_pat } else { build_pat(0x100) });
+            ts.extend(&pes[TS_PACKET_SIZE..]);
+            expected.push(format!("h264@{pts}"));
+        }
+        // The source applies it.
+        ts.extend(build_pat(0x101));
+        ts.extend(build_pmt(0x101, 0x200, 0x300, 0));
         ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x22), 1_100_000, &mut cc));
         ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x33), 1_103_600, &mut cc));
         expected.push("discontinuity".to_string());

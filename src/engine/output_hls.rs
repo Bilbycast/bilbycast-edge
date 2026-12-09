@@ -847,7 +847,13 @@ impl HlsAudioChain {
 
         let pid = ts_pid(pkt);
 
-        if pid == PAT_PID && ts_pusi(pkt) && pmt_pid.is_none() {
+        // The PAT in force (not one announcing the next,
+        // `current_next_indicator` 0), and the PMT in force (`pmt_index`).
+        if pid == PAT_PID
+            && ts_pusi(pkt)
+            && pmt_pid.is_none()
+            && !super::ts_parse::pat_announces_next(pkt)
+        {
             let mut programs = parse_pat_programs(pkt);
             if !programs.is_empty() {
                 programs.sort_by_key(|(num, _)| *num);
@@ -2135,6 +2141,47 @@ mod pmt_remux_tests {
         let v = parse_pmt(&pmt_pkt[s.start..s.end()]).unwrap();
         let types: Vec<(u16, u8)> = v.es.iter().map(|e| (e.pid, e.stream_type)).collect();
         assert_eq!(types, vec![(0x100, 0x02), (0x101, 0x81), (0x102, 0x06)]);
+        let ac3 = out
+            .chunks(188)
+            .filter(|p| crate::engine::ts_parse::ts_pid(p) == 0x101 && crate::engine::ts_parse::ts_pusi(p))
+            .filter(|p| {
+                let o = crate::engine::ts_parse::ts_payload_offset(p);
+                p[o + 9 + p[o + 8] as usize..].starts_with(&[0x0B, 0x77])
+            })
+            .count();
+        assert!(ac3 > 10, "{ac3} AC-3 PES on the audio PID");
+    }
+
+    /// A segment opening on a PAT announcing the next one
+    /// (`current_next_indicator` 0), its PMT unit carrying the next PMT ahead
+    /// of the one in force, is remuxed on the program in force. The
+    /// announced PAT used to be the segment's PAT — its PMT PID carrying
+    /// nothing, the segment failed "no audio PID found" — and the announced
+    /// PMT the program's, its audio PID carrying nothing either.
+    #[test]
+    fn a_segment_is_remuxed_on_the_tables_in_force() {
+        use crate::engine::ts_test_fixtures::{announced, announced_section};
+        let aus = aac_frames(48_000, 2, 0.5, 900_000);
+        let pmt = |audio: u16, version: u8| {
+            pmt_section(1, version, 0x100, &[], &[(0x1B, 0x100, &[]), (0x0F, audio, &[])])
+        };
+        let mut seg = announced(pat_packet(&[(1, 0x1001)], 1, 0)).to_vec();
+        seg.extend_from_slice(&pat_packet(&[(1, 0x1000)], 0, 1));
+        let next = announced_section(pmt(0x102, 1));
+        seg.extend_from_slice(&packetize_sections(0x1000, &[&next, &pmt(0x101, 0)], 0)[0]);
+        let mut cc = 0u8;
+        for (au, pts) in &aus {
+            seg.extend(crate::engine::ts_test_fixtures::pes_packets(0x101, 0xC0, au, *pts, &mut cc));
+        }
+        let out = remux_ts_audio_inprocess(&seg, AudioCodec::Ac3, 192, None, None, None).expect("remux");
+        // The program's audio is the one re-encoded (to AC-3), and the PMT
+        // in force says so.
+        let pmt_pkt = out.chunks(188).find(|p| crate::engine::ts_parse::ts_pid(p) == 0x1000).expect("PMT");
+        let mut asm = crate::engine::ts_parse::SectionAssembler::new();
+        let sections: Vec<Vec<u8>> = asm.push_packet(pmt_pkt).map(<[u8]>::to_vec).collect();
+        let v = parse_pmt(&sections[1]).unwrap();
+        let types: Vec<(u16, u8)> = v.es.iter().map(|e| (e.pid, e.stream_type)).collect();
+        assert_eq!(types, vec![(0x100, 0x1B), (0x101, 0x81)]);
         let ac3 = out
             .chunks(188)
             .filter(|p| crate::engine::ts_parse::ts_pid(p) == 0x101 && crate::engine::ts_parse::ts_pusi(p))

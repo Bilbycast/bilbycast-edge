@@ -331,7 +331,13 @@ impl LiteState {
             return;
         }
         let section = &payload[1 + pointer..];
-        if section.is_empty() || section[0] != 0x00 {
+        // A PAT announcing the next one (`current_next_indicator` 0) is not
+        // the PAT in force: read as it, one naming other PMT PIDs moved the
+        // analysis off the program's PMT at every repetition.
+        if section.is_empty()
+            || section[0] != 0x00
+            || crate::engine::ts_parse::announces_next(section, 0)
+        {
             return;
         }
         let section_length = (((section[1] as usize) & 0x0F) << 8) | section[2] as usize;
@@ -365,8 +371,9 @@ impl LiteState {
         }
         // The PMT need not be the section at the pointer target: a PMT PID may
         // carry other tables ahead of it (ATSC / DigiCipher 0xC0 sections).
+        // One announcing the next PMT is not the program's.
         let Some(found) =
-            crate::engine::ts_parse::find_section_in_payload(payload, 0x02, None)
+            crate::engine::ts_parse::find_section_in_force_in_payload(payload, 0x02, None)
         else {
             return;
         };
@@ -613,5 +620,30 @@ mod pmt_walk_tests {
         st.process_ts_packet(&vh1_pmt_packet(), "f", &events);
         assert_eq!(st.video_pid, Some(0x0E0F));
         assert!(st.scte35_pids.contains(&0x0E11));
+    }
+
+    /// A PMT naming another video PID and a PAT naming another PMT PID,
+    /// each announcing the next table (`current_next_indicator` 0), leave
+    /// the analysis on the program's video. Read as the tables in force,
+    /// the PMT moved it to the announced video PID and the PAT off the
+    /// program's PMT, at every repetition.
+    #[test]
+    fn announced_tables_leave_the_video_pid() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let (events, _rx) = crate::manager::events::event_channel();
+        let pmt = |video: u16, version: u8| pmt_section(1, version, video, &[], &[(0x1B, video, &[])]);
+        let mut st = LiteState::new();
+        for pkt in [
+            pat_packet(&[(1, 0x100)], 0, 0),
+            packetize_sections(0x100, &[&pmt(0x101, 0)], 0)[0],
+            packetize_sections(0x100, &[&announced_section(pmt(0x105, 1))], 1)[0],
+            announced(pat_packet(&[(1, 0x110)], 1, 1)),
+        ] {
+            st.process_ts_packet(&pkt, "f", &events);
+        }
+        assert_eq!(st.video_pid, Some(0x101));
+        assert_eq!(st.pmt_pids.values().copied().collect::<Vec<_>>(), [0x100]);
     }
 }

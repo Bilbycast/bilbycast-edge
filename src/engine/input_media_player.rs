@@ -568,13 +568,15 @@ const PSI_SPLICE_GUARD_NS: u64 = 3_000_000_000;
 /// runs before an output's program filter, and it re-emits only after 500 ms
 /// have already gone by.
 ///
-/// So the player keeps each table's latest complete unit as it went out,
-/// with the pacing deadline it left at, and from the moment a file opens
-/// until that file sends the table itself (at most
-/// [`PSI_SPLICE_GUARD_NS`]) sends the last copy again whenever
-/// [`PSI_SPLICE_REPEAT_NS`] has gone by — through the splice's filler PCRs
-/// and the new file's head, CC continued. Within a file nothing is added:
-/// its own cadence is what it is.
+/// So the player keeps each table's latest complete unit in force as it
+/// went out (a PAT or PMT announcing the next one, `current_next_indicator`
+/// 0, is not the table: repeated as its last copy, no receiver honouring
+/// the indicator would take it for the one in force), with the pacing
+/// deadline it left at, and from the moment a file opens until that file
+/// sends the table itself (at most [`PSI_SPLICE_GUARD_NS`]) sends the last
+/// copy again whenever [`PSI_SPLICE_REPEAT_NS`] has gone by — through the
+/// splice's filler PCRs and the new file's head, CC continued. Within a file
+/// nothing is added: its own cadence is what it is.
 ///
 /// Only a TS file's own PSI is repeated, and only into the TS file after
 /// it: a file this input muxes itself (an MP4, an image slate) forgets the
@@ -598,7 +600,7 @@ struct PsiTable {
     pid: u16,
     /// Reassembly of a PMT unit (`None` on the PAT, taken whole from one
     /// packet).
-    collector: Option<crate::engine::ts_parse::PmtUnitCollector>,
+    collector: Option<crate::engine::ts_parse::PsiUnitCollector>,
     /// The latest complete unit, as it went out.
     unit: Vec<[u8; TS_PACKET]>,
     /// Pacing deadline it last went out at.
@@ -645,7 +647,10 @@ impl PsiRepeat {
             let programs = crate::engine::ts_parse::parse_pat_programs(pkt);
             let off = crate::engine::ts_parse::ts_payload_offset(pkt);
             let start = off + 1 + pkt.get(off).copied().unwrap_or(0xFF) as usize;
-            if programs.is_empty() || !crate::engine::ts_parse::verify_psi_crc(pkt, start) {
+            if programs.is_empty()
+                || !crate::engine::ts_parse::verify_psi_crc(pkt, start)
+                || crate::engine::ts_parse::pat_announces_next(pkt)
+            {
                 return;
             }
             self.pmt_pids = programs.iter().map(|(_, p)| *p).collect();
@@ -664,7 +669,7 @@ impl PsiRepeat {
         t.started |= pusi;
         let unit = t
             .collector
-            .get_or_insert_with(Default::default)
+            .get_or_insert_with(crate::engine::ts_parse::PsiUnitCollector::pmt)
             .push_packet(pkt, |_| {});
         if let Some(unit) = unit {
             t.unit = unit;
@@ -2605,7 +2610,9 @@ impl TsFileSplice {
         // video ES for the gate when the head did not show it) ──
         let pkt_pid = ((packet[1] as u16 & 0x1F) << 8) | packet[2] as u16;
         let pkt_pusi = (packet[1] & 0x40) != 0;
-        if pkt_pid == 0x0000 && pkt_pusi {
+        // The tables in force: a PAT or PMT announcing the next one
+        // (`current_next_indicator` 0) is not the program's.
+        if pkt_pid == 0x0000 && pkt_pusi && !crate::engine::ts_parse::pat_announces_next(&packet) {
             let programs = crate::engine::ts_parse::parse_pat_programs(&packet);
             if !programs.is_empty() {
                 self.pat_pmt_pids = programs.iter().map(|(_, p)| *p).collect();
@@ -2624,6 +2631,7 @@ impl TsFileSplice {
             let sections: Vec<Vec<u8>> = asm
                 .push_packet(&packet)
                 .filter(|sec| sec.first() == Some(&0x02))
+                .filter(|sec| !crate::engine::ts_parse::announces_next(sec, 0))
                 .map(<[u8]>::to_vec)
                 .collect();
             for sec in &sections {
@@ -3378,8 +3386,10 @@ pub(super) fn scan_ts_head(head: &[u8], stride: usize, program: Option<u16>) -> 
         {
             info.first_es.push((pid, ts));
         }
+        // The tables in force: a PAT or PMT announcing the next one
+        // (`current_next_indicator` 0) is not the program's.
         if pid == 0 && pkt[1] & 0x40 != 0 {
-            if pmt_pids.is_empty() {
+            if pmt_pids.is_empty() && !crate::engine::ts_parse::pat_announces_next(&pkt) {
                 pmt_pids = crate::engine::ts_parse::parse_pat_programs(&pkt)
                     .iter()
                     .map(|(_, p)| *p)
@@ -3393,6 +3403,9 @@ pub(super) fn scan_ts_head(head: &[u8], stride: usize, program: Option<u16>) -> 
             && !programs.iter().any(|(p, _, _)| *p == pid)
         {
             for sec in asm.push_packet(&pkt) {
+                if crate::engine::ts_parse::announces_next(sec, 0) {
+                    continue;
+                }
                 if let Some(v) = crate::engine::ts_pmt_edit::parse_pmt(sec) {
                     let video = v
                         .es
@@ -3578,14 +3591,20 @@ pub(super) fn scan_ts_tail(
     let mut asms: Vec<(u16, crate::engine::ts_parse::SectionAssembler)> = Vec::new();
     for &(_, pkt) in &packets {
         let pid = pid_of(pkt);
+        // The tables in force: a PAT or PMT announcing the next one
+        // (`current_next_indicator` 0) is not the program's.
         if pid == 0 && pkt[1] & 0x40 != 0 && asms.is_empty() {
-            asms = crate::engine::ts_parse::parse_pat_programs(pkt)
-                .iter()
-                .map(|(_, p)| (*p, crate::engine::ts_parse::SectionAssembler::new()))
-                .collect();
+            if !crate::engine::ts_parse::pat_announces_next(pkt) {
+                asms = crate::engine::ts_parse::parse_pat_programs(pkt)
+                    .iter()
+                    .map(|(_, p)| (*p, crate::engine::ts_parse::SectionAssembler::new()))
+                    .collect();
+            }
         } else if let Some((_, asm)) = asms.iter_mut().find(|(p, _)| *p == pid) {
             for sec in asm.push_packet(pkt) {
-                let Some(v) = crate::engine::ts_pmt_edit::parse_pmt(sec) else {
+                let Some(v) = crate::engine::ts_pmt_edit::parse_pmt(sec)
+                    .filter(|_| !crate::engine::ts_parse::announces_next(sec, 0))
+                else {
                     continue;
                 };
                 for e in &v.es {
@@ -7393,6 +7412,36 @@ mod tests {
         assert_eq!(out.len(), 1, "after the PSI, a PID no PMT names is not gated");
     }
 
+    /// The splice learns its PMT PIDs and each program's streams from the
+    /// tables in force: a PAT naming another PMT PID and a PMT naming
+    /// another audio PID, each announcing the next table
+    /// (`current_next_indicator` 0), teach it nothing. Read as the tables,
+    /// the PAT took the program's PMT PID away and the PMT named the
+    /// announced audio, whose PTS then set the next file's anchor.
+    #[test]
+    fn the_splice_learns_from_the_tables_in_force() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let pmt = |audio: u16, version: u8| {
+            pmt_section(1, version, 0x100, &[], &[(0x1B, 0x100, &[]), (0x03, audio, &[])])
+        };
+        let mut splice = TsFileSplice::new(0, None);
+        let mut cont = SpliceContinuity::default();
+        let mut out = Vec::new();
+        for pkt in [
+            pat_packet(&[(1, 0x1000)], 0, 0),
+            announced(pat_packet(&[(1, 0x1100)], 1, 1)),
+            packetize_sections(0x1000, &[&pmt(0x101, 0)], 0)[0],
+            packetize_sections(0x1000, &[&announced_section(pmt(0x105, 1))], 1)[0],
+        ] {
+            splice.push(pkt, Some(0x100), &mut cont, &mut out);
+        }
+        assert_eq!(splice.pat_pmt_pids, [0x1000]);
+        assert!(splice.psi_learned());
+        assert_eq!(splice.audio_pids, HashSet::from([0x101]));
+    }
+
     /// An ADTS frame of `len` bytes (AAC-LC, 48 kHz, stereo, no CRC) whose
     /// body is `fill`.
     fn adts_frame(len: usize, fill: u8) -> Vec<u8> {
@@ -7572,6 +7621,38 @@ mod tests {
         }
     }
 
+    /// A PAT naming another PMT PID and a PMT naming the audio as AAC, each
+    /// announcing the next table (`current_next_indicator` 0), ahead of the
+    /// tables in force: the head and tail scans read the program in force —
+    /// its streams, and its AC-3 audio cut as AC-3. The head scan took the
+    /// announced PAT for the file's (finding no PMT) and the announced PMT
+    /// for the program's; the tail scan the same, framing the audio as the
+    /// announced PMT named it.
+    #[test]
+    fn the_head_and_tail_scans_read_the_tables_in_force() {
+        use crate::engine::audio_au::AuFormat;
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let fixture = loop_fixture_cut_ac3();
+        let es: &[(u8, u16, &[u8])] = &[(0x1B, 0x100, &[]), (0x0F, 0x101, &[])];
+        let next_pmt = announced_section(pmt_section(1, 1, 0x100, &[], es));
+        let mut ts = announced(pat_packet(&[(1, 0x1100)], 1, 15)).to_vec();
+        ts.extend_from_slice(&fixture[..TS_PACKET]);
+        ts.extend_from_slice(&packetize_sections(0x1000, &[&next_pmt], 15)[0]);
+        ts.extend_from_slice(&fixture[TS_PACKET..]);
+        let head = scan_ts_head(&ts, TS_PACKET, None);
+        assert_eq!(head.es_pids, vec![0x100, 0x101]);
+        assert_eq!(head.audio_es, vec![(0x101, Some(AuFormat::Ac3))]);
+        let last_pes_at = ts
+            .chunks(TS_PACKET)
+            .rposition(|p| p[1] & 0x40 != 0 && ((p[1] as u16 & 0x1F) << 8 | p[2] as u16) == 0x101)
+            .unwrap();
+        let trims = scan_ts_tail(&ts, 0, TS_PACKET, &[]);
+        let cut_at = (last_pes_at * TS_PACKET) as u64;
+        assert_eq!(trims, vec![TailTrim { pid: 0x101, cut_at, keep: 0, pes_len: None }]);
+    }
+
     /// N3: the straddling AAC's truncated last frame never reaches an output
     /// at a loop. It used to: the next file's first PES opens mid-frame, so
     /// the shared framer could not tell the frame was cut short, and
@@ -7666,6 +7747,34 @@ mod tests {
         assert_eq!(r.due(2_701 * ms), vec![pat2]);
         assert!(r.due(5_401 * ms).is_empty(), "past the guard");
         assert!(!r.guarding());
+    }
+
+    /// A PAT or PMT announcing the next table (`current_next_indicator` 0)
+    /// is not a copy of the table to repeat across a splice, nor does it
+    /// move the PMT PIDs or count as the new file sending its table:
+    /// repeated as the last copy, no receiver honouring the indicator takes
+    /// it for the table in force.
+    #[test]
+    fn psi_repeat_keeps_the_tables_in_force() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let ms = 1_000_000u64;
+        let mut r = PsiRepeat::default();
+        let pat = pat_packet(&[(1, 0x1000)], 0, 0);
+        let pmt = packetize_sections(0x1000, &[&pmt_section(1, 0, 0x100, &[], &[(0x1B, 0x100, &[])])], 0)[0];
+        let next_pmt = announced_section(pmt_section(1, 1, 0x101, &[], &[(0x24, 0x101, &[])]));
+        let next_pmt = packetize_sections(0x1000, &[&next_pmt], 1)[0];
+        let next_pat = announced(pat_packet(&[(1, 0x2000)], 1, 1));
+        for pkt in [pat, pmt, next_pmt, next_pat] {
+            r.observe(&pkt, Some(1_000 * ms));
+        }
+        assert_eq!(r.pmt_pids, [0x1000]);
+        r.open_file();
+        r.observe(&next_pat, Some(1_100 * ms));
+        r.observe(&next_pmt, Some(1_100 * ms));
+        assert!(r.guarding(), "the new file has not sent its tables");
+        assert_eq!(r.due(1_301 * ms), vec![pat, pmt]);
     }
 
     /// A file this input muxes itself (an MP4, an image slate) between two

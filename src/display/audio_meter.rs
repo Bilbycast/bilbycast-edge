@@ -215,10 +215,15 @@ impl MeterState {
         // may carry other tables (ATSC / DigiCipher 0xC0) ahead of the PMT,
         // so filter on table_id rather than taking the first section.
         if pid == PAT_PID {
+            // The PAT in force: one announcing the next
+            // (`current_next_indicator` 0) is not, nor is a PMT so announced
+            // the program's (`pmt_index`). Read as the PAT, one naming another
+            // PMT PID cleared every meter at every repetition.
             let sections: Vec<Vec<u8>> = self
                 .pat_section
                 .feed(pusi, payload)
                 .filter(|s| s.first() == Some(&0x00))
+                .filter(|s| !crate::engine::ts_parse::announces_next(s, 0))
                 .map(|s| s.to_vec())
                 .collect();
             for section in sections {
@@ -809,6 +814,32 @@ mod tests {
         state.process_ts_packet(&pat_packet(&[(1, 0x100), (3, 0x100)], 0, 0), &mut publisher);
         state.process_ts_packet(&pmt_pkt, &mut publisher);
         assert!(state.audio_pids.is_empty(), "shared PID: exact match only");
+    }
+
+    /// A PMT naming another audio PID and a PAT naming another PMT PID,
+    /// each announcing the next table (`current_next_indicator` 0), leave
+    /// the meters on the program's audio. Read as the tables in force, the
+    /// PMT replaced the metered PIDs and the PAT cleared every meter, at
+    /// every repetition.
+    #[test]
+    fn announced_tables_leave_the_meters() {
+        use crate::engine::ts_test_fixtures::{
+            announced, announced_section, packetize_sections, pat_packet, pmt_section,
+        };
+        let pmt = |audio: u16, version: u8| {
+            pmt_section(1, version, 0x101, &[], &[(0x1B, 0x101, &[]), (0x03, audio, &[])])
+        };
+        let mut state = MeterState::new(None);
+        let mut publisher = MeterPublisher::new(new_shared_meter());
+        for pkt in [
+            pat_packet(&[(1, 0x100)], 0, 0),
+            packetize_sections(0x100, &[&pmt(0x102, 0)], 0)[0],
+            packetize_sections(0x100, &[&announced_section(pmt(0x103, 1))], 1)[0],
+            announced(pat_packet(&[(1, 0x110)], 1, 1)),
+        ] {
+            state.process_ts_packet(&pkt, &mut publisher);
+        }
+        assert_eq!(state.audio_pids.keys().copied().collect::<Vec<_>>(), [0x102]);
     }
 
     /// AC-3 / E-AC-3 / DTS ride PES private_stream_1 (0xBD); the header

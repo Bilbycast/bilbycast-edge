@@ -642,7 +642,18 @@ impl TsEsDemuxer {
         published
     }
 
+    /// Learn the PMT PIDs from the PAT in force. A PAT announcing the next
+    /// one (`current_next_indicator` 0) is passed over, as an announced PMT
+    /// is in [`Self::ingest_pmt`] (the shared walker finds the PMT in
+    /// force): read as the PAT, one naming other PMT PIDs left the
+    /// program's real PMT unread — its packets published as an elementary
+    /// stream — until the next PAT in force, and an announced PMT's stream
+    /// types replaced the program's in the catalogue the assembler reads, at
+    /// every repetition.
     fn ingest_pat(&mut self, pkt: &[u8]) {
+        if super::ts_parse::pat_announces_next(pkt) {
+            return;
+        }
         let mut sec_off = 4;
         if ts_has_adaptation(pkt) {
             let af_len = pkt[4] as usize;
@@ -864,6 +875,30 @@ mod tests {
         let a = rx_audio.try_recv().expect("audio packet");
         assert_eq!(a.source_pid, 0x102);
         assert_eq!(a.stream_type, 0x0F);
+    }
+
+    /// A PAT announcing the next one (`current_next_indicator` 0) moves no
+    /// PMT PID: the program's PMT on the PID in force still declares its
+    /// streams. Read as the PAT, it took the PMT PID away until the PAT in
+    /// force came back at another version, and every ES the PMT declared
+    /// meanwhile went out undeclared (stream_type 0). A PMT so announced
+    /// declares nothing either.
+    #[test]
+    fn an_announced_pat_moves_no_pmt_pid() {
+        use crate::engine::ts_test_fixtures::announced;
+        let bus = Arc::new(NodeEsBus::new());
+        let mut demux = TsEsDemuxer::new("in-a", bus.clone());
+        let mut rx = bus.subscribe("in-a", 0x103);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_pat(&[(1, 0x100)], 0));
+        buf.extend_from_slice(&build_pmt(0x100, &[(0x1B, 0x101)], 0x101, 0));
+        buf.extend_from_slice(&announced(build_pat(&[(1, 0x200)], 1)));
+        buf.extend_from_slice(&build_pmt(0x100, &[(0x1B, 0x101), (0x24, 0x103)], 0x101, 1));
+        // Nor does a PMT so announced declare its streams.
+        buf.extend_from_slice(&announced(build_pmt(0x100, &[(0x1B, 0x101), (0x06, 0x103)], 0x101, 2)));
+        buf.extend_from_slice(&build_es(0x103, 0));
+        demux.process(&wrap(buf));
+        assert_eq!(rx.try_recv().expect("the new ES").stream_type, 0x24);
     }
 
     /// VH1.ts: the PMT sits behind a 0xC0 section on its PID. The bus used
