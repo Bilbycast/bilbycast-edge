@@ -36,7 +36,7 @@ fn h264_slice(idr: bool, pps_id: u32) -> Vec<u8> {
     Bits::new(&[header]).ue(0).ue(slice_type).ue(pps_id).put(0x5A, 8).done()
 }
 
-fn hevc_slice(nal_type: u8, pps_id: u32) -> Vec<u8> {
+pub(super) fn hevc_slice(nal_type: u8, pps_id: u32) -> Vec<u8> {
     let mut b = Bits::new(&[nal_type << 1, 0x01]);
     b.put(1, 1); // first_slice_segment_in_pic_flag
     if (16..=23).contains(&nal_type) {
@@ -148,11 +148,11 @@ impl Out {
     fn feed(&mut self, nalus: Vec<Vec<u8>>, is_keyframe: bool) {
         let pts = 900_000 + self.frame * FRAME_90K;
         self.frame += 1;
-        let ready =
-            passthrough_track_ready(&mut self.state, self.codec, &nalus, is_keyframe, &self.config);
-        if !ready {
+        let Some(is_keyframe) =
+            passthrough_track_ready(&mut self.state, self.codec, &nalus, is_keyframe, &self.config)
+        else {
             return;
-        }
+        };
         let seg = self.state.video_seg.as_mut().unwrap();
         let before = seg.generation();
         let out = seg.push(&nalus, Some(pts), 0, is_keyframe);
@@ -438,17 +438,17 @@ async fn a_discontinuity_starts_the_table_again() {
     assert_eq!(pps, vec![&b[1]], "no PPS1 of the old source");
 }
 
-/// What the reset does not cover. On a switch that keeps the video PID and
-/// codec, the old source's last picture is still in the demuxer's PES
-/// assembler when the PMT bump is seen, and comes out after the
-/// discontinuity — completed by the new source's first PES — so its
-/// parameter sets land in the fresh table. A new source whose random-access
-/// point re-sends each kind replaces them; one that sends its sets only
-/// outside a random-access point merges them in beside the old picture's,
-/// and the old source's extra PPS reaches the next init, as it would have
-/// with no reset (docs/cmaf.md, Every parameter set, by id).
+/// The old source's last picture never reaches the fresh table. The demuxer
+/// makes a switch a clean cut (edge#212): the picture comes out *before* the
+/// discontinuity, whole, or not at all, so the sets it re-sent mid-GOP are
+/// the old table's, and the init after the switch holds the new source's
+/// sets alone — whether they come with its IDR or ahead of it. The picture
+/// used to come out after the discontinuity, completed by the new source's
+/// first PES, and a new source sending its sets only outside a random-access
+/// point merged them in beside the old picture's: the old source's PPS1
+/// reached the next init.
 #[tokio::test]
-async fn the_old_sources_last_picture_after_a_discontinuity() {
+async fn the_old_sources_last_picture_comes_before_the_discontinuity() {
     let a = [h264_sps(0, 0xA1), h264_pps(0, 0xA1), h264_pps(1, 0xA1)];
     let b = [h264_sps(0, 0xB2), h264_pps(0, 0xB2)];
     for sets_at_the_idr in [true, false] {
@@ -459,11 +459,10 @@ async fn the_old_sources_last_picture_after_a_discontinuity() {
                 out.feed(vec![h264_slice(false, i % 2)], false);
             }
         }
-        discontinuity(&mut out).await;
         // The old source's last picture: it re-sent its sets mid-GOP.
         out.feed(vec![a[0].clone(), a[1].clone(), a[2].clone(), h264_slice(false, 1)], false);
-        let table = out.state.source_params.sets(VideoCodec::H264).unwrap();
-        assert_eq!(table.pps.len(), 2, "the old picture's sets are in the fresh table");
+        discontinuity(&mut out).await;
+        assert!(out.state.source_params.sets(VideoCodec::H264).is_none(), "the table starts again");
         if sets_at_the_idr {
             out.feed(vec![b[0].clone(), b[1].clone(), h264_slice(true, 0)], true);
         } else {
@@ -478,11 +477,7 @@ async fn the_old_sources_last_picture_after_a_discontinuity() {
         let sets = &out.track().param_sets;
         assert_eq!(sets.sps.iter().map(|s| &s.nal).collect::<Vec<_>>(), vec![&b[0]]);
         let pps: Vec<&Vec<u8>> = sets.pps.iter().map(|s| &s.nal).collect();
-        if sets_at_the_idr {
-            assert_eq!(pps, vec![&b[1]], "the IDR's PPS replaced the old picture's");
-        } else {
-            assert_eq!(pps, vec![&b[1], &a[2]], "the old source's PPS1 stays beside the new PPS0");
-        }
+        assert_eq!(pps, vec![&b[1]], "no PPS1 of the old source");
         out.assert_every_sample_decodable();
     }
 }

@@ -34,8 +34,15 @@
 //! threshold is reported once, not at every one, while one that recovers and
 //! later loses random access (an encoder switched to periodic intra refresh
 //! under the same connection) is reported again.
+//!
+//! [`LeadingPictures`] is the rule that drops the leading pictures of the
+//! random-access point a wait for one ended on: after an input switch, the
+//! new source's first (`VideoSegmenter::await_random_access`, and the
+//! `video_encode` re-encoder's own wait).
 
 use std::time::{Duration, Instant};
+
+use super::segmenter::MAX_COMPOSITION_OFFSET_90K;
 
 /// The least a wait runs before it is reported: past any GOP a broadcast
 /// encoder sends, whatever the segment length.
@@ -55,6 +62,54 @@ pub(super) fn threshold(segment_duration_secs: f64) -> Duration {
     Duration::try_from_secs_f64(3.0 * segment_duration_secs)
         .unwrap_or(MIN_THRESHOLD)
         .max(MIN_THRESHOLD)
+}
+
+/// The leading pictures of a random-access point some media was dropped
+/// ahead of, and the rule that drops them too.
+///
+/// A leading picture follows its random-access point in decode order and
+/// presents before it: an HEVC RASL or RADL picture, or an H.264 open-GOP B
+/// picture ahead of an intra picture carrying a recovery point. A RASL
+/// picture, or such a B picture, references pictures from before the
+/// random-access point; after an input switch those are the old source's,
+/// or were never sent, and it decodes as garbage. A RADL picture decodes,
+/// but presents before the point the new source starts at, among the old
+/// source's last pictures. So once a wait for a random-access point has
+/// ended on one, every picture presenting before it is dropped until the
+/// next random-access point (edge#212). A random-access point taken in the
+/// ordinary run of a stream starts no such rule: what its leading pictures
+/// reference is in the media before it, which was not dropped.
+#[derive(Default)]
+pub(super) struct LeadingPictures {
+    /// The presentation time (90 kHz) of the random-access point a wait
+    /// ended on, until the next random-access point.
+    before: Option<u64>,
+}
+
+impl LeadingPictures {
+    /// A wait for a random-access point ended on one presenting at `pts`.
+    pub(super) fn start(&mut self, pts: u64) {
+        self.before = Some(pts);
+    }
+
+    /// Whether an access unit presenting at `pts` is one of those leading
+    /// pictures, to drop: it presents before the random-access point, by up
+    /// to [`MAX_COMPOSITION_OFFSET_90K`] (the furthest a picture presents
+    /// after it decodes), compared on the 33-bit clock. An access unit with
+    /// no presentation time of its own is not judged. A random-access point
+    /// ends the rule.
+    pub(super) fn drops(&mut self, random_access: bool, pts: Option<u64>) -> bool {
+        if random_access {
+            self.before = None;
+            return false;
+        }
+        let (Some(rap), Some(pts)) = (self.before, pts) else {
+            return false;
+        };
+        const MASK_33: u64 = (1 << 33) - 1;
+        let ahead = rap.wrapping_sub(pts) & MASK_33;
+        ahead != 0 && ahead <= MAX_COMPOSITION_OFFSET_90K
+    }
 }
 
 /// What a wait has come to.
@@ -201,6 +256,30 @@ impl RandomAccessWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leading pictures present before their random-access point, by at
+    /// most the furthest a picture presents after it decodes, across the
+    /// 33-bit wrap too; the next random-access point ends the rule, and a
+    /// picture with no timestamp is not judged.
+    #[test]
+    fn leading_pictures_are_those_presenting_before_the_point() {
+        const WRAP: u64 = 1 << 33;
+        for rap in [900_000, 1_800] {
+            let mut leading = LeadingPictures::default();
+            assert!(!leading.drops(false, Some(0)), "no rule yet");
+            leading.start(rap);
+            let before = |by: u64| Some(rap.wrapping_sub(by) & (WRAP - 1));
+            assert!(leading.drops(false, before(3_600)), "{rap}: a frame before");
+            assert!(leading.drops(false, before(MAX_COMPOSITION_OFFSET_90K)));
+            assert!(!leading.drops(false, before(MAX_COMPOSITION_OFFSET_90K + 1)), "too far to lead it");
+            assert!(!leading.drops(false, Some(rap)));
+            assert!(!leading.drops(false, Some(rap + 3_600)), "a trailing picture");
+            assert!(!leading.drops(false, None), "nothing to judge by");
+            assert!(leading.drops(false, before(1_800)), "the rule holds to the next point");
+            assert!(!leading.drops(true, before(1_800)), "a random-access point is never dropped");
+            assert!(!leading.drops(false, before(1_800)), "and it ends the rule");
+        }
+    }
 
     const T: Duration = Duration::from_secs(10);
 

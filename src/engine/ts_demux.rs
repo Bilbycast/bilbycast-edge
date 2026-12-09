@@ -78,17 +78,34 @@ pub enum DemuxedFrame {
     /// Stream discontinuity signal — the demuxer detected that the upstream
     /// source changed (today: PMT `version_number` advanced, which is what
     /// `TsContinuityFixer::on_switch` guarantees on every operator switch via
-    /// its monotonic counter). Consumers that own decoder state (the local-
-    /// display output) should flush their decoders and reset PTS / clock
-    /// anchors so the new stream starts cleanly without waiting for the next
-    /// natural IDR to time out a stale reference-frame queue. The RTMP
-    /// output restarts its passthrough parameter-set table on it, and its FLV
-    /// timeline (`output_rtmp::FlvTimeline`) deliberately ignores it, judging
-    /// the timestamps themselves — the old source's last picture comes out
-    /// after this frame. The WebRTC TS demuxer can ignore this variant; its
-    /// downstream encoder pipelines re-anchor on the next IDR independently.
-    /// Emitted at most once per discontinuity event, at the head of the
-    /// `demux()` return Vec.
+    /// its monotonic counter, or the PAT moved the program to another PMT
+    /// PID). Consumers that own decoder state (the local-display output)
+    /// should flush their decoders and reset PTS / clock anchors so the new
+    /// stream starts cleanly without waiting for the next natural IDR to
+    /// time out a stale reference-frame queue. The RTMP output restarts its
+    /// passthrough parameter-set table on it, and its FLV timeline
+    /// (`output_rtmp::FlvTimeline`) deliberately ignores it, judging the
+    /// timestamps themselves. The CMAF output waits for the new source's
+    /// first random-access point. The WebRTC TS demuxer can ignore this
+    /// variant; its downstream encoder pipelines re-anchor on the next IDR
+    /// independently.
+    ///
+    /// **It is a clean cut** (edge#212). Every frame before it is the old
+    /// source's and every frame after it the new one's: emitted exactly
+    /// where the PSI that signalled it was, once per discontinuity. An
+    /// access unit the old source had in flight there comes out *before* it
+    /// when it is provably whole — its PES ran to its `PES_packet_length`,
+    /// or its last packet ended in adaptation-field stuffing, which is how a
+    /// muxer pads a PES's last packet — and is dropped otherwise, never
+    /// completed with the new source's bytes. The new source's packets
+    /// continuing a PES it began before the cut are dropped until its first
+    /// PES start (PUSI) on that PID. A PES that exactly fills its last
+    /// packet cannot be told from a cut one and is dropped too: at most one
+    /// of the old source's pictures. Before, the old source's last access
+    /// unit came out after this frame, completed by the new source's first
+    /// PES: on a feed cut at a packet boundary rather than an access-unit
+    /// one (a datagram source, a media player's packet bundles), one
+    /// picture made of both sources.
     Discontinuity,
     /// Complete SCTE-35 `splice_info_section` from a PMT stream_type 0x86 PID.
     // The section bytes are read only by the SDI VANC SCTE-35 injection path
@@ -385,6 +402,17 @@ struct PesAssembler {
     started: bool,
     /// Stream type from PMT.
     stream_type: u8,
+    /// The PES in `buffer` is provably whole: it reached its
+    /// `PES_packet_length`, or the last packet appended to it ended in
+    /// adaptation-field stuffing. What a cut at a discontinuity keeps
+    /// ([`TsDemuxer::cut_at_discontinuity`]).
+    ends_unit: bool,
+}
+
+impl PesAssembler {
+    fn new(capacity: usize, stream_type: u8) -> Self {
+        Self { buffer: Vec::with_capacity(capacity), started: false, stream_type, ends_unit: false }
+    }
 }
 
 /// Hard cap on a single PES reassembly buffer for a video elementary stream.
@@ -500,14 +528,18 @@ pub struct TsDemuxer {
     opus_channel_config: Option<u8>,
     /// Last PMT `version_number` (5 bits) seen for the locked program. A change
     /// trips `pending_discontinuity`, which surfaces a single
-    /// [`DemuxedFrame::Discontinuity`] at the head of the next `demux()` return.
+    /// [`DemuxedFrame::Discontinuity`] right after the PMT's packet.
     /// `TsContinuityFixer::on_switch` advances this value monotonically on every
     /// operator switch, so this is a reliable "input switched" signal.
     pmt_version: Option<u8>,
-    /// Set when a stream discontinuity has been observed (today: PMT version
-    /// change) and a [`DemuxedFrame::Discontinuity`] is owed at the head of
-    /// the next `demux()` return Vec. Cleared after that emission.
+    /// Set when a stream discontinuity has been observed (a PMT version
+    /// change, or the program moved to another PMT PID) and a
+    /// [`DemuxedFrame::Discontinuity`] is owed, right after the packet that
+    /// signalled it. Cleared after that emission.
     pending_discontinuity: bool,
+    /// The old source's whole access units the cut at that discontinuity
+    /// kept ([`Self::cut_at_discontinuity`]), emitted just before it.
+    switch_frames: Vec<DemuxedFrame>,
     /// Cross-packet section reassembly for the PAT. Without this, a PAT
     /// or PMT spanning more than one TS packet (real broadcast MPTS
     /// muxes — e.g. a 214-byte PMT with HEVC + AC-4 + 3× E-AC-3 +
@@ -560,6 +592,7 @@ impl TsDemuxer {
             opus_channel_config: None,
             pmt_version: None,
             pending_discontinuity: false,
+            switch_frames: Vec::new(),
             pat_section: crate::engine::ts_parse::SectionAssembler::new(),
             pmt_section: crate::engine::ts_parse::SectionAssembler::new(),
             selected_program: None,
@@ -601,6 +634,7 @@ impl TsDemuxer {
             opus_channel_config: None,
             pmt_version: None,
             pending_discontinuity: false,
+            switch_frames: Vec::new(),
             pat_section: crate::engine::ts_parse::SectionAssembler::new(),
             pmt_section: crate::engine::ts_parse::SectionAssembler::new(),
             selected_program: None,
@@ -786,13 +820,15 @@ impl TsDemuxer {
     }
 
     /// Process TS payload bytes (from an RtpPacket, after RTP header stripping).
-    /// Returns any completed frames.
+    /// Returns any completed frames, in stream order.
     ///
-    /// If a stream discontinuity was detected during processing (PMT
-    /// `version_number` change — what `TsContinuityFixer::on_switch` produces
-    /// on every operator switch), exactly one [`DemuxedFrame::Discontinuity`]
-    /// is emitted at the head of the returned Vec so consumers can flush
-    /// decoder state before the next frame is fed in.
+    /// A stream discontinuity (PMT `version_number` change — what
+    /// `TsContinuityFixer::on_switch` produces on every operator switch — or
+    /// the program moving to another PMT PID) is emitted as exactly one
+    /// [`DemuxedFrame::Discontinuity`] where the packet that signalled it
+    /// was: after every frame of the packets before it and the old source's
+    /// whole access units the cut kept, before any frame of the packets
+    /// after it, so consumers flush decoder state between the two sources.
     pub fn demux(&mut self, ts_data: &[u8]) -> Vec<DemuxedFrame> {
         let mut frames = Vec::new();
         let mut offset = 0;
@@ -801,22 +837,14 @@ impl TsDemuxer {
             let pkt = &ts_data[offset..offset + TS_PACKET_SIZE];
             if pkt[0] == TS_SYNC_BYTE {
                 let mut new_frames = self.process_ts_packet(pkt);
-                if self.pending_discontinuity && !new_frames.is_empty() {
+                if self.pending_discontinuity {
+                    frames.append(&mut self.switch_frames);
                     frames.push(DemuxedFrame::Discontinuity);
                     self.pending_discontinuity = false;
                 }
                 frames.append(&mut new_frames);
             }
             offset += TS_PACKET_SIZE;
-        }
-
-        // If we detected a discontinuity but no completed frames came out of
-        // this datagram (typical: the PMT-only packet that signalled the
-        // switch carries no ES), drain it now so the consumer flushes
-        // before the next frame.
-        if self.pending_discontinuity {
-            frames.insert(0, DemuxedFrame::Discontinuity);
-            self.pending_discontinuity = false;
         }
 
         frames
@@ -891,6 +919,10 @@ impl TsDemuxer {
                 // (`selected_pmt_pid` was None) is not — there's nothing
                 // for the consumer to flush yet.
                 let was_locked = self.selected_pmt_pid.is_some();
+                if was_locked {
+                    let cut = self.cut_at_discontinuity();
+                    self.switch_frames.extend(cut);
+                }
                 self.selected_pmt_pid = new_pmt_pid;
                 self.video_pid = None;
                 self.audio_pid = None;
@@ -999,6 +1031,9 @@ impl TsDemuxer {
                     new_version = version,
                     "TS demux: PMT version change → discontinuity",
                 );
+                // Cut before this PMT re-points or replaces any assembler.
+                let cut = self.cut_at_discontinuity();
+                self.switch_frames.extend(cut);
                 self.pending_discontinuity = true;
             }
             _ => {}
@@ -1074,11 +1109,7 @@ impl TsDemuxer {
                         self.video_stream_type = stream_type;
                         self.pes_assemblers.insert(
                             es_pid,
-                            PesAssembler {
-                                buffer: Vec::with_capacity(256 * 1024),
-                                started: false,
-                                stream_type,
-                            },
+                            PesAssembler::new(256 * 1024, stream_type),
                         );
                         // No SPS/PPS to drop for MPEG-2, but the H.264 /
                         // H.265 caches must clear so a previous-stream
@@ -1110,11 +1141,7 @@ impl TsDemuxer {
                         self.video_stream_type = stream_type;
                         self.pes_assemblers.insert(
                             es_pid,
-                            PesAssembler {
-                                buffer: Vec::with_capacity(256 * 1024),
-                                started: false,
-                                stream_type,
-                            },
+                            PesAssembler::new(256 * 1024, stream_type),
                         );
                         // The codec parameter sets we cached for the
                         // previous stream are obsolete. Drop them so the
@@ -1251,11 +1278,7 @@ impl TsDemuxer {
                     .map(|fmt| AudioAuFramer::new(selected_type, fmt));
                 self.pes_assemblers.insert(
                     selected_pid,
-                    PesAssembler {
-                        buffer: Vec::with_capacity(16 * 1024),
-                        started: false,
-                        stream_type: selected_type,
-                    },
+                    PesAssembler::new(16 * 1024, selected_type),
                 );
                 // `cached_aac_config` is intentionally kept across codec
                 // changes — every ADTS header refreshes it, and the export
@@ -1346,7 +1369,19 @@ impl TsDemuxer {
         if !a.cutter.push_packet(pkt) {
             return out;
         }
-        while let Some(au) = a.cutter.next(false) {
+        self.drain_audio(false, &mut out);
+        out
+    }
+
+    /// Every AU the audio framer's cutter has ready, onto `out`: an `Aac`
+    /// frame each, or into the `OtherAudio` group of the PES it commenced
+    /// in. `at_end` takes an AU whose successor has not arrived and
+    /// discards an incomplete tail (`AuCutter::next`).
+    fn drain_audio(&mut self, at_end: bool, out: &mut Vec<DemuxedFrame>) {
+        let Some(a) = self.audio_au.as_mut() else {
+            return;
+        };
+        while let Some(au) = a.cutter.next(at_end) {
             let pts = a.place(&au);
             if a.stream_type == STREAM_TYPE_AAC_ADTS {
                 let d = &au.data;
@@ -1377,6 +1412,42 @@ impl TsDemuxer {
                 }
                 a.group.extend_from_slice(&au.data);
             }
+        }
+    }
+
+    /// The cut at a discontinuity: what the old source had in flight on
+    /// every PID this demuxer reassembles. A PES provably whole
+    /// ([`PesAssembler::ends_unit`]) is parsed and returned, to be emitted
+    /// before the [`DemuxedFrame::Discontinuity`]; one cut short is dropped.
+    /// Every assembler is then left waiting for a PES start, so the new
+    /// source's continuation of a PES it began before the cut is dropped
+    /// rather than appended to the old source's bytes. The audio framer
+    /// hands out every whole AU it holds, its pending group, and starts
+    /// again on a fresh cutter, which ignores the new source's bytes up to
+    /// its first PES start too: they carry no PTS of their own, and would
+    /// have been placed on the old source's.
+    fn cut_at_discontinuity(&mut self) -> Vec<DemuxedFrame> {
+        let mut out = Vec::new();
+        // The video first, then the other PIDs in a stable order.
+        let video = self.video_pid;
+        let mut pids: Vec<u16> = self.pes_assemblers.keys().copied().collect();
+        pids.sort_unstable_by_key(|pid| (Some(*pid) != video, *pid));
+        for pid in pids {
+            let Some(a) = self.pes_assemblers.get_mut(&pid) else {
+                continue;
+            };
+            let whole = (a.started && a.ends_unit).then(|| (a.buffer.clone(), a.stream_type));
+            a.buffer.clear();
+            a.started = false;
+            a.ends_unit = false;
+            if let Some((pes, stream_type)) = whole {
+                out.extend(self.parse_pes(&pes, pid, stream_type));
+            }
+        }
+        self.drain_audio(true, &mut out);
+        if let Some(a) = self.audio_au.as_mut() {
+            out.extend(a.take_group());
+            a.cutter = crate::engine::audio_au::AuCutter::new(a.cutter.format());
         }
         out
     }
@@ -1438,6 +1509,14 @@ impl TsDemuxer {
                     assembler.buffer.extend_from_slice(payload);
                 }
             }
+            // Whether the PES is whole as of this packet, for a cut at a
+            // discontinuity: it reached the length its header declares, or
+            // this packet was padded, as the last packet of a PES is.
+            let buf = &assembler.buffer;
+            let declared = (buf.len() >= 6).then(|| u16::from_be_bytes([buf[4], buf[5]]) as usize);
+            assembler.ends_unit = assembler.started
+                && (declared.is_some_and(|len| len != 0 && buf.len() >= 6 + len)
+                    || ts_af_has_stuffing(pkt));
         }
 
         result
@@ -2181,17 +2260,68 @@ mod tests {
         );
     }
 
+    /// Labels for the frames a switch test follows: each picture and audio
+    /// group by its PTS, and the discontinuity.
+    fn switch_label(f: &DemuxedFrame) -> Option<String> {
+        match f {
+            DemuxedFrame::Discontinuity => Some("discontinuity".to_string()),
+            DemuxedFrame::H264 { pts, .. } => Some(format!("h264@{pts}")),
+            DemuxedFrame::OtherAudio { pts, .. } => Some(format!("audio@{pts}")),
+            _ => None,
+        }
+    }
+
+    /// `ts` demuxed whole and one packet per datagram: the two must agree.
+    fn demux_both_ways(ts: &[u8]) -> Vec<DemuxedFrame> {
+        let mut demux = TsDemuxer::new(None);
+        let one_batch = demux.demux(ts);
+        let mut demux = TsDemuxer::new(None);
+        let per_packet: Vec<_> = ts.chunks(TS_PACKET_SIZE).flat_map(|pkt| demux.demux(pkt)).collect();
+        let labels = |frames: &[DemuxedFrame]| frames.iter().filter_map(switch_label).collect::<Vec<_>>();
+        assert_eq!(labels(&one_batch), labels(&per_packet), "one datagram and one packet per datagram");
+        one_batch
+    }
+
+    /// Packets on `pid` carrying `bytes` with no PES start: the new source's
+    /// continuation of a PES it began before the switch. The last one is
+    /// padded.
+    fn continuation_packets(pid: u16, bytes: &[u8], cc: &mut u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(184) {
+            let mut pkt = vec![TS_SYNC_BYTE, (pid >> 8) as u8 & 0x1F, pid as u8];
+            let stuffing = 184 - chunk.len();
+            if stuffing == 0 {
+                pkt.push(0x10 | (*cc & 0x0F));
+            } else {
+                pkt.push(0x30 | (*cc & 0x0F));
+                pkt.push((stuffing - 1) as u8);
+                if stuffing > 1 {
+                    pkt.push(0x00);
+                    pkt.extend(std::iter::repeat_n(0xFF, stuffing - 2));
+                }
+            }
+            pkt.extend_from_slice(chunk);
+            *cc = (*cc + 1) & 0x0F;
+            out.extend(pkt);
+        }
+        out
+    }
+
+    /// An H.264 access unit of `len` bytes: an IDR slice filled with `fill`.
+    fn idr_au(len: usize, fill: u8) -> Vec<u8> {
+        let mut au = vec![0, 0, 0, 1, 0x65];
+        au.resize(len, fill);
+        au
+    }
+
     /// A switch that keeps the video PID and codec (a PMT version bump, what
-    /// `TsContinuityFixer::on_switch` makes) leaves the PES assembler as it
-    /// is, and a PES completes only at its PID's next PUSI — so the old
-    /// source's last picture comes out *after* the Discontinuity, completed
-    /// by the new source's first PES. The CMAF output's switch reset is
-    /// documented on that ordering (its `DemuxedFrame::Discontinuity` arm;
-    /// docs/cmaf.md): flushing the assembler on a version bump would make
-    /// the reset a clean cut and that description wrong. Pinned for one
-    /// datagram and for one packet per datagram.
+    /// `TsContinuityFixer::on_switch` makes) is a clean cut: the old
+    /// source's last picture, whole at the switch, comes out *before* the
+    /// Discontinuity, and only the new source's pictures after it. It used
+    /// to come out after it, completed at the new source's first PES start
+    /// (edge#212). Pinned for one datagram and for one packet per datagram.
     #[test]
-    fn old_source_last_picture_follows_the_discontinuity() {
+    fn a_complete_old_picture_precedes_the_discontinuity() {
         use crate::engine::rtmp::ts_mux::TsMuxer;
         let idr: &[u8] = &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
         let p: &[u8] = &[0, 0, 0, 1, 0x41, 0x9A, 0x02, 0x11];
@@ -2208,24 +2338,131 @@ mod tests {
         push(&mut mux, idr, 5_000_000, true); // new source: PAT + PMT v1 ahead
         push(&mut mux, p, 5_003_600, false); // completes the new IDR
 
-        let label = |f: &DemuxedFrame| match f {
-            DemuxedFrame::Discontinuity => Some("discontinuity".to_string()),
-            DemuxedFrame::H264 { pts, .. } => Some(format!("h264@{pts}")),
-            _ => None,
+        let labels: Vec<_> = demux_both_ways(&ts).iter().filter_map(switch_label).collect();
+        assert_eq!(labels, ["h264@900000", "h264@903600", "discontinuity", "h264@5000000"]);
+    }
+
+    /// An old picture cut short by the switch — its PES neither reached its
+    /// length nor ended in a padded packet — is dropped, and the new
+    /// source's packets continuing a PES it began before the switch are
+    /// dropped until its first PES start. The two used to be joined into
+    /// one picture, stamped with the old one's PTS and handed out after the
+    /// Discontinuity: half of each source.
+    #[test]
+    fn a_truncated_old_picture_is_dropped_not_spliced() {
+        use crate::engine::ts_test_fixtures::pes_packets;
+        let mut cc = 0;
+        let mut ts = build_pat(0x100).to_vec();
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 0));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x11), 900_000, &mut cc));
+        let cut = pes_packets(0x200, 0xE0, &idr_au(400, 0x22), 903_600, &mut cc);
+        assert_eq!(cut.len(), 3 * TS_PACKET_SIZE);
+        ts.extend(&cut[..2 * TS_PACKET_SIZE]); // the switch comes before its last packet
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 1));
+        ts.extend(continuation_packets(0x200, &[0xEE; 300], &mut cc));
+        let new = idr_au(400, 0x55);
+        ts.extend(pes_packets(0x200, 0xE0, &new, 5_000_000, &mut cc));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x66), 5_003_600, &mut cc));
+
+        let frames = demux_both_ways(&ts);
+        let labels: Vec<_> = frames.iter().filter_map(switch_label).collect();
+        assert_eq!(labels, ["h264@900000", "discontinuity", "h264@5000000"]);
+        let Some(DemuxedFrame::H264 { nalus, .. }) = frames.last() else {
+            panic!("the new source's first picture");
         };
-        let want = ["h264@900000", "discontinuity", "h264@903600", "h264@5000000"];
+        assert_eq!(nalus.concat(), new[4..], "the new source's bytes alone");
+    }
 
+    /// The Discontinuity comes out where the PMT that signalled it was:
+    /// after the old source's pictures, in a datagram holding nothing after
+    /// the PMT too. It used to go at the head of such a datagram, ahead of
+    /// the old pictures the same datagram completed.
+    #[test]
+    fn the_discontinuity_sits_where_the_pmt_was() {
+        use crate::engine::ts_test_fixtures::pes_packets;
+        let mut cc = 0;
         let mut demux = TsDemuxer::new(None);
-        let one_batch: Vec<_> = demux.demux(&ts).iter().filter_map(label).collect();
-        assert_eq!(one_batch, want, "one datagram");
+        let mut ts = build_pat(0x100).to_vec();
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 0));
+        ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x11), 900_000, &mut cc));
+        let _ = demux.demux(&ts);
+        // One datagram: the old source's next picture, which completes the
+        // first, then the switch's PMT and nothing after it.
+        let mut ts = pes_packets(0x200, 0xE0, &idr_au(400, 0x22), 903_600, &mut cc);
+        ts.extend(build_pmt(0x100, 0x200, 0x300, 1));
+        let labels: Vec<_> = demux.demux(&ts).iter().filter_map(switch_label).collect();
+        assert_eq!(labels, ["h264@900000", "h264@903600", "discontinuity"]);
+    }
 
-        let mut demux = TsDemuxer::new(None);
-        let per_packet: Vec<_> = ts
-            .chunks(TS_PACKET_SIZE)
-            .flat_map(|pkt| demux.demux(pkt))
-            .filter_map(|f| label(&f))
-            .collect();
-        assert_eq!(per_packet, want, "one packet per datagram");
+    /// What a cut keeps: a PES that reached its `PES_packet_length`, or
+    /// whose last packet was padded, as a muxer pads the last packet of a
+    /// PES. One with no length that exactly fills its last packet cannot be
+    /// told from one cut short, and is dropped.
+    #[test]
+    fn a_length_bounded_pes_is_complete_at_the_cut() {
+        use crate::engine::ts_test_fixtures::pes_packets;
+        // A 14-byte PES header, so 354 bytes of ES fill two packets exactly.
+        for (es_len, bounded, kept) in [(354, true, true), (300, false, true), (354, false, false)] {
+            let mut cc = 0;
+            let mut ts = build_pat(0x100).to_vec();
+            ts.extend(build_pmt(0x100, 0x200, 0x300, 0));
+            ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x11), 900_000, &mut cc));
+            let mut last = pes_packets(0x200, 0xE0, &idr_au(es_len, 0x22), 903_600, &mut cc);
+            assert_eq!(last.len(), 2 * TS_PACKET_SIZE);
+            if !bounded {
+                last[8..10].copy_from_slice(&[0, 0]); // PES_packet_length 0
+            }
+            ts.extend(last);
+            ts.extend(build_pmt(0x100, 0x200, 0x300, 1));
+            ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x55), 5_000_000, &mut cc));
+            ts.extend(pes_packets(0x200, 0xE0, &idr_au(400, 0x66), 5_003_600, &mut cc));
+            let labels: Vec<_> = demux_both_ways(&ts).iter().filter_map(switch_label).collect();
+            let want: &[&str] = if kept {
+                &["h264@900000", "h264@903600", "discontinuity", "h264@5000000"]
+            } else {
+                &["h264@900000", "discontinuity", "h264@5000000"]
+            };
+            assert_eq!(labels, want, "{es_len} bytes, bounded {bounded}");
+        }
+    }
+
+    /// The old source's audio closes at the switch: every whole AU it sent
+    /// comes out before the Discontinuity, its last PES's group included,
+    /// which used to wait for the new source's first PES start and come out
+    /// after it. The new source's bytes continuing a PES begun before the
+    /// switch are not framed: they carry no PTS of their own, and were
+    /// framed on the old source's.
+    #[test]
+    fn old_audio_closes_before_the_discontinuity() {
+        const P0: u64 = 900_000;
+        let pmt = |version: u8| {
+            let mut pmt = build_pmt(0x100, 0x200, 0x300, version);
+            pmt[22] = 0x03; // MP2
+            let crc = mpeg2_crc32(&pmt[5..27]);
+            pmt[27..31].copy_from_slice(&crc.to_be_bytes());
+            pmt
+        };
+        let mut cc = 0;
+        let mut ts = build_pat(0x100).to_vec();
+        ts.extend(pmt(0));
+        ts.extend(audio_pes_packets(&[mp2(0x10), mp2(0x11)].concat(), P0, &mut cc));
+        ts.extend(audio_pes_packets(&[mp2(0x12), mp2(0x13)].concat(), P0 + 2 * 2160, &mut cc));
+        ts.extend(pmt(1));
+        let mut tail = mp2(0x77)[400..].to_vec();
+        tail.extend(mp2(0x78));
+        ts.extend(continuation_packets(0x300, &tail, &mut cc));
+        let new = [mp2(0x20), mp2(0x21)].concat();
+        ts.extend(audio_pes_packets(&new, 5_000_000, &mut cc));
+        ts.extend(audio_pes_packets(&mp2(0x22), 5_004_320, &mut cc));
+
+        let frames = demux_both_ways(&ts);
+        let labels: Vec<_> = frames.iter().filter_map(switch_label).collect();
+        let want = [format!("audio@{P0}"), format!("audio@{}", P0 + 4320), "discontinuity".into(), "audio@5000000".into()];
+        assert_eq!(labels, want);
+        let Some(DemuxedFrame::OtherAudio { data, .. }) = frames.last() else {
+            panic!("the new source's first group");
+        };
+        assert!(*data == new, "the new source's frames alone");
     }
 
     /// Build a 188-byte PMT TS packet declaring one H.264 video PID and
@@ -2665,12 +2902,18 @@ mod tests {
         assert!(video >= 1 && cues == 1, "{video} pictures, {cues} cues");
         assert_eq!(demux.video_pid(), Some(0x200));
 
-        // The PMT drops both.
+        // The PMT drops both. The picture whole before it is the old PMT's
+        // last, and comes out ahead of the discontinuity its version change
+        // makes (edge#212); nothing comes after.
         let mut ts = pmt_packets(1, &[(0x0F, 0x300)]);
         ts.extend(video_pes(0x33, 907_200, &mut vcc));
         ts.extend(video_pes(0x44, 910_800, &mut vcc));
         ts.extend(cue_packets(1));
-        assert_eq!(counts(&demux.demux(&ts)), (0, 0), "nothing off the dropped PIDs");
+        let frames = demux.demux(&ts);
+        let cut = frames.iter().position(|f| matches!(f, DemuxedFrame::Discontinuity)).expect("cut");
+        let before = &frames[..cut];
+        assert!(matches!(before, [DemuxedFrame::H264 { pts: 903_600, .. }]), "the last picture first");
+        assert_eq!(counts(&frames[cut + 1..]), (0, 0), "nothing off the dropped PIDs");
         assert_eq!(demux.video_pid(), None);
         assert!(!demux.pes_assemblers.contains_key(&0x200));
         assert_eq!(demux.audio_track(), Some((0x300, 0x0F)), "the audio is untouched");

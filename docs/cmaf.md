@@ -268,7 +268,10 @@ HEVC source with CRAs:
 - **Leading pictures.** The two (typically) B pictures after the I picture in
   decode order go into its segment, presenting before it. A player that
   starts or seeks to that segment has no previous GOP for them and drops or
-  conceals them; one playing on through the boundary decodes them. Both
+  conceals them; one playing on through the boundary decodes them — except
+  at the new source's first random-access point after an input switch,
+  whose leading pictures are dropped (see [After an input
+  switch](#after-an-input-switch)): the GOP before them was never sent. Both
   playlists still describe every segment as independent
   (`#EXT-X-INDEPENDENT-SEGMENTS`, and `startWithSAP="1"` on DASH), which for
   such a segment is strictly SAP type 3 — see [Known
@@ -328,6 +331,66 @@ that recovers and later loses random access — an encoder switched to
 periodic intra refresh under the same connection and PMT, which brings no
 discontinuity — raises it again. An output with `video_encode` is not
 watched: its segments start on its own encoder's IDRs.
+
+### After an input switch
+
+An input switch reaches the output as a stream discontinuity: the PMT
+version bump `TsContinuityFixer` makes on every switch, which the TS demuxer
+reports as `DemuxedFrame::Discontinuity` (a PMT version change the source
+makes itself, or the program moving to another PMT PID, is taken the same
+way). Since edge#212 it is a clean cut, and nothing of the new source is
+published until a decoder could start on it:
+
+- **The demuxer cuts at the PMT.** Every frame before the discontinuity is
+  the old source's and every frame after it the new one's. An access unit
+  the old source had in flight comes out before it when it is provably
+  whole — its PES reached its `PES_packet_length`, or its last packet ended
+  in adaptation-field stuffing, as a muxer pads a PES's last packet — and is
+  dropped otherwise. The new source's packets continuing a PES it began
+  before the switch are dropped until its first PES start. Before, the old
+  source's last access unit came out after the discontinuity, completed by
+  the new source's first PES: on a feed cut at a packet boundary rather than
+  an access-unit one, one picture made of both sources.
+- **One discontinuity per switch.** The fixer stamps the new input's own PAT
+  and PMT with the version its switch injected, so a switch is one version
+  change downstream, not two (see
+  [architecture.md](architecture.md#input-switching--ts-continuity)).
+- **Passthrough waits for the new source's first random-access point**
+  (`VideoSegmenter::await_random_access`). Every access unit before it is
+  dropped: it references the new source's own earlier pictures, which the
+  output never had, and appended to the segment the old source opened it
+  decoded against the old source's pictures — garbage until the next
+  random-access point. A random-access point ends the wait only once the new
+  source's parameter sets are complete in the table, which the discontinuity
+  started again; sets sent ahead of it, in access units the wait drops,
+  count. A random-access point with no PTS of its own does not end it.
+- **The segment is cut there**, whatever its length and even when the new
+  source's sets are the old one's (no new generation then); the segment it
+  closes holds the old source's pictures alone, its last one running up to
+  the cut. A change of sets opens a new [init
+  generation](#init-generations) there, as anywhere.
+- **Its leading pictures are dropped**: every picture after it presenting
+  before it, until the next random-access point — HEVC RASL and RADL
+  pictures, H.264 open-GOP B pictures ahead of a recovery-point I. The GOP
+  they reference was never sent, or was the old source's.
+- **The wait is watched.** Every access unit dropped still counts towards
+  the [wait for a random-access point](#random-access-points), which the
+  discontinuity may start again, so a new source with none is reported as
+  before, with `segment_open: true`: the old source's segment stays open,
+  and nothing more is added to it.
+- **`video_encode`** (the re-encode, the DVR proxy rendition included): the
+  re-encoder decodes and encodes the old source's pictures its decoder still
+  holds, closes the decoder, and drops access units until the new source's
+  first random-access point whose parameter sets have all arrived (an MPEG-2
+  I picture with a sequence header), where a decoder opens afresh — for
+  another source codec too, which used to fail every access unit until the
+  flow restarted. That point's leading pictures are dropped. The encoder runs
+  on, so its GOP and the segments it feeds are not cut.
+
+A log line, not an event, says how many access units each wait dropped. The
+cost is the new source's pictures up to its first random-access point, as
+long as its GOP: the player holds the old source's last picture meanwhile. On
+the low-latency path no part is published during the wait.
 
 ### One media timeline, whatever the source does
 
@@ -772,14 +835,13 @@ unit merges its sets in by id. So:
   discontinuity the demuxer reports — the PMT version bump each operator
   switch makes — starts the table again, dropping what the old source sent
   before the switch. Until the next sets arrive the table is incomplete and
-  the track stays as it is. It is not a clean cut: on a switch that keeps the
-  video PID and codec, the old source's last picture is still being
-  reassembled when the switch is seen, and reaches the table after the
-  reset. If it carries parameter sets they are in the new table; the new
-  source's first random-access point that re-sends a kind replaces them, but
-  a new source that sends its sets only outside a random-access point merges
-  its sets in beside them, and an extra PPS of the old source's can reach
-  the next init — as it could with no reset at all.
+  the track stays as it is, and nothing of the new source is published (see
+  [After an input switch](#after-an-input-switch)). It is a clean cut: the
+  old source's last picture comes out before the discontinuity or not at
+  all, so none of its sets reach the new table. Before edge#212 it came out
+  after the reset, and a new source sending its sets only outside a
+  random-access point merged them in beside the old picture's, so an extra
+  PPS of the old source's could reach the next init.
 
 A parameter set is stored under the id it names. One that names none — cut
 short (a PES truncated by loss can end on a one-byte NAL), an id out of the
@@ -1982,9 +2044,11 @@ backward decode steps to none.
 - **A segment no random-access point closes has no bound.** In standard
   mode the open segment holds every access unit until a random-access point
   at or past the target closes it. A source that sends none after the one
-  that opened it — an intra-refresh encoder caught at its one IDR, or an
-  input switch to a source with none — grows it, unpublished, for as long as
-  it runs: about 3.6 GB an hour at 8 Mb/s. A low-latency output sends the
+  that opened it — an intra-refresh encoder caught at its one IDR — grows
+  it, unpublished, for as long as it runs: about 3.6 GB an hour at 8 Mb/s.
+  An input switch to a source with none leaves the old source's segment
+  open too, unpublished, though it no longer grows: what the new source
+  sends is dropped while the output waits for its random-access point. A low-latency output sends the
   segment's samples out as parts as they come, so the samples do not pile up
   there, but its list of the open segment's parts does: every part stays
   listed in the playlist, which is rebuilt and PUT after each part — after an

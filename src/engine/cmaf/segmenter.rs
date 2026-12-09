@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 
 use super::fmp4::{AudioTrack, Sample, VideoCodec, VideoTrack};
 use super::nalu::{filter_frame_nalus_h264, filter_frame_nalus_h265, to_length_prefixed};
+use super::random_access::LeadingPictures;
 
 /// Incremental 33-bit PTS unwrapper → 64-bit monotonic clock.
 pub struct PtsUnwrap {
@@ -233,6 +234,19 @@ pub struct VideoSegmenter {
     /// One frame, learned from consecutive stamped decode times — never
     /// from a placed or held one, which would teach it what it placed.
     frame_step: Option<u64>,
+    /// Set while every access unit is dropped until a random-access point
+    /// ([`Self::await_random_access`]).
+    awaiting: Option<RandomAccessWait>,
+    /// The leading pictures of the random-access point the last wait ended
+    /// on, dropped too.
+    leading: LeadingPictures,
+}
+
+/// A wait for a random-access point (see [`VideoSegmenter::await_random_access`]).
+#[derive(Default)]
+struct RandomAccessWait {
+    /// The access units it has dropped.
+    dropped: u32,
 }
 
 struct PendingVideoSample {
@@ -243,6 +257,7 @@ struct PendingVideoSample {
 }
 
 /// What changed when a frame was pushed.
+#[derive(Default)]
 pub struct PushOutcome {
     /// Set if a previously-open video segment closed because of this
     /// frame's IDR (and the previous segment had reached the duration
@@ -258,6 +273,10 @@ pub struct PushOutcome {
     /// caller can re-mux it with encryption applied. `None` when no
     /// segment closed.
     pub completed_video_samples: Option<(u64, u64, Vec<Sample>)>,
+    /// Set when this access unit ended a wait for a random-access point
+    /// ([`VideoSegmenter::await_random_access`]): how many access units the
+    /// wait dropped.
+    pub waited_access_units: Option<u32>,
 }
 
 impl VideoSegmenter {
@@ -290,6 +309,8 @@ impl VideoSegmenter {
             last_decode: None,
             last_decode_stamped: false,
             frame_step: None,
+            awaiting: None,
+            leading: LeadingPictures::default(),
         }
     }
 
@@ -339,6 +360,34 @@ impl VideoSegmenter {
         self.pending_track.is_some()
     }
 
+    /// Drop every access unit from here until a random-access point that
+    /// carries a presentation time of its own; cut the open segment there,
+    /// whatever its length and whether or not the parameter sets changed,
+    /// and drop that point's leading pictures ([`LeadingPictures`]).
+    ///
+    /// An input switch arms it (`DemuxedFrame::Discontinuity`, edge#212):
+    /// what the new source sends before its first random-access point
+    /// references pictures it sent before the switch, which this output
+    /// never had, and appended to the segment the old source opened it
+    /// decoded against the old source's pictures — garbage until the next
+    /// random-access point. The caller takes a random-access point only once
+    /// the new source's parameter sets are complete, so the wait does not
+    /// end on one no decoder could start on.
+    ///
+    /// A dropped access unit leaves the segmenter as it was: nothing is
+    /// queued, and the decode and presentation times, the learned frame step
+    /// and a pending track rotation wait for the access unit that ends the
+    /// wait. The segment open meanwhile stays open; on the low-latency path
+    /// it publishes no part until the wait ends.
+    pub fn await_random_access(&mut self) {
+        self.awaiting.get_or_insert_with(RandomAccessWait::default);
+    }
+
+    /// True while [`Self::await_random_access`] is dropping access units.
+    pub fn awaiting_random_access(&self) -> bool {
+        self.awaiting.is_some()
+    }
+
     /// Whether the segment open now is the first of its generation — the
     /// low-latency path advertises a segment before it closes, so it needs
     /// the answer `CompletedSegment` will carry before that exists.
@@ -362,7 +411,9 @@ impl VideoSegmenter {
     /// `is_keyframe` is the access unit's random-access flag, which the
     /// segmenter calls an IDR throughout: passthrough also sets it on an H.264
     /// recovery point of count 0, an open-GOP I picture like an HEVC CRA,
-    /// whose leading pictures follow it into its segment (edge#212).
+    /// whose leading pictures follow it into its segment (edge#212) — except
+    /// after a wait for a random-access point ([`Self::await_random_access`]),
+    /// which drops them.
     pub fn push(
         &mut self,
         nalus: &[Vec<u8>],
@@ -386,15 +437,29 @@ impl VideoSegmenter {
                     let dts = last + self.frame_step.unwrap_or(NOMINAL_FRAME_STEP_90K);
                     (dts, dts)
                 }
-                None => {
-                    return PushOutcome {
-                        completed_video: None,
-                        new_segment_started: false,
-                        completed_video_samples: None,
-                    };
-                }
+                None => return PushOutcome::default(),
             },
         };
+        // A wait for a random-access point drops everything up to one with a
+        // timestamp of its own — a placed one would put the new source's
+        // first picture on the old one's frame cadence — and, after it, that
+        // point's leading pictures. Nothing below runs for a dropped access
+        // unit: it is not on the timeline at all.
+        let mut waited = None;
+        if let Some(wait) = self.awaiting.as_mut() {
+            if !is_keyframe || pts90k.is_none() {
+                wait.dropped = wait.dropped.saturating_add(1);
+                return PushOutcome::default();
+            }
+            waited = Some(wait.dropped);
+            self.awaiting = None;
+        }
+        if self.leading.drops(is_keyframe, pts90k.map(|_| unwrapped)) {
+            return PushOutcome::default();
+        }
+        if waited.is_some() {
+            self.leading.start(unwrapped);
+        }
         // Decode times only move forward within a stream; one that does not
         // is a source restarting below its old timeline (followed — the
         // segment cut that follows starts a fresh base) or a broken stamp
@@ -437,8 +502,11 @@ impl VideoSegmenter {
             // the samples queued so far decode against the old parameter
             // sets and this IDR is the first that does not, so they cannot
             // share a segment. A short segment is legal; a segment whose
-            // second half needs a different SPS is not decodable.
-            let rotating = self.pending_track.is_some();
+            // second half needs a different SPS is not decodable. The end
+            // of a wait for a random-access point cuts too, with the sets
+            // unchanged: the samples queued are the old source's, and the
+            // segment starting here the new one's.
+            let rotating = self.pending_track.is_some() || waited.is_some();
             if let Some(base) = self.segment_base_dts {
                 let elapsed = dts.saturating_sub(base);
                 // Within a frame of the target counts as at it: an IDR less
@@ -485,11 +553,7 @@ impl VideoSegmenter {
         }
 
         if self.segment_base_dts.is_none() {
-            return PushOutcome {
-                completed_video: None,
-                new_segment_started: false,
-                completed_video_samples: None,
-            };
+            return PushOutcome::default();
         }
 
         let filtered = match self.track.codec {
@@ -507,6 +571,7 @@ impl VideoSegmenter {
             completed_video: completed,
             new_segment_started,
             completed_video_samples: completed_samples,
+            waited_access_units: waited,
         }
     }
 
@@ -1267,6 +1332,90 @@ mod tests {
         assert_eq!(seg.generation, 1);
         assert!(seg.first_of_generation);
         assert!(!s.open_segment_first_of_generation());
+    }
+
+    /// A wait for a random-access point (an input switch, edge#212) drops
+    /// every access unit up to one with a timestamp of its own — a P
+    /// picture, a random-access point with none — leaving the segmenter as
+    /// it was, then cuts the open segment there although it is well short
+    /// of the target and the track has not changed, and says how many it
+    /// dropped. The segment it cuts holds the old pictures alone, the last
+    /// running up to the random-access point.
+    #[test]
+    fn a_wait_drops_up_to_a_stamped_random_access_point_and_cuts_there() {
+        let v = VideoTrack::from_h264(vec![0x67, 0x42, 0xC0, 0x1E], vec![0x68, 0xCE]);
+        let mut s = VideoSegmenter::new(v, 2.0);
+        let idr = vec![vec![0x65, 0xB8]];
+        let p = vec![vec![0x41, 0x00]];
+        s.push(&idr, Some(0), 0, true);
+        for i in 1..10 {
+            s.push(&p, Some(i * 3_600), 0, false);
+        }
+        s.await_random_access();
+        assert!(s.awaiting_random_access());
+        let before = (s.samples.len(), s.last_decode, s.newest_pts, s.frame_step);
+        for i in 10..20 {
+            let out = s.push(&p, Some(i * 3_600), 0, false);
+            assert!(out.completed_video.is_none() && !out.new_segment_started);
+        }
+        let out = s.push(&idr, None, 0, true);
+        assert!(out.completed_video.is_none() && !out.new_segment_started, "no timestamp of its own");
+        assert_eq!((s.samples.len(), s.last_decode, s.newest_pts, s.frame_step), before, "nothing moved");
+
+        let out = s.push(&idr, Some(20 * 3_600), 0, true);
+        assert_eq!(out.waited_access_units, Some(11));
+        let seg = out.completed_video.expect("the end of the wait cuts");
+        assert_eq!(seg.duration_90k, 20 * 3_600, "the old pictures, the last running to the cut");
+        let (_, _, samples) = out.completed_video_samples.unwrap();
+        assert_eq!(samples.len(), 10);
+        assert!(out.new_segment_started);
+        assert_eq!(s.generation(), 0, "the same sets: no new generation");
+        assert!(!s.awaiting_random_access());
+        assert_eq!(s.samples.len(), 1, "the random-access point opens the new segment");
+        let out = s.push(&p, Some(21 * 3_600), 0, false);
+        assert_eq!(out.waited_access_units, None);
+        assert_eq!(s.samples.len(), 2);
+    }
+
+    /// The random-access point a wait ended on keeps none of its leading
+    /// pictures — those after it in decode order presenting before it — up
+    /// to the next one, which keeps its own as ever; nor does an open-GOP
+    /// point taken in the ordinary run of the stream lose its.
+    #[test]
+    fn the_leading_pictures_of_the_point_a_wait_ended_on_are_dropped() {
+        const F: u64 = 3_600;
+        let track = || VideoTrack::from_h265(vec![0x40, 0x01], vec![0x42, 0x01], vec![0x44, 0x01]);
+        let cra = vec![vec![0x2A, 0x01]];
+        let rasl = vec![vec![0x10, 0x01]];
+        let trail = vec![vec![0x02, 0x01]];
+        // An open GOP of six pictures presenting from frame `at` on, in
+        // decode order: the CRA presenting two frames on, its two leading
+        // pictures, then trailing pictures; each decodes a frame after the
+        // last. How many of them it kept.
+        let gop = |s: &mut VideoSegmenter, at: u64| {
+            let mut kept = 0;
+            for d in 0..6 {
+                let (nalus, pts, key) = match d {
+                    0 => (&cra, at + 2, true),
+                    1 | 2 => (&rasl, at + d - 1, false),
+                    _ => (&trail, at + d, false),
+                };
+                let before = s.last_decode;
+                s.push(nalus, Some(pts * F), (pts + 2 - at - d) * F, key);
+                kept += usize::from(s.last_decode != before);
+            }
+            kept
+        };
+        for waited in [false, true] {
+            let mut s = VideoSegmenter::new(track(), 0.2);
+            assert_eq!(gop(&mut s, 10), 6, "the first GOP: its leading pictures are its own");
+            if waited {
+                s.await_random_access();
+            }
+            let kept = if waited { 4 } else { 6 };
+            assert_eq!(gop(&mut s, 16), kept, "waited {waited}: the GOP after the cut");
+            assert_eq!(gop(&mut s, 22), 6, "waited {waited}: the next GOP keeps its own");
+        }
     }
 
     /// A restart's generation bump marks nothing: the join to the restored

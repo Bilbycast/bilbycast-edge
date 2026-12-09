@@ -1170,6 +1170,10 @@ struct LiveState {
     frames_bytes: usize,
     /// Cached video codec resolved from the demuxer's PMT scan.
     codec: Option<video_codec::VideoCodec>,
+    /// Set at a stream discontinuity (an input switch): the ring was
+    /// cleared, and access units are dropped until the new source's first
+    /// anchor ([`Self::push_frame`]).
+    awaiting_anchor: bool,
 }
 
 #[cfg(feature = "media-codecs")]
@@ -1180,6 +1184,7 @@ impl LiveState {
             frames: VecDeque::new(),
             frames_bytes: 0,
             codec: None,
+            awaiting_anchor: false,
         }
     }
 
@@ -1260,10 +1265,20 @@ impl LiveState {
                 DemuxedFrame::Opus { .. }
                 | DemuxedFrame::Aac { .. }
                 | DemuxedFrame::OtherAudio { .. } => {}
-                // Stream discontinuity is metadata for stateful consumers
-                // (the local-display decoder); the thumbnail generator
-                // re-anchors on the next anchor frame regardless.
-                DemuxedFrame::Discontinuity | DemuxedFrame::Scte35(_) => {}
+                // A stream discontinuity (an input switch): nothing before
+                // it decodes with anything after it. The ring held the old
+                // source's last anchor and the new source's pictures after
+                // it, and a capture anchored there decoded the new source's
+                // pictures against the old one's references — a garbled
+                // thumbnail until the new source's first anchor aged the
+                // old one out (edge#212). The ring starts again, from the
+                // new source's first anchor.
+                DemuxedFrame::Discontinuity => {
+                    self.frames.clear();
+                    self.frames_bytes = 0;
+                    self.awaiting_anchor = true;
+                }
+                DemuxedFrame::Scte35(_) => {}
             }
         }
     }
@@ -1271,6 +1286,12 @@ impl LiveState {
     fn push_frame(&mut self, annex_b: Vec<u8>, pts: u64, anchor: AnchorKind) {
         if annex_b.is_empty() {
             return;
+        }
+        if self.awaiting_anchor {
+            if anchor == AnchorKind::None {
+                return;
+            }
+            self.awaiting_anchor = false;
         }
         let bytes = annex_b.len();
         // PTS in the source is unsigned 33-bit; cast to i64 is lossless.
@@ -2124,6 +2145,52 @@ mod tests {
             "threaded warm decoder should republish multiple distinct previews (got {})",
             hashes.len()
         );
+    }
+
+    /// An input switch starts the ring again: until the new source's first
+    /// anchor there is nothing to capture, and then the capture starts
+    /// there. The ring used to keep the old source's last IDR, and a capture
+    /// before the new source's first one anchored on it and decoded the new
+    /// source's pictures against the old one's references.
+    #[test]
+    fn a_discontinuity_waits_for_the_new_anchor() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pes_packets, pmt_section};
+        let au = |key: bool, tag: u8| {
+            let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+            au.resize(300, tag);
+            au
+        };
+        let pmt = |version: u8| {
+            let section = pmt_section(1, version, 0x200, &[], &[(0x1B, 0x200, &[])]);
+            packetize_sections(0x100, &[&section], version)[0]
+        };
+        let mut state = LiveState::new(None);
+        let mut cc = 0;
+        let mut ts = pat_packet(&[(1, 0x100)], 0, 0).to_vec();
+        ts.extend(pmt(0));
+        ts.extend(pes_packets(0x200, 0xE0, &au(true, 0xA1), 900_000, &mut cc));
+        for i in 1..4 {
+            ts.extend(pes_packets(0x200, 0xE0, &au(false, 0xA1), 900_000 + i * 3_600, &mut cc));
+        }
+        // The switch, and the new source's pictures before its IDR.
+        ts.extend(pmt(1));
+        for i in 0..3 {
+            ts.extend(pes_packets(0x200, 0xE0, &au(false, 0xB2), 5_000_000 + i * 3_600, &mut cc));
+        }
+        state.ingest(&ts);
+        assert!(state.snapshot_for_decode(MAX_DECODE_FRAMES).is_none(), "nothing to capture yet");
+
+        let mut ts = Vec::new();
+        ts.extend(pes_packets(0x200, 0xE0, &au(true, 0xB2), 5_010_800, &mut cc));
+        for i in 1..3 {
+            ts.extend(pes_packets(0x200, 0xE0, &au(false, 0xB2), 5_010_800 + i * 3_600, &mut cc));
+        }
+        state.ingest(&ts);
+        let (_headers, packets, _codec) = state.snapshot_for_decode(MAX_DECODE_FRAMES).unwrap();
+        // The last picture waits in the demuxer for the next PES start.
+        let pts: Vec<i64> = packets.iter().map(|p| p.1).collect();
+        assert_eq!(pts, [5_010_800, 5_014_400], "from the new source's IDR");
+        assert!(packets.iter().all(|p| *p.0.last().unwrap() == 0xB2), "the new source's alone");
     }
 
     #[test]

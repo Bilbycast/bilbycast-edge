@@ -871,6 +871,14 @@ pub struct VideoReencoder {
     /// Where `video_encode_interlace_unavailable` goes (the live output);
     /// `None` (clip export) leaves it to the log line.
     events: Option<crate::manager::events::EventSender>,
+    /// After an input switch ([`Self::on_discontinuity`]): how many access
+    /// units have been dropped waiting for the new source's first
+    /// random-access point; `None` when not waiting.
+    switch_wait: Option<u32>,
+    /// The parameter sets the new source has sent during that wait.
+    held_sets: super::param_sets::ParamSetCollector,
+    /// The leading pictures of the random-access point the wait ended on.
+    leading: super::random_access::LeadingPictures,
 }
 
 #[cfg(not(feature = "media-codecs"))]
@@ -1003,6 +1011,9 @@ impl VideoReencoder {
             source_codec: None,
             sps_gate: crate::engine::video_encode_util::SpsOpenGate::new(),
             events: None,
+            switch_wait: None,
+            held_sets: Default::default(),
+            leading: Default::default(),
         })
     }
 
@@ -1017,20 +1028,58 @@ impl VideoReencoder {
     /// Returns every frame the encoder handed back — none while the decoder
     /// and encoder fill, and while the rate is still being measured — each
     /// carrying its own picture's source PTS.
+    ///
+    /// `random_access` is the access unit's random-access flag (an H.264
+    /// IDR or recovery point of count 0, an HEVC IRAP): what a wait after an
+    /// input switch opens on ([`Self::on_discontinuity`]). Nothing else
+    /// reads it.
     pub fn encode_frame(
         &mut self,
         nalus: &[Vec<u8>],
         pts: Option<u64>,
-        _is_keyframe: bool,
+        random_access: bool,
         codec: CmafVideoCodec,
     ) -> Result<Vec<VideoOutFrame>> {
         // Assemble Annex-B bitstream for the decoder. Each NAL unit in
         // `nalus` has start codes already stripped, so we re-prepend
         // 0x00000001.
         self.annex_b_scratch.clear();
-        for nalu in nalus {
-            self.annex_b_scratch.extend_from_slice(&[0, 0, 0, 1]);
-            self.annex_b_scratch.extend_from_slice(nalu);
+        if self.switch_wait.is_some() {
+            self.held_sets.observe(codec, nalus, random_access);
+            let held = if random_access { self.held_sets.complete_sets(codec) } else { None };
+            let Some(held) = held else {
+                return Ok(self.wait_drops());
+            };
+            // The decoder opens afresh on this access unit, so it carries
+            // every set the new source sent for it: those it sent ahead of
+            // it in access units the wait dropped go in front of its own
+            // (after its access unit delimiter, which comes first).
+            let is_aud = |n: &[u8]| match codec {
+                CmafVideoCodec::H264 => n.first().is_some_and(|b| b & 0x1F == 9),
+                CmafVideoCodec::H265 => n.first().is_some_and(|b| (b >> 1) & 0x3F == 35),
+            };
+            let aud = nalus.first().filter(|n| is_aud(n));
+            let missing = held
+                .vps
+                .iter()
+                .chain(&held.sps)
+                .chain(&held.pps)
+                .filter(|set| !nalus.contains(&set.nal))
+                .map(|set| &set.nal);
+            let rest = nalus.iter().skip(aud.is_some() as usize);
+            for nalu in aud.into_iter().chain(missing).chain(rest) {
+                self.annex_b_scratch.extend_from_slice(&[0, 0, 0, 1]);
+                self.annex_b_scratch.extend_from_slice(nalu);
+            }
+            self.end_switch_wait(pts);
+        } else {
+            if self.leading.drops(random_access, pts) {
+                return Ok(Vec::new());
+            }
+            for nalu in nalus {
+                self.annex_b_scratch.extend_from_slice(&[0, 0, 0, 1]);
+                self.annex_b_scratch.extend_from_slice(nalu);
+            }
         }
         let src_codec = match codec {
             CmafVideoCodec::H264 => video_codec::VideoCodec::H264,
@@ -1042,11 +1091,87 @@ impl VideoReencoder {
     /// Encode one MPEG-2 video access unit — its ES, which the decoder takes
     /// as it is — stamped `pts` (90 kHz), as [`Self::encode_frame`]. CMAF
     /// carries H.264 / HEVC, so an MPEG-2 source reaches it only this way;
-    /// it used to be dropped whatever `video_encode` said.
-    pub fn encode_mpeg2(&mut self, es: &[u8], pts: Option<u64>) -> Result<Vec<VideoOutFrame>> {
+    /// it used to be dropped whatever `video_encode` said. `random_access`
+    /// is whether it is an I picture; a wait after an input switch opens on
+    /// one that carries a sequence header.
+    pub fn encode_mpeg2(
+        &mut self,
+        es: &[u8],
+        pts: Option<u64>,
+        random_access: bool,
+    ) -> Result<Vec<VideoOutFrame>> {
+        if self.switch_wait.is_some() {
+            let sequence_header = es.windows(4).any(|w| w == [0, 0, 1, 0xB3]);
+            if !(random_access && sequence_header) {
+                return Ok(self.wait_drops());
+            }
+            self.end_switch_wait(pts);
+        } else if self.leading.drops(random_access, pts) {
+            return Ok(Vec::new());
+        }
         self.annex_b_scratch.clear();
         self.annex_b_scratch.extend_from_slice(es);
         self.encode_scratch(video_codec::VideoCodec::Mpeg2, pts)
+    }
+
+    /// An input switch (`DemuxedFrame::Discontinuity`, edge#212). The old
+    /// source's pictures the decoder still holds — its reorder depth — are
+    /// decoded and encoded now, and returned; the decoder is closed. Then
+    /// every access unit is dropped until the new source's first
+    /// random-access point whose parameter sets have all arrived (an MPEG-2
+    /// I picture with a sequence header), where a decoder opens afresh for
+    /// it — on another codec too — and that point's leading pictures are
+    /// dropped ([`super::random_access::LeadingPictures`]).
+    ///
+    /// The decoder used to run straight on into the new source: its
+    /// pictures before their first random-access point decoded against the
+    /// old source's references, and came out as garbage until it. The
+    /// encoder is not touched: its GOP cadence, rate and timeline carry
+    /// across the switch, so the segments it feeds are cut on its own IDRs
+    /// as before — no IDR forced, no segment cut.
+    pub fn on_discontinuity(&mut self) -> Result<Vec<VideoOutFrame>> {
+        let mut decoded = Vec::new();
+        if let Some(mut dec) = self.decoder.take()
+            && dec.send_flush().is_ok()
+        {
+            while let Ok(frame) = dec.receive_frame() {
+                decoded.push(frame);
+            }
+        }
+        self.sps_gate = crate::engine::video_encode_util::SpsOpenGate::new();
+        self.source_codec = None;
+        self.switch_wait = Some(0);
+        self.held_sets = Default::default();
+        self.leading = Default::default();
+        let mut out = Vec::new();
+        for frame in &decoded {
+            self.encode_decoded(frame, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// An access unit the wait after an input switch drops.
+    fn wait_drops(&mut self) -> Vec<VideoOutFrame> {
+        if let Some(dropped) = self.switch_wait.as_mut() {
+            *dropped = dropped.saturating_add(1);
+        }
+        Vec::new()
+    }
+
+    /// The wait after an input switch ends on a random-access point
+    /// presenting at `pts`.
+    fn end_switch_wait(&mut self, pts: Option<u64>) {
+        if let Some(dropped) = self.switch_wait.take() {
+            tracing::info!(
+                "CMAF output '{}': video re-encode resumes on the new source's first \
+                 random-access point after a stream discontinuity; {dropped} access units \
+                 before it were dropped",
+                self.output_id,
+            );
+        }
+        if let Some(pts) = pts {
+            self.leading.start(pts);
+        }
     }
 
     /// The access unit in `annex_b_scratch`, of `src_codec`, through the
@@ -1240,14 +1365,23 @@ impl VideoReencoder {
         &mut self,
         _nalus: &[Vec<u8>],
         _pts: Option<u64>,
-        _is_keyframe: bool,
+        _random_access: bool,
         _codec: CmafVideoCodec,
     ) -> Result<Vec<VideoOutFrame>> {
         bail!("video_encode disabled at build time")
     }
 
-    pub fn encode_mpeg2(&mut self, _es: &[u8], _pts: Option<u64>) -> Result<Vec<VideoOutFrame>> {
+    pub fn encode_mpeg2(
+        &mut self,
+        _es: &[u8],
+        _pts: Option<u64>,
+        _random_access: bool,
+    ) -> Result<Vec<VideoOutFrame>> {
         bail!("video_encode disabled at build time")
+    }
+
+    pub fn on_discontinuity(&mut self) -> Result<Vec<VideoOutFrame>> {
+        Ok(Vec::new())
     }
 
     pub fn set_event_sender(&mut self, _events: crate::manager::events::EventSender) {}
@@ -1945,9 +2079,31 @@ mod flush_tests {
     /// running wherever that was absent — CI's runner among them.
     #[test]
     fn an_mpeg2_source_is_re_encoded() {
-        let es: &[u8] = include_bytes!("../testdata/mpeg2_176x144_25p_40f.m2v");
-        // One access unit per picture: each picture start code (00 00 01 00),
-        // with the sequence / GOP headers before it.
+        let aus = mpeg2_access_units();
+        assert_eq!(aus.len(), 40);
+        let cfg: VideoEncodeConfig = serde_json::from_value(serde_json::json!({
+            "codec": "x264", "preset": "veryfast", "bframes": 0, "fps_num": 25, "fps_den": 1
+        }))
+        .unwrap();
+        let mut re = VideoReencoder::new(&cfg, "mpeg2-test", None).unwrap();
+        let mut out = Vec::new();
+        for (i, au) in aus.iter().enumerate() {
+            out.extend(re.encode_mpeg2(au, Some(900_000 + i as u64 * 3_600), false).unwrap());
+        }
+        out.extend(re.flush().unwrap());
+        assert_eq!(out.len(), 40, "every picture comes back");
+        assert!(out[0].is_keyframe);
+        assert!(out[0].nalus.iter().any(|n| n[0] & 0x1F == 7), "H.264, SPS on the IDR");
+        let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
+        let want: Vec<Option<u64>> = (0..40u64).map(|i| Some(900_000 + i * 3_600)).collect();
+        assert_eq!(pts, want);
+    }
+
+    /// The vendored MPEG-2 ES (see `an_mpeg2_source_is_re_encoded`), one
+    /// access unit per picture: each picture start code (00 00 01 00), with
+    /// the sequence / GOP headers before it.
+    fn mpeg2_access_units() -> Vec<&'static [u8]> {
+        let es: &'static [u8] = include_bytes!("../testdata/mpeg2_176x144_25p_40f.m2v");
         let mut cuts = vec![0usize];
         let mut seen_picture = false;
         for i in 0..es.len().saturating_sub(4) {
@@ -1965,24 +2121,173 @@ mod flush_tests {
             }
         }
         cuts.push(es.len());
-        let aus: Vec<&[u8]> = cuts.windows(2).map(|w| &es[w[0]..w[1]]).collect();
-        assert_eq!(aus.len(), 40);
+        cuts.windows(2).map(|w| &es[w[0]..w[1]]).collect()
+    }
+
+    /// Whether an MPEG-2 access unit's picture is an I picture
+    /// (`picture_coding_type` 1).
+    fn mpeg2_is_intra(au: &[u8]) -> bool {
+        au.windows(6).any(|w| w[..4] == [0, 0, 1, 0] && (w[5] >> 3) & 0x07 == 1)
+    }
+
+    /// `n` access units of x264 coding a texture panning a pixel a frame,
+    /// `seed` telling two sources apart: an IDR every `gop`, `b_frames`
+    /// B-frames between references.
+    fn x264_source(
+        seed: usize,
+        n: usize,
+        gop: u32,
+        b_frames: u8,
+    ) -> Vec<video_codec::EncodedVideoFrame> {
+        let (w, h) = (320usize, 240usize);
+        let mut enc = video_engine::VideoEncoder::open(&VideoEncoderConfig {
+            codec: VideoEncoderCodec::X264,
+            width: w as u32,
+            height: h as u32,
+            fps_num: 25,
+            fps_den: 1,
+            gop_size: gop,
+            max_b_frames: b_frames,
+            // `zerolatency` would turn the B-frames off.
+            tune: String::new(),
+            preset: VideoPreset::Veryfast,
+            global_header: false,
+            ..VideoEncoderConfig::default()
+        })
+        .unwrap();
+        let mut aus = Vec::new();
+        for i in 0..n {
+            let y: Vec<u8> = (0..w * h)
+                .map(|k| (((k % w + i + 40 * seed) * 7919 + (k / w) * 104_729) % 181) as u8 + 30)
+                .collect();
+            let c = vec![(100 + 50 * seed) as u8; w / 2 * h / 2];
+            aus.extend(enc.encode_frame(&y, w, &c, w / 2, &c, w / 2, Some(i as i64)).unwrap());
+        }
+        aus.extend(enc.flush().unwrap());
+        assert_eq!(aus.len(), n);
+        aus
+    }
+
+    /// A re-encoder pinned to 25 fps, as the clip export pins it: no frame
+    /// waits for a rate.
+    fn pinned_reencoder() -> VideoReencoder {
         let cfg: VideoEncodeConfig = serde_json::from_value(serde_json::json!({
             "codec": "x264", "preset": "veryfast", "bframes": 0, "fps_num": 25, "fps_den": 1
         }))
         .unwrap();
-        let mut re = VideoReencoder::new(&cfg, "mpeg2-test", None).unwrap();
+        VideoReencoder::new(&cfg, "switch-test", None).unwrap()
+    }
+
+    /// An input switch (edge#212) decodes and encodes the old source's
+    /// pictures the decoder still holds — its B-frame reorder depth — and
+    /// then drops the new source's access units until its first IDR, where
+    /// a fresh decoder opens: every picture of the old source comes out, and
+    /// of the new one those from its IDR on. The decoder used to run
+    /// straight on into the new source, whose pictures before its IDR
+    /// decoded against the old source's references. The new source is
+    /// joined on a P picture carrying its SPS and PPS, as an encoder
+    /// repeating them mid-GOP sends: no decoder starts on it.
+    #[test]
+    fn a_switch_drains_the_old_source_and_waits_for_the_new_random_access_point() {
+        let a = x264_source(0, 30, 30, 2);
+        assert!(a.windows(2).any(|w| w[1].pts < w[0].pts), "the old source reorders");
+        let b = x264_source(1, 40, 25, 0);
+        let mut re = pinned_reencoder();
         let mut out = Vec::new();
-        for (i, au) in aus.iter().enumerate() {
-            out.extend(re.encode_mpeg2(au, Some(900_000 + i as u64 * 3_600)).unwrap());
+        let nalus_of = |au: &video_codec::EncodedVideoFrame| {
+            let mut nalus = Vec::new();
+            split_annex_b_to_nalus(&au.data, &mut nalus);
+            nalus
+        };
+        for au in &a {
+            let pts = Some(au.pts as u64 * 3_600);
+            out.extend(re.encode_frame(&nalus_of(au), pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        let held = out.len();
+        out.extend(re.on_discontinuity().unwrap());
+        assert!(out.len() > held, "the old source's held pictures come out at the switch");
+        assert!(re.decoder.is_none());
+        // The new source, joined three pictures into its first GOP; its
+        // pictures from frame 30 on.
+        let sets: Vec<Vec<u8>> =
+            nalus_of(&b[0]).into_iter().filter(|n| matches!(n[0] & 0x1F, 7 | 8)).collect();
+        assert_eq!(sets.len(), 2);
+        for (i, au) in b.iter().enumerate().skip(3) {
+            let mut nalus = nalus_of(au);
+            if i == 3 {
+                nalus.splice(0..0, sets.iter().cloned());
+            }
+            let pts = Some((30 + au.pts as u64) * 3_600);
+            out.extend(re.encode_frame(&nalus, pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+            assert_eq!(re.decoder.is_none(), i < 25, "AU {i}");
         }
         out.extend(re.flush().unwrap());
-        assert_eq!(out.len(), 40, "every picture comes back");
-        assert!(out[0].is_keyframe);
-        assert!(out[0].nalus.iter().any(|n| n[0] & 0x1F == 7), "H.264, SPS on the IDR");
         let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
-        let want: Vec<Option<u64>> = (0..40u64).map(|i| Some(900_000 + i * 3_600)).collect();
+        let want: Vec<Option<u64>> = (0..30).chain(55..70).map(|i| Some(i * 3_600)).collect();
         assert_eq!(pts, want);
+    }
+
+    /// The new source's parameter sets, sent ahead of its IDR in an access
+    /// unit of their own, which the wait after a switch drops, still open the
+    /// decoder on the IDR: they go in ahead of its slices.
+    #[test]
+    fn sets_sent_ahead_of_the_new_random_access_point_open_the_decoder_on_it() {
+        let a = x264_source(0, 10, 10, 0);
+        let b = x264_source(1, 20, 25, 0);
+        let mut re = pinned_reencoder();
+        let mut out = Vec::new();
+        let nalus_of = |au: &video_codec::EncodedVideoFrame| {
+            let mut nalus = Vec::new();
+            split_annex_b_to_nalus(&au.data, &mut nalus);
+            nalus
+        };
+        for au in &a {
+            let pts = Some(au.pts as u64 * 3_600);
+            out.extend(re.encode_frame(&nalus_of(au), pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        out.extend(re.on_discontinuity().unwrap());
+        let (sets, idr): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            nalus_of(&b[0]).into_iter().partition(|n| matches!(n[0] & 0x1F, 7 | 8));
+        assert_eq!(sets.len(), 2);
+        let dropped = re.encode_frame(&sets, Some(10 * 3_600), false, CmafVideoCodec::H264).unwrap();
+        assert!(dropped.is_empty());
+        out.extend(re.encode_frame(&idr, Some(11 * 3_600), true, CmafVideoCodec::H264).unwrap());
+        assert!(re.decoder.is_some(), "opened on the IDR");
+        for au in &b[1..] {
+            let pts = Some((11 + au.pts as u64) * 3_600);
+            out.extend(re.encode_frame(&nalus_of(au), pts, au.keyframe, CmafVideoCodec::H264).unwrap());
+        }
+        out.extend(re.flush().unwrap());
+        let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
+        let want: Vec<Option<u64>> = (0..10).chain(11..31).map(|i| Some(i * 3_600)).collect();
+        assert_eq!(pts, want);
+    }
+
+    /// A switch to a source of another codec opens a decoder for it: the
+    /// codec is the new source's to set. It used to fail every access unit
+    /// with "source codec changed mid-flow" until the flow restarted.
+    #[test]
+    fn a_codec_change_across_a_switch_opens_a_decoder_for_the_new_codec() {
+        let a = x264_source(0, 10, 10, 0);
+        let mut re = pinned_reencoder();
+        let mut out = Vec::new();
+        for au in &a {
+            let mut nalus = Vec::new();
+            split_annex_b_to_nalus(&au.data, &mut nalus);
+            out.extend(
+                re.encode_frame(&nalus, Some(au.pts as u64 * 3_600), au.keyframe, CmafVideoCodec::H264)
+                    .unwrap(),
+            );
+        }
+        out.extend(re.on_discontinuity().unwrap());
+        for (i, au) in mpeg2_access_units().iter().enumerate() {
+            let pts = (10 + i as u64) * 3_600;
+            out.extend(re.encode_mpeg2(au, Some(pts), mpeg2_is_intra(au)).unwrap());
+        }
+        out.extend(re.flush().unwrap());
+        let pts: Vec<Option<u64>> = out.iter().map(|f| f.pts).collect();
+        let want: Vec<Option<u64>> = (0..50).map(|i| Some(i * 3_600)).collect();
+        assert_eq!(pts, want, "both sources, every picture");
     }
 
     /// Unpinned, the live re-encoder opens its encoder at the source's

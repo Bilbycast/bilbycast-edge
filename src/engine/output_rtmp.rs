@@ -892,9 +892,9 @@ async fn publish_loop(
                 // is deliberately not re-anchored: it judges the timestamps
                 // themselves, as CMAF's does. A switch on one clock is a gap
                 // or nothing, a switch to an unrelated clock a jump it
-                // absorbs; re-anchoring here would close real gaps, and put
-                // the old feed's last picture — handed out after this frame
-                // — on the new feed's clock.
+                // absorbs; re-anchoring here would close real gaps. The old
+                // feed's last whole picture comes out before this frame
+                // (the demuxer cuts cleanly at a discontinuity, edge#212).
                 DemuxedFrame::Discontinuity => passthrough.restart(),
                 DemuxedFrame::Scte35(_) => {}
             }

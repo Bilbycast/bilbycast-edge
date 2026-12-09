@@ -88,6 +88,50 @@ pub fn set_discontinuity_indicator(pkt: &mut [u8]) -> bool {
     true
 }
 
+/// Whether a TS packet's adaptation field ends in stuffing: bytes past the
+/// fields its flags announce (PCR, OPCR, splice countdown, private data, the
+/// extension), or a zero-length field, whose length byte is itself the one
+/// byte of stuffing. A muxer pads the last packet of a PES this way when the
+/// PES does not fill it — a packet carrying a PES's continuation is full of
+/// payload — so a payload packet that ends in stuffing ends its PES
+/// (`ts_demux`, at an input switch). `false` for a packet with no adaptation
+/// field, or one whose fields run past its declared length.
+pub fn ts_af_has_stuffing(pkt: &[u8]) -> bool {
+    if pkt.len() < TS_PACKET_SIZE || !ts_has_adaptation(pkt) {
+        return false;
+    }
+    let af_len = pkt[4] as usize;
+    if af_len == 0 {
+        return true;
+    }
+    if 5 + af_len > TS_PACKET_SIZE {
+        return false;
+    }
+    // The flags byte, then the fields it announces, counted from it.
+    let flags = pkt[5];
+    let mut used = 1;
+    if flags & 0x10 != 0 {
+        used += 6; // PCR
+    }
+    if flags & 0x08 != 0 {
+        used += 6; // OPCR
+    }
+    if flags & 0x04 != 0 {
+        used += 1; // splice_countdown
+    }
+    // transport_private_data and the adaptation-field extension each carry
+    // their own length byte.
+    for flag in [0x02, 0x01] {
+        if flags & flag != 0 {
+            if used >= af_len {
+                return false;
+            }
+            used += 1 + pkt[5 + used] as usize;
+        }
+    }
+    af_len > used
+}
+
 /// Whether `data` is raw TS made of NULL-PID (0x1FFF) packets and nothing
 /// else: one or more whole 188-byte packets, each starting with the sync
 /// byte. Such a datagram carries nothing — it is the flow's idle keepalive
@@ -1712,6 +1756,35 @@ mod tests {
         }
         // CRC bytes (4) — value isn't checked by parse_pat_programs, leave as default
         pkt
+    }
+
+    /// The last packet of a PES ends in adaptation-field stuffing; a packet
+    /// whose adaptation field holds only what its flags announce does not.
+    #[test]
+    fn af_stuffing_detection() {
+        let packet = |af: &[u8]| {
+            let mut pkt = [0xA5u8; TS_PACKET_SIZE];
+            pkt[..4].copy_from_slice(&[TS_SYNC_BYTE, 0x01, 0x00, 0x30]);
+            pkt[4] = af.len() as u8;
+            pkt[5..5 + af.len()].copy_from_slice(af);
+            pkt
+        };
+        let pcr = [0x10, 1, 2, 3, 4, 5, 6];
+        assert!(ts_af_has_stuffing(&packet(&[])), "a zero-length field is one byte of stuffing");
+        assert!(!ts_af_has_stuffing(&packet(&pcr)), "a PCR and nothing else");
+        let mut padded = pcr.to_vec();
+        padded.extend([0xFF; 20]);
+        assert!(ts_af_has_stuffing(&packet(&padded)), "a PCR, then stuffing");
+        assert!(ts_af_has_stuffing(&packet(&[0x00, 0xFF, 0xFF])), "flags, then stuffing");
+        assert!(!ts_af_has_stuffing(&packet(&[0x00])), "the flags byte alone");
+        // Private data of three bytes, exactly: none left over.
+        assert!(!ts_af_has_stuffing(&packet(&[0x02, 3, 7, 7, 7])));
+        assert!(ts_af_has_stuffing(&packet(&[0x02, 3, 7, 7, 7, 0xFF])));
+        // A field whose private data runs past its length is not stuffing.
+        assert!(!ts_af_has_stuffing(&packet(&[0x02])));
+        let mut none = packet(&[]);
+        none[3] = 0x10; // payload only
+        assert!(!ts_af_has_stuffing(&none), "no adaptation field");
     }
 
     #[test]

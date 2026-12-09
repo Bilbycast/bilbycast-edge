@@ -2075,7 +2075,7 @@ async fn handle_frame(
         // dropped and the operator told once — it used to be dropped either
         // way, silently, and an MPEG-2 source published nothing at all (the
         // audio shed for want of a video segment to carry it).
-        DemuxedFrame::Mpeg2 { es, pts, pts_known, .. } => {
+        DemuxedFrame::Mpeg2 { es, pts, pts_known, is_keyframe } => {
             if state.video_reencoder.is_none() {
                 if !state.mpeg2_warned {
                     state.mpeg2_warned = true;
@@ -2095,57 +2095,66 @@ async fn handle_frame(
                 Some(reenc) => crate::timed_block_in_place!(
                     "cmaf.video_reencoder",
                     crate::engine::perf::TRANSCODE_BLOCK_WARN_MS,
-                    { reenc.encode_mpeg2(&es, pts_known.then_some(pts)) }
+                    { reenc.encode_mpeg2(&es, pts_known.then_some(pts), is_keyframe) }
                 ),
                 None => return,
             };
-            let family = config
-                .video_encode
-                .as_ref()
-                .and_then(|e| encode::encoded_codec_family(&e.codec))
-                .unwrap_or(VideoCodec::H264);
-            match recoded {
-                Ok(frames) => {
-                    for out in frames {
-                        push_video_sample(
-                            state, family, out.nalus, out.pts.or(pts_known.then_some(pts)), 0, out.is_keyframe,
-                            config, base_url, init_url, init_name, m3u8_url, mpd_url, publish_hls,
-                            publish_dash, stats, event_sender, flow_id, recv_time_us,
-                        )
-                        .await;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("CMAF output '{}': video re-encode failed: {e}", config.id);
-                }
-            }
+            push_reencoded(
+                state, encoded_family(config), recoded, pts_known.then_some(pts), config, base_url,
+                init_url, init_name, m3u8_url, mpd_url, publish_hls, publish_dash, stats,
+                event_sender, flow_id, recv_time_us,
+            )
+            .await;
         }
         // A stream discontinuity: a PMT version bump, which
-        // `TsContinuityFixer` makes on every input switch. The segmenter
-        // advances on its own GoP cadence and opens a new init generation
-        // when the new source's parameter sets differ; this drops what the
-        // old source sent before the switch, so its extra ids do not sit in
-        // the new source's table and every later init. The demuxer drops its
-        // own cached sets on a change of video PID or codec; this goes
-        // further, to every switch. Until the next parameter sets arrive the
-        // table is incomplete, so the track stays as it is.
+        // `TsContinuityFixer` makes on every input switch (or the source
+        // changing its own PMT, which is taken the same way). The demuxer
+        // makes it a clean cut (edge#212): every frame before it is the old
+        // source's, every frame after it the new one's, and no access unit
+        // is made of both.
         //
-        // It is not a clean cut. On a switch that keeps the video PID and
-        // codec, the old source's last picture is still in the demuxer's PES
-        // assembler and comes out *after* this frame, completed by the new
-        // source's first PES — so any parameter sets it carries land in the
-        // fresh table. The new source's first random-access access unit that
-        // carries a kind replaces that kind; a new source that sends its sets
-        // only outside a random-access point merges them in by id beside the
-        // old picture's, as it would have with no reset at all. The demuxer
-        // ordering this rests on is pinned by
-        // `ts_demux::tests::old_source_last_picture_follows_the_discontinuity`.
+        // The parameter-set table starts again, so the old source's extra
+        // ids do not sit in the new source's table and every later init. The
+        // demuxer drops its own cached sets on a change of video PID or
+        // codec; this goes further, to every switch.
         //
-        // The new source must bring a random-access point of its own, and a
-        // wait for one may be reported again (`random_access`).
+        // Passthrough then publishes nothing of the new source until its
+        // first random-access point whose parameter sets are complete: what
+        // comes before references the new source's own earlier pictures,
+        // which this output never had, and appended to the segment the old
+        // source opened it decoded against the old source's — garbage until
+        // the next random-access point. The segment is cut at that point
+        // whatever its length, and the point's leading pictures are dropped
+        // (`VideoSegmenter::await_random_access`); a change of sets opens a
+        // new init generation there, as anywhere. Every access unit dropped
+        // meanwhile is still read for its parameter sets
+        // (`passthrough_track_ready`) and still counts towards the wait for
+        // a random-access point, which may be reported again
+        // (`random_access`).
+        //
+        // The re-encoder decodes the old source's pictures it still holds
+        // and waits for the new source's random-access point the same
+        // way, to open its decoder afresh (`VideoReencoder::on_discontinuity`);
+        // its encoder runs on, so the segments are cut on its own IDRs as
+        // before.
         DemuxedFrame::Discontinuity => {
             state.source_params = ParamSetCollector::default();
             state.random_access.discontinuity();
+            if let Some(reenc) = state.video_reencoder.as_mut() {
+                let drained = crate::timed_block_in_place!(
+                    "cmaf.video_reencoder",
+                    crate::engine::perf::TRANSCODE_BLOCK_WARN_MS,
+                    { reenc.on_discontinuity() }
+                );
+                push_reencoded(
+                    state, encoded_family(config), drained, None, config, base_url, init_url,
+                    init_name, m3u8_url, mpd_url, publish_hls, publish_dash, stats, event_sender,
+                    flow_id, recv_time_us,
+                )
+                .await;
+            } else if let Some(seg) = state.video_seg.as_mut() {
+                seg.await_random_access();
+            }
         }
         DemuxedFrame::Scte35(_) => {}
     }
@@ -2389,42 +2398,6 @@ async fn handle_video(
         }
         return;
     }
-    // Phase 3: video_encode hooks here. For passthrough we forward the
-    // NALs directly to the segmenter; with `video_encode`, we run them
-    // through the re-encoder (block_in_place around the codec call) and
-    // forward every frame it hands back instead — none while it fills, and
-    // each stamped with its own picture's source PTS. Stamping the output
-    // with the access unit being fed dated every picture by the one the
-    // decoder was reading at the time: a pipeline's depth late, and out of
-    // order on a source with B-frames.
-    if let Some(reenc) = state.video_reencoder.as_mut() {
-        let recoded = crate::timed_block_in_place!(
-            "cmaf.video_reencoder",
-            crate::engine::perf::TRANSCODE_BLOCK_WARN_MS,
-            { reenc.encode_frame(&nalus, pts_known.then_some(pts), is_keyframe, codec) }
-        );
-        match recoded {
-            Ok(frames) => {
-                // The re-encoder runs without B-frames (`cmaf_bframes_unsupported`),
-                // so its pictures decode in presentation order: no offset.
-                for out in frames {
-                    push_video_sample(
-                        state, codec, out.nalus, out.pts.or(pts_known.then_some(pts)), 0, out.is_keyframe,
-                        config, base_url, init_url, init_name, m3u8_url, mpd_url, publish_hls,
-                        publish_dash, stats, event_sender, flow_id, recv_time_us,
-                    )
-                    .await;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "CMAF output '{}': video re-encode failed: {e}",
-                    config.id,
-                );
-            }
-        }
-        return;
-    }
     // Passthrough starts segments on random-access points. The demuxer's
     // flag is an IDR for H.264 and any IRAP for HEVC, but an H.264 source
     // need not send an IDR at all: an IDR-less DVB feed's only random-access
@@ -2440,6 +2413,29 @@ async fn handle_video(
         _ => None,
     };
     let random_access = is_keyframe || recovery == Some(0);
+    // Phase 3: video_encode hooks here. For passthrough we forward the
+    // NALs directly to the segmenter; with `video_encode`, we run them
+    // through the re-encoder (block_in_place around the codec call) and
+    // forward every frame it hands back instead — none while it fills, and
+    // each stamped with its own picture's source PTS. Stamping the output
+    // with the access unit being fed dated every picture by the one the
+    // decoder was reading at the time: a pipeline's depth late, and out of
+    // order on a source with B-frames. The random-access flag is what the
+    // re-encoder's wait after an input switch opens on.
+    if let Some(reenc) = state.video_reencoder.as_mut() {
+        let recoded = crate::timed_block_in_place!(
+            "cmaf.video_reencoder",
+            crate::engine::perf::TRANSCODE_BLOCK_WARN_MS,
+            { reenc.encode_frame(&nalus, pts_known.then_some(pts), random_access, codec) }
+        );
+        push_reencoded(
+            state, codec, recoded, pts_known.then_some(pts), config, base_url, init_url, init_name,
+            m3u8_url, mpd_url, publish_hls, publish_dash, stats, event_sender, flow_id,
+            recv_time_us,
+        )
+        .await;
+        return;
+    }
     // Asked only while a wait for one may still be reported, to say why
     // none comes.
     let gradual_refresh = codec == VideoCodec::H264
@@ -2452,8 +2448,8 @@ async fn handle_video(
     // video with no random-access point in it (see `CmafState::arrival_now`,
     // which dates segments on the same rule).
     let arrived = state.arrival_instant();
-    let ready = passthrough_track_ready(state, codec, &nalus, random_access, config);
-    if ready {
+    let taken = passthrough_track_ready(state, codec, &nalus, random_access, config);
+    if let Some(random_access) = taken {
         // Passthrough keeps the source's decode order: each picture goes in
         // at its DTS with its presentation offset. A picture whose PES
         // carried no PTS is placed one frame after the last
@@ -2466,9 +2462,12 @@ async fn handle_video(
         )
         .await;
     }
-    let took_random_access = ready
-        && random_access
-        && state.video_seg.as_ref().is_some_and(|s| s.open_segment_base_dts_90k().is_some());
+    // Taken: pushed as one, and not dropped by a wait for one.
+    let took_random_access = taken == Some(true)
+        && state
+            .video_seg
+            .as_ref()
+            .is_some_and(|s| !s.awaiting_random_access() && s.open_segment_base_dts_90k().is_some());
     watch_random_access(
         state,
         codec,
@@ -2596,6 +2595,57 @@ pub(crate) fn composition_offset_90k(pts: u64, dts: u64) -> u64 {
     if offset > MAX_COMPOSITION_OFFSET_90K { 0 } else { offset }
 }
 
+/// The codec family the `video_encode` re-encoder emits — H.264 when the
+/// codec string names none, which `VideoReencoder::new` refuses anyway.
+fn encoded_family(config: &CmafOutputConfig) -> VideoCodec {
+    config
+        .video_encode
+        .as_ref()
+        .and_then(|e| encode::encoded_codec_family(&e.codec))
+        .unwrap_or(VideoCodec::H264)
+}
+
+/// What the re-encoder handed back into the segmenter, each frame on its own
+/// picture's source PTS (`fallback` for one the decoder lost it for), or its
+/// failure logged. The re-encoder runs without B-frames
+/// (`cmaf_bframes_unsupported`), so its pictures decode in presentation
+/// order: no offset.
+#[allow(clippy::too_many_arguments)]
+async fn push_reencoded(
+    state: &mut CmafState,
+    codec: VideoCodec,
+    recoded: anyhow::Result<Vec<encode::VideoOutFrame>>,
+    fallback: Option<u64>,
+    config: &CmafOutputConfig,
+    base_url: &str,
+    init_url: &str,
+    init_name: &str,
+    m3u8_url: &str,
+    mpd_url: &str,
+    publish_hls: bool,
+    publish_dash: bool,
+    stats: &OutputStatsAccumulator,
+    event_sender: &EventSender,
+    flow_id: &str,
+    recv_time_us: u64,
+) {
+    match recoded {
+        Ok(frames) => {
+            for out in frames {
+                push_video_sample(
+                    state, codec, out.nalus, out.pts.or(fallback), 0, out.is_keyframe, config,
+                    base_url, init_url, init_name, m3u8_url, mpd_url, publish_hls, publish_dash,
+                    stats, event_sender, flow_id, recv_time_us,
+                )
+                .await;
+            }
+        }
+        Err(e) => {
+            tracing::warn!("CMAF output '{}': video re-encode failed: {e}", config.id);
+        }
+    }
+}
+
 /// One access unit into the video segmenter — the source's own, or one the
 /// re-encoder handed back — and everything a closing segment sets off.
 #[allow(clippy::too_many_arguments)]
@@ -2654,11 +2704,15 @@ async fn push_video_sample(
         .video_seg
         .as_mut()
         .map(|s| s.push(&pushed_nalus, pts, composition_offset_90k, pushed_is_keyframe))
-        .unwrap_or(PushOutcome {
-            completed_video: None,
-            new_segment_started: false,
-            completed_video_samples: None,
-        });
+        .unwrap_or_default();
+    if let Some(dropped) = outcome.waited_access_units {
+        tracing::info!(
+            "CMAF output '{}': the new source's first random-access point after a stream \
+             discontinuity arrived; {dropped} access units before it were dropped, and the \
+             segment is cut there",
+            config.id,
+        );
+    }
 
     // ── LL-CMAF chunked streaming path ──────────────────────────────
     //
@@ -3663,7 +3717,9 @@ async fn publish_init_if_due(
 
 /// Passthrough: take this access unit's parameter sets into the output's
 /// table, then build the track from the table or notice that it has changed.
-/// False until the track exists.
+/// `None` until the track exists; then the random-access flag to push the
+/// access unit with — `is_keyframe`, but for a random-access point a wait
+/// after an input switch may not end on.
 ///
 /// In that order, one access unit at a time: the track is built from the sets
 /// the stream has sent up to and including this picture. It used to be built
@@ -3675,8 +3731,15 @@ fn passthrough_track_ready(
     nalus: &[Vec<u8>],
     is_keyframe: bool,
     config: &CmafOutputConfig,
-) -> bool {
+) -> Option<bool> {
     state.source_params.observe(codec, nalus, is_keyframe);
+    // After an input switch the segmenter waits for a random-access point
+    // (`VideoSegmenter::await_random_access`), and one whose parameter sets
+    // have not all arrived since does not end the wait: no decoder could
+    // start on it. It goes in as an ordinary access unit, to be dropped.
+    let is_keyframe = is_keyframe
+        && (!state.video_seg.as_ref().is_some_and(VideoSegmenter::awaiting_random_access)
+            || state.source_params.complete_sets(codec).is_some());
     ensure_video_segmenter(
         state.resume_seq,
         state.init_generation,
@@ -3687,6 +3750,7 @@ fn passthrough_track_ready(
         config.segment_duration_secs,
         &config.id,
     )
+    .then_some(is_keyframe)
 }
 
 /// Build the video track from every parameter set the source has sent

@@ -386,8 +386,25 @@ impl Direct {
 
     async fn picture(&mut self, nalus: Vec<Vec<u8>>, is_keyframe: bool) {
         let pts = BASE + self.frame * 3_600;
+        self.at(false, nalus, is_keyframe, pts, None).await;
+    }
+
+    /// The next access unit, H.264 or HEVC, presenting at `pts` and decoding
+    /// at `dts` (`None`: as it presents).
+    async fn at(
+        &mut self,
+        hevc: bool,
+        nalus: Vec<Vec<u8>>,
+        is_keyframe: bool,
+        pts: u64,
+        dts: Option<u64>,
+    ) {
         self.frame += 1;
-        let frame = DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known: true, dts: None };
+        let frame = if hevc {
+            DemuxedFrame::H265 { nalus, pts, is_keyframe, pts_known: true, dts }
+        } else {
+            DemuxedFrame::H264 { nalus, pts, is_keyframe, pts_known: true, dts }
+        };
         self.frame_in(frame).await;
         self.clock += TICK;
     }
@@ -505,12 +522,13 @@ async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
     out.run(GOP as usize, |_| p()).await;
     assert!(random_access_events(&mut out.rx).is_empty());
 
-    // An input switch to a source of P pictures alone: what it sends goes
-    // into the segment open at the switch, which no random-access point
-    // closes.
+    // An input switch to a source of P pictures alone: nothing it sends is
+    // published (edge#212), and the segment open at the switch, holding the
+    // old source's pictures, waits for a random-access point to close.
     out.frame_in(DemuxedFrame::Discontinuity).await;
     out.run(PAST, |_| p()).await;
     assert!(out.segment_open());
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_random_access());
     let raised = random_access_events(&mut out.rx);
     assert_eq!(raised.len(), 1, "{raised:?}");
     let (code, details, message) = &raised[0];
@@ -660,4 +678,185 @@ async fn a_recovery_point_with_new_parameter_sets_opens_a_generation_there() {
     assert_eq!(seg.generation(), 1, "a new generation at the recovery point");
     assert_eq!(seg.open_segment_base_pts_90k(), Some(at), "its segment opens there");
     assert!(seg.open_segment_first_of_generation());
+}
+
+// ── An input switch (edge#212) ──────────────────────────────────────────
+
+/// The two sources of a switch, told apart by the last byte of each slice.
+const A: u8 = 0xA1;
+const B: u8 = 0xB3;
+
+/// `nalus` marked as `source`'s: the last byte of its last NAL unit.
+fn from(source: u8, mut nalus: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if let Some(byte) = nalus.last_mut().and_then(|n| n.last_mut()) {
+        *byte = source;
+    }
+    nalus
+}
+
+/// Which source a published sample came from.
+fn source_of(nalus: &[Vec<u8>]) -> u8 {
+    *nalus.last().and_then(|n| n.last()).expect("a slice")
+}
+
+/// Every video segment the origin holds, in order.
+fn published(origin: &Origin) -> Vec<Fragment> {
+    let segs: std::collections::BTreeMap<String, Bytes> = origin
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.contains("/seg-") && path.ends_with(".m4s"))
+        .cloned()
+        .collect();
+    segs.values().map(|seg| fragment(seg)).collect()
+}
+
+/// The source each sample of a segment came from.
+fn sources(seg: &Fragment) -> Vec<u8> {
+    seg.samples.iter().map(|(_, _, nalus)| source_of(nalus)).collect()
+}
+
+/// How long a segment runs.
+fn duration(seg: &Fragment) -> u64 {
+    seg.samples.iter().map(|(d, _, _)| u64::from(*d)).sum()
+}
+
+/// An HEVC access unit: the parameter sets of a real broadcast (770_H_8000_2)
+/// ahead of a slice of `nal_type`, or the slice alone.
+fn hevc_au(nal_type: u8, with_sets: bool) -> Vec<Vec<u8>> {
+    let mut au = Vec::new();
+    if with_sets {
+        let (vps, sps, pps) = super::param_sets::tests::h770();
+        au.extend([vps, sps]);
+        au.extend(pps);
+    }
+    au.push(super::param_set_tests::hevc_slice(nal_type, 0));
+    au
+}
+
+/// Source A, 25 fps from frame 0: a GOP from an IDR carrying its sets, then
+/// the next IDR and ten pictures after it — the segment open at the switch,
+/// frames 25 to 35.
+async fn source_a(out: &mut Direct, hevc: bool) {
+    let (idr, p) = if hevc {
+        (hevc_au(19, true), hevc_au(1, false))
+    } else {
+        (vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()], p())
+    };
+    for i in 0..36 {
+        let key = i % 25 == 0;
+        let au = from(A, if key { idr.clone() } else { p.clone() });
+        out.at(hevc, au, key, BASE + i * 3_600, None).await;
+    }
+}
+
+/// An input switch to a source joined mid-GOP: nothing the new source sends
+/// before its first random-access point is published, and the segment open
+/// at the switch is cut there — eleven pictures, well short of its second —
+/// although the new source's parameter sets are the old one's, so no new
+/// init is published. The new source's pictures before its IDR used to go
+/// into that segment, decoding against the old source's references, and the
+/// IDR, short of the target, did not cut it.
+#[tokio::test]
+async fn an_input_switch_publishes_nothing_of_the_new_source_before_its_random_access_point() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    out.run(12, |_| from(B, p())).await;
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_random_access());
+    let idr = from(B, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+    out.idr(idr.clone()).await;
+    out.run(24, |_| from(B, p())).await;
+    out.idr(idr).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 3, "A's GOP, A's cut short, B's GOP");
+    assert_eq!(sources(&segs[1]), [A; 11], "nothing of B's before its IDR");
+    assert_eq!(duration(&segs[1]), 23 * 3_600, "the last picture runs to B's IDR");
+    assert_eq!(segs[2].base_dts, segs[1].base_dts + duration(&segs[1]));
+    assert_eq!(sources(&segs[2]), [B; 25]);
+    assert_eq!(segs[2].first_flags, 0x0200_0000, "opens on B's IDR");
+    let puts = out.origin.puts.lock().unwrap();
+    assert!(!puts.iter().any(|(path, _)| path.contains("init-")), "no new generation");
+}
+
+/// The new source's first random-access point after a switch is an open-GOP
+/// one — an H.264 intra picture with a recovery point, an HEVC CRA — and its
+/// leading pictures, which reference the new source's pictures before it,
+/// are not published; the GOP's other pictures are. Without a switch they
+/// are (`an_idr_less_source_publishes_segments_from_its_recovery_points`).
+#[tokio::test]
+async fn leading_pictures_after_a_switch_are_not_published() {
+    for hevc in [false, true] {
+        let mut out = Direct::new().await;
+        source_a(&mut out, hevc).await;
+        out.frame_in(DemuxedFrame::Discontinuity).await;
+        // An open GOP decoding from frame 36, M = 3: the random-access point
+        // presenting two frames on and its two leading pictures, then P and
+        // two B pictures at a time; the next random-access point at 30.
+        let at = |i: i64| (BASE as i64 + (38 + i) * 3_600) as u64;
+        for d in 0..=30i64 {
+            let (au, key, pts) = match d {
+                0 | 30 if hevc => (hevc_au(21, true), true, d + 2),
+                0 | 30 => (access_unit(Pic::I, SEI_RP), false, d + 2),
+                1 | 2 if hevc => (hevc_au(8, false), false, d - 1),
+                _ if hevc => (hevc_au(1, false), false, if d % 3 == 0 { d + 2 } else { d - 1 }),
+                _ if d % 3 == 0 => (access_unit(Pic::P, SEI_RP), false, d + 2),
+                _ => (access_unit(Pic::B, SEI_RP), false, d - 1),
+            };
+            out.at(hevc, from(B, au), key, at(pts), Some(at(d - 2))).await;
+        }
+        let segs = published(&out.origin);
+        assert_eq!(segs.len(), 3, "hevc {hevc}");
+        assert_eq!(sources(&segs[1]), [A; 11], "hevc {hevc}");
+        assert_eq!(sources(&segs[2]), [B; 28], "hevc {hevc}: the GOP but its two leading pictures");
+        let first: Vec<i32> = segs[2].samples.iter().take(3).map(|(_, cto, _)| *cto).collect();
+        assert_eq!(first, [4 * 3_600, 4 * 3_600, 3_600], "hevc {hevc}: the point, then P and B");
+    }
+}
+
+/// A random-access point whose parameter sets have not all arrived since the
+/// switch does not end the wait — no decoder could start on it — and the
+/// next one that brings them does.
+#[tokio::test]
+async fn a_random_access_point_without_its_parameter_sets_does_not_end_the_wait() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    out.idr(from(B, vec![AUD.to_vec(), idr_slice()])).await;
+    out.run(11, |_| from(B, p())).await;
+    assert!(out.state.video_seg.as_ref().unwrap().awaiting_random_access());
+    let idr = from(B, vec![AUD.to_vec(), sky_sps(), sky_pps(), idr_slice()]);
+    out.idr(idr.clone()).await;
+    out.run(24, |_| from(B, p())).await;
+    out.idr(idr).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 3);
+    assert_eq!(sources(&segs[1]), [A; 11]);
+    assert_eq!(duration(&segs[1]), 23 * 3_600, "cut at the IDR that brought its sets");
+    assert_eq!(sources(&segs[2]), [B; 25]);
+}
+
+/// Parameter sets the new source sends ahead of its random-access point, in
+/// an access unit the wait drops, still count: the random-access point after
+/// them, carrying none, ends the wait.
+#[tokio::test]
+async fn parameter_sets_sent_ahead_of_the_random_access_point_end_the_wait_on_it() {
+    let mut out = Direct::new().await;
+    source_a(&mut out, false).await;
+    out.frame_in(DemuxedFrame::Discontinuity).await;
+    out.run(5, |_| from(B, p())).await;
+    out.au(vec![AUD.to_vec(), sky_sps(), sky_pps()]).await;
+    let idr = from(B, vec![AUD.to_vec(), idr_slice()]);
+    out.idr(idr.clone()).await;
+    out.run(24, |_| from(B, p())).await;
+    out.idr(idr).await;
+
+    let segs = published(&out.origin);
+    assert_eq!(segs.len(), 3);
+    assert_eq!(sources(&segs[1]), [A; 11]);
+    assert_eq!(duration(&segs[1]), 17 * 3_600, "cut at the IDR after the sets");
+    assert_eq!(sources(&segs[2]), [B; 25]);
 }
