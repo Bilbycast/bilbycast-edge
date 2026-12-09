@@ -538,6 +538,9 @@ async fn a_source_with_no_random_access_point_is_reported_once_per_wait() {
     assert_eq!(details["segment_open"], true);
     assert!(message.contains("the open segment cannot close"), "{message}");
     assert!(!message.contains("nothing is published"), "{message}");
+    // Every access unit is dropped: no low-latency part goes out either.
+    assert!(message.contains("the video is dropped"), "{message}");
+    assert!(message.contains("no part or segment is published"), "{message}");
 }
 
 /// An intra-refresh encoder joined after its one IDR: its recovery points
@@ -576,6 +579,9 @@ async fn an_intra_refresh_source_caught_at_its_idr_is_reported() {
     assert_eq!(gradual_refresh, access_units);
     assert_eq!(details["segment_open"], true);
     assert!(message.contains("the open segment cannot close"), "{message}");
+    // The access units go into the open segment: nothing says they are
+    // dropped.
+    assert!(!message.contains("dropped"), "{message}");
     assert!(
         !out.origin.puts.lock().unwrap().iter().any(|(path, _)| path.ends_with(".m4s")),
         "no segment closed",
