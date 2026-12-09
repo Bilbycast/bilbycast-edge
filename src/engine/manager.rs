@@ -2779,6 +2779,107 @@ mod tests {
         then_stop(&fm, checks).await;
     }
 
+    /// An input an input-host flow owns, read by an assembled flow: the host,
+    /// a passthrough flow, runs no demuxer, so the assembled flow holds the
+    /// input's — at its start, and at a plan swap that brings the input,
+    /// before the plan reaches the assembler — and lets it go when a swap
+    /// takes the plan off the input, and at its stop (edge#232: a swap held
+    /// none, and its slots on the input stayed dark). A Hitless slot's hosted
+    /// legs are held alike: the slot's own source is its merger's bus key.
+    #[tokio::test]
+    async fn a_plan_on_a_hosted_input_holds_its_demuxer() {
+        use std::time::Duration;
+        let fm = make_fm();
+        let (port, host_port) = (42130, 42132);
+        let udp = |id: &str, port: u16| {
+            input(serde_json::json!({
+                "id": id, "name": id, "active": id != "b", "type": "udp",
+                "passthrough_clock": true, "bind_addr": format!("127.0.0.1:{port}")
+            }))
+        };
+        let pid = |input_id: &str, pid: u16| {
+            serde_json::json!({ "type": "pid", "input_id": input_id, "source_pid": pid })
+        };
+        let hitless: crate::config::models::FlowAssembly = serde_json::from_value(serde_json::json!({
+            "kind": "spts",
+            "pcr_source": { "input_id": "a", "pid": 256 },
+            "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                { "source": pid("a", 256), "out_pid": 512, "stream_type": 27 },
+                { "source": { "type": "hitless", "primary": pid("h", 257), "backup": pid("h2", 257) },
+                  "out_pid": 513, "stream_type": 27 }
+            ]}]
+        }))
+        .expect("assembly fixture");
+        let cfg = crate::config::models::AppConfig {
+            inputs: vec![
+                udp("a", port),
+                udp("b", port + 1),
+                udp("h", host_port),
+                udp("h2", host_port + 1),
+            ],
+            flows: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "f1", "name": "f1", "input_ids": ["a", "b"], "output_ids": [],
+                    "assembly": hitless
+                }))
+                .expect("flow fixture"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "host", "name": "host", "input_ids": ["h"], "output_ids": []
+                }))
+                .expect("host fixture"),
+            ],
+            ..Default::default()
+        };
+        fm.create_flow(cfg.resolve_flow(&cfg.flows[1]).expect("resolve")).await.expect("host");
+        let runtime = fm.create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve")).await;
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let runtime = runtime.expect("create_flow");
+                let holders = |id: &str| fm.demuxers.get(id).map(|slot| slot.refcount.load(Ordering::Acquire));
+                plays(&runtime, &["a"]).await;
+                assert_eq!(holders("h"), Some(1), "the hosted primary's demuxer, held at the start");
+                assert_eq!(holders("h2"), None, "a hosted input not running has none to hold");
+
+                let on = |id: &str| assembly_of(id, &[pid_source(id, 256), pid_source(id, 257)]);
+                runtime.replace_assembly(on("a"), None).await.expect("swap off the host");
+                assert_eq!(holders("h"), None, "let go once no plan reads it");
+
+                let mut out = runtime.broadcast_tx.subscribe();
+                runtime.replace_assembly(on("h"), None).await.expect("swap onto the host");
+                assert_eq!(holders("h"), Some(1), "held for the swap's plan");
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                let send = |pid: u16, stamp: u64, pcr: bool| {
+                    let _ = sock.send_to(&es_packet(pid, stamp, pcr).payload, ("127.0.0.1", host_port));
+                };
+                let mut seen = Vec::new();
+                for i in 0..50 {
+                    let stamp = 900_000_000 + 3_600 * i;
+                    send(256, stamp, true);
+                    send(256, stamp, false);
+                    send(257, stamp, false);
+                    seen.extend(es_out(&mut out, &[512, 513], Duration::from_millis(100)).await);
+                    if seen.iter().any(|s| s.0 == 513) {
+                        break;
+                    }
+                }
+                assert!(seen.iter().any(|s| s.0 == 512 && s.1.is_some()), "the host's PCR: {seen:?}");
+                assert!(seen.iter().any(|s| s.0 == 513 && s.2.is_some()), "the host's ES: {seen:?}");
+                // A swap that keeps reading it keeps the one it holds.
+                runtime.replace_assembly(on("h"), None).await.expect("a no-op swap");
+                assert_eq!(holders("h"), Some(1));
+            }
+        });
+        let outcome = checks.await;
+        let _ = fm.destroy_flow("f1").await;
+        let released = fm.demuxers.contains_key("h");
+        let _ = fm.destroy_flow("host").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
+        assert!(!released, "the stop lets it go");
+    }
+
     /// What a Take put a program on it stays on when a swap moves the program
     /// in the plan, or drops one ahead of it, and so does a Hitless slot's
     /// merger on its backup.
@@ -3525,11 +3626,13 @@ mod tests {
             .create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve"))
             .await
             .expect("create_flow");
-        runtime
-            .foreign_demuxer_shims
-            .lock()
-            .await
-            .push(tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(60))));
+        runtime.foreign_demuxers.lock().await.insert(
+            "slow".to_string(),
+            crate::engine::flow::ForeignDemuxer {
+                release: CancellationToken::new(),
+                shim: tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(60))),
+            },
+        );
     }
 
     /// Every flow is stopped at once: a node whose flows each wait on the way
