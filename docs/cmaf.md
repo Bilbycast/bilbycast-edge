@@ -666,6 +666,23 @@ one picture in 35 had its first stamp taken for a small step back and A/V
 1.1 s apart for good; a switch between two feeds on one clock whose mux
 carries the audio 1.1 s behind its pictures on the old and with them on the
 new had the audio's step taken for a jump the span hid, and A/V 2 s apart.
+The new source's pictures before its first stamp are not counted — on a
+passthrough output they are the pictures dropped before its first
+random-access point — so that stamp, forward of the old source's pictures
+by more than 1 s on the video's offset, is where they ran to: a gap, not a
+step, where the audio has had no timestamp since and the stamp is no more
+than 3 s on, or than the pictures since at the old source's frame (3 003
+ticks at least) and 1 s; or where the audio has had one since, on that
+offset, and the stamp lands within 3 s of it. Judged otherwise, a switch
+landing 1.9 s before the first random-access point of a video-only feed
+stamping only those was put in doubt by the old source's stopped audio: the
+stamp went a frame past the old pictures, the next back onto the clock, and
+the first GOP was published at half speed from 1.9 s early — on a
+low-latency output the next GOP's first part at that speed too, and every
+segment after it 1.8 s ahead of its clock, a picture short, for over a
+minute. A 4 s-GOP feed whose mux carries its audio 1.1 s behind its
+pictures, on a clock 0.5 s ahead, had its first GOP run 1.8 times slow the
+same way.
 
 **A new offset after pictures without a timestamp continues their decode
 times** — a frame apart past the last stamp's decode time, and the stamped
@@ -681,11 +698,17 @@ timeline before edge#212's work kept A/V together:
   PMT version unchanged — onto a feed stamping one picture in a few: its
   first spans are judged by the old feed's frame and A/V relation, and a
   feed at another frame rate, on another clock, or whose mux carries its
-  audio a second later or earlier than the old one's can end with A/V 1–2 s
-  apart (between two feeds stamping only their random-access points on one
-  clock, the audio 1.1 s behind its pictures on the old and with them on the
-  new, 2 s). Told of it, as every switch the continuity fixer makes is,
-  those stay together.
+  audio a second later or earlier than the old one's can end with A/V
+  apart for good — 1–2 s (between two feeds stamping only their
+  random-access points on one clock, the audio 1.1 s behind its pictures on
+  the old and with them on the new, 2 s), and 4–6 s, with the GOP across
+  the switch published at the old frame rate, where the frame rate changes
+  too: 24 or 25 fps to 59.94 fps stamping only its 4 s random-access
+  points, its mux moving the audio 1.1–1.4 s against its pictures either
+  way (from 0.3 s ahead to 1.1 s behind, the audio cannot step back 1.4 s
+  and opens an offset of its own, and the video's span across the switch is
+  then taken at the old frame). Told of it, as every switch the continuity
+  fixer makes is, those stay together.
 - **A switch from such a feed** (audio 1.1 s behind) **to one stamping every
   0.7 s at another frame rate on a clock 2 s behind**: the new feed's first
   stamp lands more than a second behind the pictures placed since the old

@@ -431,6 +431,11 @@ pub struct CmafTimeline {
     /// come onto the audio's offset since: whether the audio has had a
     /// timestamp since the switch.
     switch: Option<bool>,
+    /// An input switch the output was told of, the video having had no
+    /// timestamp since: the frame the old source's pictures ran at (3 003
+    /// ticks where none was learned), which bounds the gap the new source's
+    /// first stamp may open (see [`CmafTimeline::note_discontinuity`]).
+    first_after_switch: Option<u64>,
 }
 
 impl Default for CmafTimeline {
@@ -443,6 +448,7 @@ impl Default for CmafTimeline {
             offsets: Arc::default(),
             lone_gap_90k: 0,
             switch: None,
+            first_after_switch: None,
         }
     }
 }
@@ -461,7 +467,15 @@ impl CmafTimeline {
                 o
             }
         };
-        Self { video: Line::default(), audio: Line::default(), programme: None, offsets, lone_gap_90k: 0, switch: None }
+        Self {
+            video: Line::default(),
+            audio: Line::default(),
+            programme: None,
+            offsets,
+            lone_gap_90k: 0,
+            switch: None,
+            first_after_switch: None,
+        }
     }
 
     /// A timeline of its own, shared with nothing, that keeps a forward step of up to
@@ -520,16 +534,37 @@ impl CmafTimeline {
     /// the old source's pictures. On a sparsely stamped source that first
     /// stamp otherwise stayed on the old offset, within its window, while
     /// the audio took the new source's, apart for good.
+    ///
+    /// The new source's pictures before its first stamp are not counted
+    /// (counted at the old source's frame, a feed at another frame rate had
+    /// that stamp taken for a step back behind them, above). So the first
+    /// stamp, landing forward of the old source's pictures past its own
+    /// window on the video's offset, is where those pictures ran to: a gap —
+    /// on a passthrough output, the pictures dropped before the new source's
+    /// first random-access point — where the audio has had no timestamp
+    /// since and the step is no more than a cross window, or than the
+    /// pictures since at the old frame (at least 3 003 ticks) and a window;
+    /// or where the audio has had one since, on this offset, and the stamp
+    /// lands near it. Judged otherwise, a switch landing 1.9 s before the
+    /// first random-access point of a video-only feed stamping only those
+    /// was put in doubt by the old source's stopped audio, still near: the
+    /// stamp placed a frame past the old pictures, the next back on the
+    /// offset with the gap, the first GOP published at half speed, and on a
+    /// low-latency output its next GOP's parts at that speed and the video
+    /// 1.8 s ahead of its clock for over a minute.
     pub fn note_discontinuity(&mut self) {
+        let nominal = super::segmenter::NOMINAL_FRAME_STEP_90K;
+        let before = self.video.frame.or(self.first_after_switch).unwrap_or(nominal);
         let v = &mut self.video;
         let unstamped = std::mem::take(&mut v.unstamped);
         if unstamped > 0
             && v.last_decode.is_some()
             && let Some(newest) = v.newest
         {
-            let frame = v.frame.unwrap_or(super::segmenter::NOMINAL_FRAME_STEP_90K);
+            let frame = v.frame.unwrap_or(nominal);
             v.newest = Some(newest.wrapping_add(unstamped.saturating_mul(frame)) & MASK_33);
         }
+        self.first_after_switch = Some(before);
         v.frame = None;
         v.n_stamped_steps = 0;
         v.last_decode = None;
@@ -602,6 +637,10 @@ impl CmafTimeline {
         if track == Track::Audio && switch.is_some() {
             self.switch = Some(true);
         }
+        // The video's first timestamp since the switch, and the old source's
+        // frame (see `note_discontinuity`).
+        let first_after_switch =
+            if track == Track::Video { self.first_after_switch.take() } else { None };
         // The pictures handed out without a timestamp since the last one
         // (see above) are where the track is now: its newest moves on to the
         // last of them, a frame apart past it — the frame the span to this
@@ -798,6 +837,25 @@ impl CmafTimeline {
                 let ts = (src + o) & MASK_33;
                 if circ(ts, newest) >= -OWN_WINDOW_90K && near_other(ts) {
                     break 'choose Some((o, ts));
+                }
+            }
+            // The first stamp after an input switch, forward of the old
+            // source's pictures past its own window: the new source's
+            // pictures before it, not counted, ran there — a gap (see
+            // `note_discontinuity`), never a step in doubt.
+            if let Some(before) = first_after_switch.filter(|_| unstamped > 0) {
+                let ts = (src + own_offset) & MASK_33;
+                let own = circ(ts, newest);
+                let gap = if switch == Some(true) {
+                    other_settled == Some(own_offset) && near_other(ts)
+                } else {
+                    let frame = before.max(super::segmenter::NOMINAL_FRAME_STEP_90K);
+                    let pictures = unstamped.saturating_add(1).saturating_mul(frame);
+                    let pictures = i64::try_from(pictures).unwrap_or(i64::MAX);
+                    own <= CROSS_WINDOW_90K.max(pictures.saturating_add(OWN_WINDOW_90K))
+                };
+                if own > OWN_WINDOW_90K && gap {
+                    break 'choose Some((own_offset, ts));
                 }
             }
             match doubt {
@@ -2793,6 +2851,82 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// An input switch the output is told of, landing mid-GOP of a feed
+    /// stamping only its random-access points: the new feed's pictures
+    /// before its first stamp are not counted, and that stamp, forward of
+    /// the old feed's pictures by as long as they ran, is a gap there. A
+    /// video-only feed 1.9 s before its first stamp, at the old frame rate
+    /// or twice it (1.4 s); one with 4 s GOPs 3.9 s before it (the pictures
+    /// counted at the old frame, or at 3 003 ticks from a 50 fps feed); the
+    /// same feed across a PMT version change the output is told of; and a
+    /// 4 s-GOP feed whose audio the mux carries 1.1 s behind its pictures,
+    /// on a clock 0.5 s ahead, 3.6 s before it —
+    /// each has every video stamp on its own feed's clock: the old feed's
+    /// at their own times, the new feed's at theirs, so every GOP runs its
+    /// own span. In doubt by the old feed's stopped audio, or taken for a
+    /// jump past a cross window, that stamp went a frame past the old
+    /// feed's pictures and the next back onto the offset with the gap: the
+    /// first GOP published at half speed or slower, and a low-latency
+    /// output's next parts at that speed too.
+    #[test]
+    fn the_first_stamp_after_a_switch_mid_gop_is_where_the_new_pictures_ran_to() {
+        let video_only = |f: u64, gop: u64| Input { f, order: &IPP, gop, every: gop, lead: None, clock: 0 };
+        let late_audio = Input { gop: 100, ..ipp(3_600, 100, -99_000, 45_000) };
+        // (old feed, new feed, the new feed's picture arriving at the switch, the switch)
+        let cases = [
+            (ipp(3_600, 1, 27_000, 0), video_only(3_600, 50), 3u64, 900_777u64),
+            (ipp(3_600, 1, 0, 0), video_only(1_800, 100), 30, 900_777),
+            (ipp(3_600, 1, -99_000, 0), video_only(3_600, 100), 3, 900_777),
+            (ipp(1_800, 1, 0, 0), video_only(3_600, 100), 3, 900_777),
+            (video_only(3_600, 100), video_only(3_600, 100), 203, 203 * 3_600),
+            (Input { gop: 100, ..ipp(3_600, 1, 0, 0) }, late_audio, 9, 904_000),
+        ];
+        for (old, new, phase, at) in cases {
+            let out = switching(&old, &new, (at, phase, 3_060_000), true, |_, _, _| true);
+            let video: Vec<i64> =
+                out.iter().filter(|(t, ..)| *t == Track::Video).map(|&(_, ts, own)| circ(ts, own)).collect();
+            let switched = video.iter().position(|o| *o != 0).unwrap_or(video.len());
+            assert!(
+                video[switched..].iter().all(|o| *o == new.clock),
+                "{} to {} fps, GOP {}, picture {phase}: {video:?}",
+                90_000 / old.f,
+                90_000 / new.f,
+                new.gop
+            );
+            if new.lead.is_some() {
+                assert!(av_together(&out), "{}", ending(&out));
+            }
+        }
+    }
+
+    /// Only the first stamp after a switch is taken for the gap of the
+    /// pictures before it: a video-only feed stamping every second picture,
+    /// whose clock jumps 2 s forward 5 s after the switch, has the jump
+    /// closed a frame on, as a lone track's is — not kept as a 2 s hole.
+    #[test]
+    fn only_the_first_stamp_after_a_switch_is_taken_for_a_gap() {
+        const F: u64 = 3_600;
+        const BASE: u64 = 900_000;
+        let mut tl = CmafTimeline::default();
+        for i in 0..50 {
+            tl.map_picture(BASE + i * F, BASE + i * F);
+        }
+        tl.note_discontinuity();
+        let mut last = 0;
+        for i in 50..300u64 {
+            let src = BASE + i * F + if i >= 175 { 180_000 } else { 0 };
+            if i % 2 == 1 {
+                tl.note_unstamped_picture();
+                continue;
+            }
+            let ts = tl.map_picture(src, src).ts;
+            if i > 50 {
+                assert_eq!(circ(ts, last), (2 * F) as i64, "picture {i}");
+            }
+            last = ts;
         }
     }
 }

@@ -1694,6 +1694,76 @@ async fn a_switch_to_a_video_only_source_at_another_frame_rate_is_published_on_i
     }
 }
 
+/// A 25 fps source with audio switched to a video-only source stamping only
+/// its IDRs, the switch landing mid-GOP of the new one — 1.88 s or 1.2 s
+/// before its first IDR at 25 fps, 1.4 s at 50 fps, 3.88 s on 4 s GOPs — is
+/// published on its own clock, on a standard output and a low-latency one:
+/// each segment of the new source opens at its IDR's own decode time, every
+/// picture a frame. The new source's pictures before its first IDR, which
+/// the output drops, are not counted by the timeline, and that IDR, 1.88 s
+/// past the old source's last picture, was put in doubt by the old source's
+/// stopped audio: placed a frame past that picture, the next IDR back on the
+/// clock, the first GOP published at half speed from 1.9 s early — and on
+/// the low-latency output the next GOP's first part at that speed too, and
+/// every segment after it 1.8 s ahead of its clock for over a minute.
+#[tokio::test]
+async fn a_switch_mid_gop_of_a_video_only_source_stamping_only_its_idrs_is_published_on_its_clock() {
+    const AT: u64 = 300;
+    const GOP_A: u64 = 50;
+    // (the new source's GOP and frame, its picture arriving at the switch,
+    // low latency, the flow)
+    let cases = [
+        (50u64, PIC_90K, 3u64, false, "edge212-mid-gop-25"),
+        (50, PIC_90K, 3, true, "edge212-mid-gop-25-ll"),
+        (50, PIC_90K, 20, false, "edge212-mid-gop-25-1s2"),
+        (100, 1_800, 30, false, "edge212-mid-gop-50"),
+        (100, 1_800, 30, true, "edge212-mid-gop-50-ll"),
+        (100, PIC_90K, 3, false, "edge212-mid-gop-25-4s"),
+    ];
+    for (gop_b, frame_b, phase, ll, flow) in cases {
+        let mut out = Direct::on_flow(flow, Duration::from_secs(300)).await;
+        if ll {
+            out.config.low_latency = true;
+            out.config.chunk_duration_ms = 500;
+        }
+        let mut n = 0;
+        for i in 0..AT {
+            while n * AAC_90K <= i * PIC_90K {
+                out.frame_in(aac_frame(A, n, BASE + n * AAC_90K)).await;
+                n += 1;
+            }
+            let key = i % GOP_A == 0;
+            out.at(false, from(A, if key { cap_idr() } else { p() }), key, BASE + i * PIC_90K, None).await;
+        }
+        out.frame_in(DemuxedFrame::Discontinuity).await;
+        // The new source's picture `phase` arrives at the switch, presenting
+        // where the old source's next would have.
+        let start = BASE + AT * PIC_90K;
+        for k in phase..phase + 6 * gop_b {
+            let pts_known = k % gop_b == 0;
+            // Each IDR marked with its GOP's number.
+            let nalus = if pts_known { from(0xC0 + (k / gop_b) as u8, cap_idr()) } else { from(B, p()) };
+            let pts = if pts_known { start + (k - phase) * frame_b } else { 0 };
+            out.frame_in(DemuxedFrame::H264 { nalus, pts, is_keyframe: pts_known, pts_known, dts: None }).await;
+            out.clock += Duration::from_millis(frame_b / 90);
+        }
+        let segs = published_runs(&out.origin);
+        let new: Vec<_> = segs.iter().filter(|seg| video_sources(seg).first().is_some_and(|m| m & 0xF0 == 0xC0)).collect();
+        assert!(new.len() >= 4, "{flow}: {} segments of the new source", new.len());
+        for seg in new {
+            let video = &seg[&fmp4::VIDEO_TRACK_ID];
+            let gop = u64::from(video_sources(seg)[0] - 0xC0);
+            let each: Vec<u32> = video.samples.iter().map(|s| s.0).collect();
+            assert_eq!(
+                video.base as i64 - start as i64,
+                ((gop * gop_b - phase) * frame_b) as i64,
+                "{flow}: GOP {gop} on the source's clock: {each:?}"
+            );
+            assert!(each.iter().all(|d| u64::from(*d) == frame_b), "{flow}: GOP {gop}: {each:?}");
+        }
+    }
+}
+
 /// A video-only source at 50 fps stamping only its IDRs, 2 s or 1.2 s
 /// apart, is published on its own clock: each segment a GOP, every picture
 /// a frame. Each stamp was a step past the video's own window, which the
