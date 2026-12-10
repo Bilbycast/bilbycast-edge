@@ -671,9 +671,14 @@ passthrough output they are the pictures dropped before its first
 random-access point — so that stamp, forward of the old source's pictures
 by more than 1 s on the video's offset, is where they ran to: a gap, not a
 step, where the audio has had no timestamp since and the stamp is no more
-than 3 s on, or than the pictures since at the old source's frame (3 003
-ticks at least) and 1 s; or where the audio has had one since, on that
-offset, and the stamp lands within 3 s of it. Judged otherwise, a switch
+than the pictures since at the old source's frame (3 003 ticks at least)
+and 1 s, or, on an output that has had audio, no more than 3 s on; or where
+the audio has had one since, on that offset, and the stamp lands within 3 s
+of it. An output that never had audio has nothing to read a longer step
+against, so its clock jumping up to 3 s ahead across a switch is closed a
+frame on, as a lone track's is: read as the gap, a video-only feed stamping
+one picture in three, switched to on a clock 2 s ahead, published its video
+2 s ahead of the timeline it had been on. Judged otherwise, a switch
 landing 1.9 s before the first random-access point of a video-only feed
 stamping only those was put in doubt by the old source's stopped audio: the
 stamp went a frame past the old pictures, the next back onto the clock, and

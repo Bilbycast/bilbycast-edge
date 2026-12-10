@@ -542,10 +542,13 @@ impl CmafTimeline {
     /// window on the video's offset, is where those pictures ran to: a gap —
     /// on a passthrough output, the pictures dropped before the new source's
     /// first random-access point — where the audio has had no timestamp
-    /// since and the step is no more than a cross window, or than the
-    /// pictures since at the old frame (at least 3 003 ticks) and a window;
-    /// or where the audio has had one since, on this offset, and the stamp
-    /// lands near it. Judged otherwise, a switch landing 1.9 s before the
+    /// since and the step is no more than the pictures since at the old
+    /// frame (at least 3 003 ticks) and a window, or, on an output that has
+    /// had audio, a cross window; or where the audio has had one since, on
+    /// this offset, and the stamp lands near it. An output that never had
+    /// audio has nothing to read a longer step against, so its clock jumping
+    /// up to the cross window ahead across a switch is closed a frame on, as
+    /// a lone track's is, not kept as a hole. Judged otherwise, a switch landing 1.9 s before the
     /// first random-access point of a video-only feed stamping only those
     /// was put in doubt by the old source's stopped audio, still near: the
     /// stamp placed a frame past the old pictures, the next back on the
@@ -852,7 +855,12 @@ impl CmafTimeline {
                     let frame = before.max(super::segmenter::NOMINAL_FRAME_STEP_90K);
                     let pictures = unstamped.saturating_add(1).saturating_mul(frame);
                     let pictures = i64::try_from(pictures).unwrap_or(i64::MAX);
-                    own <= CROSS_WINDOW_90K.max(pictures.saturating_add(OWN_WINDOW_90K))
+                    // A cross window at least only where the output has had
+                    // audio: a source that never had any has nothing the
+                    // step could be read against, and its clock jumping
+                    // ahead across a switch is closed, as a lone track's is.
+                    let floor = if other_newest.is_some() { CROSS_WINDOW_90K } else { 0 };
+                    own <= floor.max(pictures.saturating_add(OWN_WINDOW_90K))
                 };
                 if own > OWN_WINDOW_90K && gap {
                     break 'choose Some((own_offset, ts));
@@ -2898,6 +2906,27 @@ mod tests {
             );
             if new.lead.is_some() {
                 assert!(av_together(&out), "{}", ending(&out));
+            }
+        }
+    }
+
+    /// A switch on an output that never had audio, to a feed stamping one
+    /// picture in three whose clock is 2 s ahead: with no audio to read the
+    /// step against, the first stamp is not taken for the gap of the
+    /// pictures before it, and the jump is closed a frame on, as a lone
+    /// track's is — not kept as a 2 s hole with the video 2 s ahead.
+    #[test]
+    fn a_never_audio_switch_closes_a_clock_jump_within_the_cross_window() {
+        let feed = |clock: i64| Input { f: 3_600, order: &IPP, gop: 50, every: 3, lead: None, clock };
+        for clock in [135_000i64, 180_000, 260_000] {
+            for phase in [4u64, 5, 10] {
+                let out = switching(&feed(0), &feed(clock), (900_000, phase, 3_060_000), true, |_, _, _| true);
+                let video: Vec<i64> =
+                    out.iter().filter(|(t, ..)| *t == Track::Video).map(|&(_, ts, own)| circ(ts, own)).collect();
+                assert!(
+                    video.iter().all(|o| o.abs() < OWN_WINDOW_90K),
+                    "clock +{clock}, picture {phase}: {video:?}"
+                );
             }
         }
     }
