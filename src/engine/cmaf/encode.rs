@@ -116,6 +116,13 @@ pub struct AudioReencoder {
     /// Real audio held back for sitting behind the encoder's input
     /// (`Placement::Skip`), 90 kHz — internal, for the tests.
     pub(super) skipped_90k: u64,
+    /// The part of it held back while a switch was unsettled, for landing
+    /// further behind the input than the segmenter can trim
+    /// ([`Self::note_switch`]): the new source's audio lost behind what was
+    /// published, which the switch's log line counts (90 kHz). Any other
+    /// skip — a stray stamp behind the input once the switch has settled —
+    /// is no loss of the switch's.
+    pub(super) switch_held_90k: u64,
 }
 
 /// An input switch the re-encoder has been told of
@@ -283,6 +290,7 @@ impl AudioReencoder {
             partner_wait: None,
             last_out: None,
             skipped_90k: 0,
+            switch_held_90k: 0,
         })
     }
 
@@ -327,7 +335,7 @@ impl AudioReencoder {
 
     /// Where on the source's timeline the encoder's next input sample
     /// belongs, if it has been anchored.
-    fn input_position(&self) -> Option<u64> {
+    pub(super) fn input_position(&self) -> Option<u64> {
         self.input.position()
     }
 
@@ -840,7 +848,12 @@ impl AudioReencoder {
         // Noted as handed out by `place_source`.
         let noted = out.len();
         if placement == Placement::Skip {
-            self.skipped_90k += n * 90_000 / u64::from(self.input.rate().max(1));
+            let held_90k = n * 90_000 / u64::from(self.input.rate().max(1));
+            self.skipped_90k += held_90k;
+            // A skip leaves the switch unsettled: held back past its reach.
+            if self.switch.is_some() {
+                self.switch_held_90k += held_90k;
+            }
             return Ok(out);
         }
         let planar: std::borrow::Cow<'_, [Vec<f32>]> = match self.layout.as_mut() {

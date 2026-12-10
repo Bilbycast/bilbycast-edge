@@ -1064,11 +1064,18 @@ What a switch did is logged once, at Info, as it settles — how far behind
 what was buffered the new source's first audio frame came, how much of the
 old source's unpublished audio it replaced and how much of its own was lost
 behind the published end, dropped there or, under `audio_encode`, held back
-by the re-encoder — at most once every 10 s. Counted on what reached the
+by the re-encoder — at most once every 10 s, with the count of switches
+whose new audio landed behind or was held back. Counted on what reached the
 segmenter alone, it said a re-encoded switch that lost 619 ms had landed
 139 ms behind — the first frame let through — and dropped nothing, and a
-switch that only held audio back said nothing at all. There is no event,
-statistic or setting for it.
+switch that only held audio back said nothing at all. Under `audio_encode`
+the step is measured from the end of the audio fed to the re-encoder, not
+from the frames it has handed back, which trail that by what its codec still
+holds (about 43 ms for AAC-LC at 48 kHz); and only what the re-encoder held
+back while the switch was open, for lying behind what the segmenter can trim,
+counts as lost — a stray frame held back once the new audio has been
+re-anchored on is no loss of the switch's. There is no event, statistic or
+setting for it.
 
 A fragment's last frame with nothing after it to say runs the middle
 spacing of the frames in it (`AudioSegmenter::frame_stride`), no longer the

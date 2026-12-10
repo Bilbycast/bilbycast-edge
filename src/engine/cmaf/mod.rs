@@ -948,7 +948,8 @@ struct CmafState {
     audio_switch: Option<AudioSwitchArm>,
     audio_switch_counts: AudioSwitchCounts,
     audio_switch_logged: Option<std::time::Instant>,
-    /// What the last switch to settle did, as logged.
+    /// What the last switch to settle did, as logged — for the tests.
+    #[cfg(test)]
     audio_switch_last: Option<AudioSwitchSummary>,
     /// Source jumps absorbed by `timeline`, and when the last was logged.
     timeline_jumps: u64,
@@ -1008,10 +1009,10 @@ struct AudioSwitchArm {
     /// `behind_90k`, measured on what the segmenter is handed, does not see
     /// ([`note_switch_audio_seen`]).
     head_behind_90k: Option<Option<u64>>,
-    /// The re-encoder's `skipped_90k` when the switch came: what it has
+    /// The re-encoder's `switch_held_90k` when the switch came: what it has
     /// held back since is the new source's audio behind what was published
     /// (`AudioReencoder::note_switch`).
-    skipped_at_arm_90k: u64,
+    held_at_arm_90k: u64,
 }
 
 /// What an input switch did to the audio, as logged when it settled
@@ -1053,7 +1054,8 @@ const SWITCH_AUDIO_WAIT_90K: u64 = 90_000;
 /// the tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct AudioSwitchCounts {
-    /// Switches whose new audio landed behind what was buffered.
+    /// Switches whose new audio landed behind what was buffered, or was
+    /// held back by the re-encoder.
     switches: u64,
     /// The old source's unpublished audio the new source's replaced.
     trimmed_90k: u64,
@@ -1560,6 +1562,7 @@ impl CmafState {
             audio_switch: None,
             audio_switch_counts: AudioSwitchCounts::default(),
             audio_switch_logged: None,
+            #[cfg(test)]
             audio_switch_last: None,
             timeline_jumps: 0,
             timeline_jump_logged: None,
@@ -3810,7 +3813,7 @@ fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
         video_from_90k: None,
         video_run_90k: 0,
         head_behind_90k: None,
-        skipped_at_arm_90k: state.audio_reencoder.as_ref().map_or(0, |r| r.skipped_90k),
+        held_at_arm_90k: state.audio_reencoder.as_ref().map_or(0, |r| r.switch_held_90k),
     });
     if let (Some(arm), Some(reenc)) = (state.audio_switch, state.audio_reencoder.as_mut()) {
         reenc.note_switch(arm.at_90k, state.audio_seg.as_ref().and_then(AudioSegmenter::published_end_90k));
@@ -3821,9 +3824,17 @@ fn arm_audio_switch(state: &mut CmafState, output_id: &str) {
 /// re-encoder holds any back: the first frame's step behind what was
 /// buffered is the switch's ([`AudioSwitchArm::head_behind_90k`]). Every
 /// audio frame after the discontinuity is the new source's (the demuxer's
-/// clean cut).
+/// clean cut). Through a re-encoder, what was buffered is the source audio
+/// it was fed, to its input's end: the frames it has handed back trail
+/// that by the audio its codec still holds (2 048 samples for AAC-LC), and
+/// measured from them the step read that much short, and 0 for a head
+/// landing in between.
 fn note_switch_audio_seen(state: &mut CmafState, pts: u64) {
-    let last = state.last_audio_buffered_90k;
+    let last = state
+        .audio_reencoder
+        .as_ref()
+        .and_then(AudioReencoder::input_position)
+        .or(state.last_audio_buffered_90k);
     if let Some(arm) = state.audio_switch.as_mut()
         && arm.head_behind_90k.is_none()
     {
@@ -3837,29 +3848,38 @@ fn note_switch_audio_seen(state: &mut CmafState, pts: u64) {
 /// audio landed behind or was held back, at most every
 /// [`AUDIO_SWITCH_LOG_EVERY`]. The audio
 /// lost is what the segmenter dropped behind what was published and what
-/// the re-encoder held back meanwhile (`AudioReencoder::switch_reach`), and
-/// the step is the new source's first frame's, as it came: counted from the
-/// segmenter alone, a re-encoded switch whose head was held back up to the
-/// published end was logged as dropping nothing, and as landing as far
-/// behind as the first frame let through — 139 ms behind and 0 ms dropped
-/// for a switch that lost 619 ms.
+/// the re-encoder held back for the switch meanwhile
+/// (`AudioReencoder::switch_held_90k`, past `switch_reach`), and the step is
+/// the new source's first frame's, as it came: counted from the segmenter
+/// alone, a re-encoded switch whose head was held back up to the published
+/// end was logged as dropping nothing, and as landing as far behind as the
+/// first frame let through — 139 ms behind and 0 ms dropped for a switch
+/// that lost 619 ms. A switch whose new audio was only held back is counted
+/// here, where one landing behind is counted as it lands
+/// (`buffer_audio_frames`).
 fn end_audio_switch(state: &mut CmafState, arm: AudioSwitchArm, output_id: &str) {
     let held_90k = state
         .audio_reencoder
         .as_ref()
-        .map_or(0, |r| r.skipped_90k.saturating_sub(arm.skipped_at_arm_90k));
+        .map_or(0, |r| r.switch_held_90k.saturating_sub(arm.held_at_arm_90k));
     if let Some(reenc) = state.audio_reencoder.as_mut() {
         reenc.settle_switch();
     }
     if arm.behind_90k.is_none() && held_90k == 0 {
         return;
     }
+    if arm.behind_90k.is_none() {
+        state.audio_switch_counts.switches += 1;
+    }
     let summary = AudioSwitchSummary {
         behind_90k: arm.head_behind_90k.flatten().or(arm.behind_90k).unwrap_or(0),
         trimmed_90k: arm.trimmed_90k,
         dropped_90k: arm.dropped_90k + held_90k,
     };
-    state.audio_switch_last = Some(summary);
+    #[cfg(test)]
+    {
+        state.audio_switch_last = Some(summary);
+    }
     let due = state
         .audio_switch_logged
         .is_none_or(|t| t.elapsed() >= AUDIO_SWITCH_LOG_EVERY);

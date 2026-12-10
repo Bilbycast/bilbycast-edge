@@ -1068,17 +1068,23 @@ fn a_reencoded_switch_behind_what_was_published_says_what_it_lost() {
     let mut demux = TsDemuxer::new(None);
     feed(&mut state, &mut demux, &ts[..second_pat * 188], &cfg, &events, &mut Vec::new());
     let at = state.last_audio_buffered_90k.unwrap();
+    // The source audio fed to the encoder runs past what it has handed back
+    // by what its codec still holds.
+    let fed = state.audio_reencoder.as_ref().unwrap().input_position().unwrap();
+    assert!(fed >= at + FRAME_90K, "fed {fed}, handed back {at}");
     let published = rows(take_fragment_audio(&mut state, ts_of(at - 18_000), false).expect("a fragment"));
     let published_end = published.last().map(|t| t.0 + t.1).unwrap();
     assert!(ts_of(head) < published_end, "the head behind the published end");
     feed(&mut state, &mut demux, &ts[second_pat * 188..], &cfg, &events, &mut Vec::new());
 
     assert!(state.audio_switch.is_none(), "settled");
-    let held = state.audio_reencoder.as_ref().unwrap().skipped_90k;
+    let reenc = state.audio_reencoder.as_ref().unwrap();
+    let held = reenc.switch_held_90k;
     assert!(held >= 4 * FRAME_90K, "the head held back: {held}");
+    assert_eq!(reenc.skipped_90k, held, "every frame held back held for the switch");
     let counts = state.audio_switch_counts;
     let said = state.audio_switch_last.expect("said");
-    assert_eq!(said.behind_90k, at - head, "the head's step, as it came");
+    assert_eq!(said.behind_90k, fed - head, "the head's step, as it came, behind the audio fed");
     assert_eq!(said.dropped_90k, held + counts.dropped_90k, "all it lost");
     let track: Vec<_> = published.into_iter().chain(buffered(&mut state)).collect();
     assert_contiguous(&track);
@@ -1087,7 +1093,8 @@ fn a_reencoded_switch_behind_what_was_published_says_what_it_lost() {
 /// A re-encoded switch after a segment took all the audio buffered: the new
 /// source's head, behind it, is held back up to the input, and the frames
 /// after it go on there — none lands behind what was buffered, so nothing
-/// was said, though the head was lost. It is said as the switch settles.
+/// was said, though the head was lost. It is said as the switch settles,
+/// and counted: the count it is said with left it out.
 #[cfg(feature = "fdk-aac")]
 #[test]
 fn a_reencoded_switch_after_everything_was_published_says_what_it_lost() {
@@ -1106,10 +1113,40 @@ fn a_reencoded_switch_after_everything_was_published_says_what_it_lost() {
         reencode(&mut state, &cfg, head + k * FRAME_90K);
     }
     assert!(state.audio_switch.is_none(), "settled");
-    let held = state.audio_reencoder.as_ref().unwrap().skipped_90k;
+    let held = state.audio_reencoder.as_ref().unwrap().switch_held_90k;
     assert!(held > 0, "the head held back");
-    assert_eq!(state.audio_switch_counts.switches, 0, "nothing landed behind");
+    assert_eq!(state.audio_switch_counts.switches, 1, "nothing landed behind; the switch counted");
     assert_eq!(state.audio_switch_last.map(|s| s.dropped_90k), Some(held), "said");
+}
+
+/// A re-encoded switch whose new audio comes forward of the input, past a
+/// gap, and is re-anchored on: the switch lost nothing. A stray frame behind
+/// the input before the switch settles is held back as at any time, and is
+/// no loss of the switch's — nothing is said and nothing counted. Every
+/// frame the re-encoder held back while the switch was open was said as
+/// the new source's audio lost behind what was published.
+#[cfg(feature = "fdk-aac")]
+#[test]
+fn a_stray_frame_held_back_after_a_reencoded_switch_settled_is_not_the_switchs_loss() {
+    let cfg = config(Some(serde_json::json!({ "codec": "aac_lc" })));
+    let a = source_a(60);
+    let (mut state, _) = reencoded_switch(&cfg, &a);
+    let head = a[59].0 + 11 * FRAME_90K;
+    let fed = state.audio_reencoder.as_ref().unwrap().input_position().unwrap();
+    assert!(head > fed + FRAME_90K, "a gap past the input: {fed}");
+    reencode(&mut state, &cfg, head);
+    assert!(state.audio_switch.is_some(), "the switch open: no second of forward audio yet");
+    // Behind the input the head re-anchored at, by five frames.
+    reencode(&mut state, &cfg, head - 4 * FRAME_90K);
+    let reenc = state.audio_reencoder.as_ref().unwrap();
+    assert_eq!(reenc.skipped_90k, FRAME_90K, "the stray frame held back");
+    for k in 1..60 {
+        reencode(&mut state, &cfg, head + k * FRAME_90K);
+    }
+    assert!(state.audio_switch.is_none(), "settled");
+    assert_eq!(state.audio_reencoder.as_ref().unwrap().switch_held_90k, 0, "nothing held for the switch");
+    assert_eq!(state.audio_switch_counts.switches, 0, "nothing to count");
+    assert_eq!(state.audio_switch_last, None, "nothing said");
 }
 
 /// edge#212 item 2, review round 3, through `audio_encode`: a segment that
