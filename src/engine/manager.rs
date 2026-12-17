@@ -3004,6 +3004,9 @@ mod tests {
     /// takes the plan off the input, and at its stop (edge#232: a swap held
     /// none, and its slots on the input stayed dark). A Hitless slot's hosted
     /// legs are held alike: the slot's own source is its merger's bus key.
+    /// What a swap puts on air is what the flow takes when an input's flow
+    /// starts it: an input it swapped onto whose flow was not running, and
+    /// no longer one it swapped off.
     #[tokio::test]
     async fn a_plan_on_a_hosted_input_holds_its_demuxer() {
         use std::time::Duration;
@@ -3034,6 +3037,7 @@ mod tests {
                 udp("b", port + 1),
                 udp("h", host_port),
                 udp("h2", host_port + 1),
+                udp("h3", host_port + 2),
             ],
             flows: vec![
                 serde_json::from_value(serde_json::json!({
@@ -3045,10 +3049,16 @@ mod tests {
                     "id": "host", "name": "host", "input_ids": ["h"], "output_ids": []
                 }))
                 .expect("host fixture"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "host3", "name": "host3", "input_ids": ["h3"], "output_ids": []
+                }))
+                .expect("host fixture"),
             ],
             ..Default::default()
         };
-        fm.create_flow(cfg.resolve_flow(&cfg.flows[1]).expect("resolve")).await.expect("host");
+        let host = cfg.resolve_flow(&cfg.flows[1]).expect("resolve");
+        let host3 = cfg.resolve_flow(&cfg.flows[2]).expect("resolve");
+        fm.create_flow(host.clone()).await.expect("host");
         let runtime = fm.create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve")).await;
         let checks = tokio::spawn({
             let fm = fm.clone();
@@ -3086,16 +3096,38 @@ mod tests {
                 // A swap that keeps reading it keeps the one it holds.
                 runtime.replace_assembly(on("h"), None).await.expect("a no-op swap");
                 assert_eq!(holders("h"), Some(1));
+
+                // A swap onto an input no plan before read, whose flow is not
+                // running, holds none, and takes its demuxer when that flow
+                // starts it: its slots go on air with no other swap.
+                runtime.replace_assembly(on("h3"), None).await.expect("swap onto h3");
+                assert_eq!(holders("h"), None, "let go once no plan reads it");
+                assert_eq!(holders("h3"), None, "h3's flow not running, none to hold");
+                fm.create_flow(host3).await.expect("h3's flow starts");
+                let mut out = runtime.broadcast_tx.subscribe();
+                let mut stamp = 900_000_000;
+                assert!(hosted_plays(&mut out, host_port + 2, 257, &mut stamp).await, "h3's ES");
+                assert_eq!(holders("h3"), Some(1), "held once h3's flow started it");
+
+                // An input swapped off is not taken when its flow starts it
+                // again: here as its coming up would take it, which runs too.
+                fm.destroy_flow("host").await.expect("the host stops");
+                fm.create_flow(host).await.expect("the host starts again");
+                runtime.take_foreign_demuxers(None).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(holders("h"), None, "no plan reads it");
+                assert_eq!(holders("h3"), Some(1));
             }
         });
         let outcome = checks.await;
         let _ = fm.destroy_flow("f1").await;
-        let released = fm.demuxers.contains_key("h");
+        let held = ["h", "h3"].iter().any(|id| fm.demuxers.contains_key(*id));
         let _ = fm.destroy_flow("host").await;
+        let _ = fm.destroy_flow("host3").await;
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed.into_panic());
         }
-        assert!(!released, "the stop lets it go");
+        assert!(!held, "the stop lets them go");
     }
 
     /// An assembled flow on an input-host flow's input, and the host: the
