@@ -649,7 +649,9 @@ pub enum PlanCommand {
     /// new leg ([`PcrHold::Take`]): a PES ahead of it would go out on the old
     /// leg's clock. Not where the input's PMT names no PCR PID for the leg
     /// ([`PcrCarriage::Nowhere`]): no PCR is to come, the program goes out
-    /// without one, and a hold it had ends.
+    /// without one, and a hold it had ends when the leg goes on air — at the
+    /// Take for a cut, at the commit or the fall-back cut for a `pes_aligned`
+    /// splice, whose leg before stays on air, and held, until then.
     ///
     /// Slots whose leg list does not include `new_input_id` are left
     /// untouched — per design, `ActivateInput` is silent for slots
@@ -1110,7 +1112,9 @@ type FromFanin = (usize, Option<EsPacket>);
 
 /// Why a program waits for a PCR: what moved the slot that carries its PCR to
 /// a leg not known to be on the clock of the one before. Ahead of the new
-/// leg's first PCR its PES would go out on the old one's clock.
+/// leg's first PCR its PES would go out on the old one's clock. Either ends
+/// where a Take puts on the slot a leg with no PCR to come
+/// ([`pcr_not_to_come`]).
 enum PcrHold {
     /// A Take, `since` then: it lasts until the PCR, or until the input's PMT,
     /// read since, names no PCR PID for the leg ([`PcrCarriage::Nowhere`]): a
@@ -1747,6 +1751,13 @@ async fn run_assembler(
                                 // The override beats the slot's config-time
                                 // `splice_mode` for this one switch only —
                                 // None falls back to today's behaviour.
+                                //
+                                // An armed splice keeps the leg before on air,
+                                // and with it a wait for that leg's PCR, until
+                                // the commit or the cut it falls back to. One
+                                // to a leg with no PCR to come ends the wait
+                                // there, not here at the Take as a cut to such
+                                // a leg does below.
                                 use crate::config::models::SpliceMode;
                                 let effective_mode = splice_mode_override
                                     .unwrap_or(slot.splice_mode);
@@ -1899,10 +1910,10 @@ async fn run_assembler(
                                 // stayed off air until the next Take or swap.
                                 let carries_pcr =
                                     pcr_out_pid_by_program.get(pidx) == Some(&slot.out_pid);
-                                let no_pcr_to_come = carries_pcr
-                                    && legs.iter().find(|(iid, _)| *iid == new_input_id).is_some_and(
-                                        |leg| pcr_carriage(&catalogs, leg) == PcrCarriage::Nowhere,
-                                    );
+                                let leg = legs.iter().find(|(iid, _)| *iid == new_input_id);
+                                let no_pcr_to_come = leg.is_some_and(|leg| {
+                                    pcr_not_to_come(&pcr_out_pid_by_program, pidx, slot.out_pid, leg, &catalogs)
+                                });
                                 if no_pcr_to_come {
                                     awaiting_pcr.remove(&prog.program_number);
                                 }
@@ -2072,6 +2083,9 @@ async fn run_assembler(
                 //    first byte of the new active leg.
                 //  - other-leg packets (neither active nor splice-to)
                 //    drop as today.
+                // Whether the packet is the one that commits a splice, which
+                // puts its leg on air.
+                let mut commits = false;
                 if slot.is_switch_leg {
                     let key = slot.out_pid;
                     let is_active = active_leg_input
@@ -2563,10 +2577,29 @@ async fn run_assembler(
                         // Non-active leg, no pending splice → drop.
                         continue;
                     }
+                    // A leg that was not on air gets here only by its commit.
+                    commits = !is_active;
                 }
                 // From here on: forward the packet (was active leg with
                 // splice forwarding A, or B's first committed PES).
                 //
+                // A splice that commits to a leg with no PCR to come, on the
+                // slot that carries the program's, ends a wait for one, as a
+                // cut to such a leg does at the Take: until the commit the leg
+                // before was on air, its PCR still to come. Waiting, this first
+                // AU of the leg went nowhere.
+                if commits
+                    && awaiting_pcr.contains_key(&slot_program_number)
+                    && pcr_not_to_come(
+                        &pcr_out_pid_by_program,
+                        slot.program_idx,
+                        slot.out_pid,
+                        &slot.source,
+                        &catalogs,
+                    )
+                {
+                    awaiting_pcr.remove(&slot_program_number);
+                }
                 // The program was moved to another clock: nothing on it goes
                 // out until a PCR of the new leg does.
                 if let Some(hold) = awaiting_pcr.get_mut(&slot_program_number) {
@@ -2816,14 +2849,27 @@ async fn run_assembler(
                     let mut any_flipped = false;
                     for (out_pid, to_input_id, kind) in &timeouts {
                         let out_pid = *out_pid;
-                        let carries = |p: &&ProgramPlan| p.slots.iter().any(|s| s.out_pid == out_pid);
-                        let Some(prog) = plan.programs.iter().find(carries) else {
+                        let carries = |p: &ProgramPlan| p.slots.iter().any(|s| s.out_pid == out_pid);
+                        let Some(pidx) = plan.programs.iter().position(carries) else {
                             continue;
                         };
+                        let prog = &plan.programs[pidx];
                         active_leg_input.insert(out_pid, to_input_id.clone());
                         pmt_versions.bump(prog);
                         pending_di_for_out_pid.insert(out_pid, true);
                         any_flipped = true;
+                        // A cut to a leg with no PCR to come, as at the Take
+                        // ([`pcr_not_to_come`]), ends a wait for one.
+                        let leg = prog
+                            .slots
+                            .iter()
+                            .find(|s| s.out_pid == out_pid)
+                            .and_then(|s| s.switch_legs.as_ref()?.iter().find(|(iid, _)| iid == to_input_id));
+                        if leg.is_some_and(|leg| {
+                            pcr_not_to_come(&pcr_out_pid_by_program, pidx, out_pid, leg, &catalogs)
+                        }) {
+                            awaiting_pcr.remove(&prog.program_number);
+                        }
                         if let Some(es_) = &event_sender {
                             es_.emit_flow_with_details(
                                 crate::manager::events::EventSeverity::Warning,
@@ -3818,6 +3864,24 @@ fn pcr_carriage(
     }
     having.sort_by_key(|p| p.program_number);
     having.iter().find_map(|p| pcr_pid(p)).map_or(PcrCarriage::Nowhere, PcrCarriage::Pid)
+}
+
+/// Whether program `pidx` of the running plan has no PCR to come once the
+/// slot on `out_pid` plays `leg`: the slot carries the program's PCR and the
+/// input's PMT names no PCR PID for the leg ([`PcrCarriage::Nowhere`]). A cut
+/// to such a leg, at a Take or where a `pes_aligned` splice to it commits or
+/// falls back to one, holds nothing and ends a wait the program had
+/// ([`PcrHold`]). It reads the input's catalogue, behind a lock: once for a
+/// Take, a commit or a fall-back, never for every packet.
+fn pcr_not_to_come(
+    pcr_out_pid_by_program: &[u16],
+    pidx: usize,
+    out_pid: u16,
+    leg: &(String, u16),
+    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+) -> bool {
+    pcr_out_pid_by_program.get(pidx) == Some(&out_pid)
+        && pcr_carriage(catalogs, leg) == PcrCarriage::Nowhere
 }
 
 /// The PCR feeds `plan` wants: for each input the slot that carries a
@@ -8287,6 +8351,78 @@ mod tests {
         assert_eq!(feed(&mut rig, "b", 97_200, 2).await, [0x200, 0x201]);
         tokio::time::sleep(PCR_HOLD_ALARM).await;
         assert!(rig.raised("pid_bus_take_no_pcr").is_empty(), "the Take waits no more");
+    }
+
+    /// a, b and c: a on a clock of its own, b on c's, both legs of each slot
+    /// `pes_aligned` with `budget_ms`; by their PMTs, a and c have the PCR on
+    /// the video's PID, b none (0x1FFF).
+    async fn splice_rig(budget_ms: u32) -> Rig {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x100), es)])),
+            ("b".to_string(), pcr_catalogue(&[(Some(0x1FFF), es)])),
+            ("c".to_string(), pcr_catalogue(&[(Some(0x100), es)])),
+        ]);
+        let legs = ["a", "b", "c"];
+        let mut plan = one_program(vec![
+            switch_slot(&legs, 0x100, 0x200, 0x1B),
+            switch_slot(&legs, 0x101, 0x201, 0x0F),
+        ]);
+        plan.clocks.insert("b".into(), source_pcr("c"));
+        Rig::start_with(pes_aligned(plan, budget_ms), None, catalogs).await
+    }
+
+    /// A `pes_aligned` Take to a leg whose input's PMT names no PCR PID, made
+    /// while the program waits for the PCR of the leg on air, ends the wait at
+    /// its commit, as a cut to such a leg does at once: until then the leg
+    /// before is on air, and held, and the new leg's first AU, the commit's,
+    /// goes out. The wait went on: that AU went nowhere, with what followed it
+    /// up to the next PSI tick, and the video decoded nothing until the next
+    /// IDR.
+    #[tokio::test]
+    async fn a_splice_to_a_leg_with_no_pcr_ends_a_wait_at_its_commit() {
+        let mut rig = splice_rig(60_000).await;
+        assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
+        // A cut to c, on another clock, waits for c's PCR, which does not
+        // come; c's PES are what the splice from it is aligned to.
+        assert_eq!(take_and_feed(&mut rig, "c", 90_000, 0).await, [0u16; 0], "held for c's PCR");
+        rig.take("b", None).await;
+        // The rest of c's PES, on air until the commit, is still held.
+        rig.send("c", EsPacket { payload: ts_es(0x100, false, 0, 0xAA), ..es_pes(0x100, 0x1B, 0) });
+        assert_eq!(rig.sent_pids(0).await, [0u16; 0], "c's, held");
+        assert!(rig.plays(&["c"]), "armed, not yet cut");
+        // b's IDR at the threshold commits the slot that carries the PCR.
+        rig.send("b", es_pes_of(0x100, 0x1B, 93_600, &[0, 0, 0, 1, 0x65]));
+        assert_eq!(rig.sent_pids(1).await, [0x200], "b's first AU");
+        assert!(rig.on_air.contains("b"));
+        assert_eq!(feed(&mut rig, "b", 97_200, 2).await, [0x200, 0x201]);
+    }
+
+    /// A `pes_aligned` Take to a leg whose input's PMT names no PCR PID, which
+    /// falls back to a cut with its budget out, ends a wait at that cut, here a
+    /// plan swap's: b goes out at once. A swap's wait, which no PSI tick ends,
+    /// went on until its 2 s ran out, then said that b had sent no PCR in them.
+    #[tokio::test]
+    async fn a_splice_to_a_leg_with_no_pcr_ends_a_wait_at_its_fall_back() {
+        let mut rig = splice_rig(300).await;
+        assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
+        // A swap that takes both slots to c, on another clock, waits for c's
+        // PCR, which does not come.
+        let legs = ["c", "b"];
+        let mut on_c = one_program(vec![
+            switch_slot(&legs, 0x100, 0x200, 0x1B),
+            switch_slot(&legs, 0x101, 0x201, 0x0F),
+        ]);
+        on_c.clocks.insert("b".into(), source_pcr("c"));
+        rig.replace(pes_aligned(on_c, 300)).await;
+        assert!(rig.plays(&["c"]));
+        assert_eq!(feed(&mut rig, "c", 90_000, 0).await, [0u16; 0], "held for c's PCR");
+        // b sends no IDR: the splice falls back to a cut after 300 ms.
+        rig.take("b", None).await;
+        until("the fall-back cut", || rig.on_air.contains("b")).await;
+        assert_eq!(feed(&mut rig, "b", 93_600, 2).await, [0x200, 0x201]);
+        tokio::time::sleep(PCR_HOLD_ALARM).await;
+        assert!(rig.raised("pid_bus_swap_no_pcr").is_empty(), "the swap waits no more");
     }
 
     /// [`es_pes`] with a PCR, `base` ticks of 90 kHz, in an adaptation field
