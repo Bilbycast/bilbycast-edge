@@ -401,15 +401,26 @@ impl FlowManager {
     /// may run inside one. A flow starting at the same time, not yet among
     /// the running flows, takes what it missed once it is
     /// ([`Self::create_flow`]).
-    pub fn input_publisher_started(self: &Arc<Self>, input_id: &str) {
+    ///
+    /// `owner`, the flow that started the input, is passed over: what its
+    /// plan reads of its own inputs it reads through its own demuxer. Asked,
+    /// it could not yet tell the input for its own, since a hot add records
+    /// it among the flow's inputs only once it has started, and would take a
+    /// second hold of its demuxer as another flow's.
+    pub fn input_publisher_started(self: &Arc<Self>, input_id: &str, owner: &str) {
         let manager = Arc::downgrade(self);
         let input_id = input_id.to_string();
+        let owner = owner.to_string();
         tokio::spawn(async move {
             let Some(manager) = manager.upgrade() else {
                 return;
             };
-            let running: Vec<Arc<FlowRuntime>> =
-                manager.flows.iter().map(|flow| Arc::clone(flow.value())).collect();
+            let running: Vec<Arc<FlowRuntime>> = manager
+                .flows
+                .iter()
+                .filter(|flow| *flow.key() != owner)
+                .map(|flow| Arc::clone(flow.value()))
+                .collect();
             drop(manager);
             for flow in running {
                 flow.take_foreign_demuxers(Some(&input_id)).await;
@@ -3278,6 +3289,40 @@ mod tests {
                 runtime.replace_assembly(on_h(258), None).await.expect("a swap still on the host");
                 assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "the one it holds");
                 assert!(hosted_plays(&mut out, host_port, 258, &mut stamp).await, "the swap's plan");
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
+    /// An input's coming up passes over the flow that started it: a hot add
+    /// of an input the flow's plan already names records it among the flow's
+    /// inputs only after it has started, so asked in between, the flow took
+    /// it for another flow's and held its demuxer a second time. Here the
+    /// input `h` is up as `f1`'s hot add has it then, not yet among `f1`'s.
+    #[tokio::test]
+    async fn an_input_coming_up_is_not_taken_by_its_own_flow_as_another_flows() {
+        use std::time::Duration;
+        let fm = make_fm();
+        let (assembled, _) = on_a_hosted_input(42180, 42182);
+        let runtime = fm.create_flow(assembled).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let (h, _) = broadcast::channel(16);
+                fm.register_input_publisher("h", h);
+                fm.input_publisher_started("h", "f1");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(demuxer_of(&fm, "h"), None, "f1 takes none of its own input");
+                // As it takes one of another flow's.
+                fm.input_publisher_started("h", "host");
+                for _ in 0..100 {
+                    if demuxer_of(&fm, "h").is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "held for another flow's");
+                drop(runtime);
             }
         });
         then_stop_both(&fm, checks).await;

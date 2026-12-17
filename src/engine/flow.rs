@@ -3737,8 +3737,9 @@ impl FlowRuntime {
     /// any other input, and every demuxer held live, are left as they are.
     ///
     /// Called by [`crate::engine::manager::FlowManager`] when an input's
-    /// publisher comes up, for every running flow, and for a flow just
-    /// started, which no publisher coming up while it started could reach.
+    /// publisher comes up, for every running flow but the one that started
+    /// it, and for a flow just started, which no publisher coming up while it
+    /// started could reach.
     /// Under the same lock as a swap's take and the stop's drain, and after
     /// the flow's cancel takes nothing, so nothing is left held past the stop.
     pub async fn take_foreign_demuxers(&self, input_id: Option<&str>) {
@@ -4451,7 +4452,7 @@ pub(crate) fn spawn_input_runtime(
     // The assembled flows reading this input from elsewhere take its demuxer
     // now — after this flow's own, so the demuxer an assembled owner runs
     // counts into the owner's counters.
-    ctx.flow_manager.input_publisher_started(&input_id);
+    ctx.flow_manager.input_publisher_started(&input_id, ctx.flow_id);
 
     let thumbnail_handle = if ctx.thumbnail_enabled && ctx.ffmpeg_available {
         let thumb_acc = Arc::new(ThumbnailAccumulator::new_with_update_notify(
