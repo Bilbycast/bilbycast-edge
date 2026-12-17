@@ -353,7 +353,10 @@ pub enum FromPacketAction {
     /// still mid-emission.
     Forward,
     /// Drop this A-leg packet — A's current AU has completed; the
-    /// next AU belongs to a stream we're not going to emit.
+    /// next AU belongs to a stream we're not going to emit. Its ES goes
+    /// nowhere; a PCR it carries, where its slot carries the program's,
+    /// the assembler still sends alone, since the program is on A's clock
+    /// until the commit (`ts_assembler`).
     Drop,
 }
 

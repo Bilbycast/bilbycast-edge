@@ -2012,7 +2012,8 @@ async fn run_assembler(
                 // A PCR feed's: its PCRs, alone, while its input is on air on
                 // the slot that carries the program's PCR, which it goes out
                 // on from here as one of that slot's packets.
-                let es = if slot.pcr_feed {
+                let mut pcr_alone = slot.pcr_feed;
+                let mut es = if slot.pcr_feed {
                     let Some(pcr) = pcr_only_packet(&es.payload) else {
                         continue;
                     };
@@ -2060,6 +2061,8 @@ async fn run_assembler(
                 //    which forwards them until A's next PUSI=1 (AU
                 //    completion), then drops them so the receiver sees
                 //    a clean AU boundary on A's last fully-emitted PES.
+                //    The program's PCR is still A's until the commit:
+                //    a PCR a dropped packet carries goes out alone.
                 //  - to-leg packets pass through `observe_b_packet`
                 //    which commits the splice on B's first PUSI=1 PES
                 //    with `pts ≥ threshold_pts`. On commit we
@@ -2132,7 +2135,7 @@ async fn run_assembler(
                                     last_a_video_params.insert(key, p);
                                 }
                         }
-                        if audio_splice_pending {
+                        let action = if audio_splice_pending {
                             // Pending audio splice: keep A's AAC params
                             // snapshot fresh inside the state machine
                             // (matters when A produces another PUSI
@@ -2144,13 +2147,10 @@ async fn run_assembler(
                                 && let Some(s) = splice_state.get_mut(&key) {
                                     s.record_a_audio_params(&es.payload);
                                 }
-                            let action = splice_state
+                            splice_state
                                 .get_mut(&key)
                                 .map(|s| s.observe_a_packet(&es.payload))
-                                .unwrap_or(FromPacketAction::Forward);
-                            if matches!(action, FromPacketAction::Drop) {
-                                continue;
-                            }
+                                .unwrap_or(FromPacketAction::Forward)
                         } else if video_splice_pending {
                             // Pending video splice: keep A's SPS-derived
                             // params snapshot fresh inside the state
@@ -2162,13 +2162,34 @@ async fn run_assembler(
                                 && let Some(s) = video_splice_state.get_mut(&key) {
                                     s.record_a_video_params(&es.payload);
                                 }
-                            let action = video_splice_state
+                            video_splice_state
                                 .get_mut(&key)
                                 .map(|s| s.observe_a_packet(&es.payload))
-                                .unwrap_or(FromPacketAction::Forward);
-                            if matches!(action, FromPacketAction::Drop) {
+                                .unwrap_or(FromPacketAction::Forward)
+                        } else {
+                            FromPacketAction::Forward
+                        };
+                        if matches!(action, FromPacketAction::Drop) {
+                            // A's AU is over and no more of A's ES goes
+                            // out, but until the commit the program stays
+                            // on A's clock: where the slot carries its PCR,
+                            // a PCR the packet has goes out alone, an
+                            // adaptation-field-only packet (a PCR feed's
+                            // shape) with the CC of A's last payload. B's
+                            // PCRs are not on air until the commit, whose
+                            // discontinuity B's first one takes, so the
+                            // PCR_PID carries A's, without a step, up to the
+                            // commit and B's after it. Dropped with the
+                            // rest, the PCR_PID carried none for as long as
+                            // the splice waited, up to its budget (2 s for
+                            // video by default, 5 s at most).
+                            let carries_pcr =
+                                pcr_out_pid_by_program.get(slot.program_idx) == Some(&slot.out_pid);
+                            let Some(pcr) = pcr_only_packet(&es.payload).filter(|_| carries_pcr) else {
                                 continue;
-                            }
+                            };
+                            es = EsPacket { payload: Bytes::copy_from_slice(&pcr), ..es };
+                            pcr_alone = true;
                         }
                         // Active + (no splice OR splice still forwarding A)
                         // → fall through to rewrite + emit.
@@ -2560,8 +2581,9 @@ async fn run_assembler(
                 // Slot liveness: count the forwarded packet. The first
                 // ES packet after a latched stall fires the recovery
                 // event and re-arms stall detection for the slot. A PCR
-                // feed's is no ES of the slot.
-                if !slot.pcr_feed
+                // that goes out alone, a PCR feed's or one a pending splice
+                // keeps of a packet it drops, is no ES of the slot.
+                if !pcr_alone
                     && let Some(v) = slot_vitals.get_mut(&slot.out_pid)
                 {
                     v.packets = v.packets.wrapping_add(1);
@@ -8265,6 +8287,86 @@ mod tests {
         assert_eq!(feed(&mut rig, "b", 97_200, 2).await, [0x200, 0x201]);
         tokio::time::sleep(PCR_HOLD_ALARM).await;
         assert!(rig.raised("pid_bus_take_no_pcr").is_empty(), "the Take waits no more");
+    }
+
+    /// [`es_pes`] with a PCR, `base` ticks of 90 kHz, in an adaptation field
+    /// ahead of the PES, as an encoder puts it on a PES's first packet.
+    fn es_pes_with_pcr(src_pid: u16, stream_type: u8, pts: u64, base: u32) -> EsPacket {
+        let packet = es_pes(src_pid, stream_type, pts);
+        let mut pkt = packet.payload.to_vec();
+        pkt.copy_within(4..TS_PACKET_SIZE - 8, 12);
+        pkt[3] = 0x30 | (pkt[3] & 0x0F);
+        pkt[4] = 7;
+        pkt[5] = 0x10;
+        pkt[6..10].copy_from_slice(&(base >> 1).to_be_bytes());
+        pkt[10] = ((base & 1) << 7) as u8;
+        pkt[11] = 0;
+        EsPacket { payload: Bytes::from(pkt), has_pcr: true, pcr: Some(base as u64 * 300), ..packet }
+    }
+
+    /// While a `pes_aligned` splice waits for its new leg, what the old leg
+    /// sends past its last AU goes nowhere, but the program is on its clock
+    /// until the commit: a PCR in it, on the slot that carries the program's,
+    /// goes out alone, an adaptation-field-only packet with the CC of the
+    /// slot's last payload and the source's value, unmarked. The new leg's go
+    /// nowhere until the commit; from it on, its PCRs go out, the first marked
+    /// with a discontinuity, and the old leg's nowhere. Dropped with the rest,
+    /// the program had no PCR for as long as the splice waited, up to its
+    /// budget. The same where the PCR rides the video and where it rides the
+    /// audio; a PCR on the other slot goes nowhere.
+    #[tokio::test]
+    async fn a_pending_splice_keeps_the_pcr_of_the_leg_on_air() {
+        let idr = [0, 0, 0, 1, 0x65];
+        let video = (0x100, 0x200, 0x1B, 3_600);
+        let audio = (0x101, 0x201, 0x0F, 1_920);
+        for ((src_pid, out_pid, stream_type, step), other) in [(video, audio), (audio, video)] {
+            let mut plan = pes_aligned(one_clock(switched_program()), 60_000);
+            plan.programs[0].pcr_source = ("a".to_string(), src_pid);
+            let mut rig = Rig::start(plan).await;
+            assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
+            rig.take("b", None).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(rig.plays(&["a"]), "armed, not yet cut");
+
+            // a's next AU ends the one before it, on both slots.
+            rig.send("a", es_pes_with_pcr(src_pid, stream_type, 90_000 + step, 1_000_000));
+            let (other_src, other_out, other_type, other_step) = other;
+            rig.send("a", es_pes_with_pcr(other_src, other_type, 90_000 + other_step, 1_000_000));
+            for i in 1..3 {
+                rig.send("a", es_pcr_at(src_pid, stream_type, 1_000_000 + i * 900));
+                rig.send("a", es_pcr_at(other_src, other_type, 1_000_000 + i * 900));
+                rig.send("b", es_pcr_at(src_pid, stream_type, 5_000_000 + i * 900));
+            }
+            let wire = rig.wire(Duration::from_millis(300)).await;
+            assert!(!wire.iter().any(|(pid, _)| *pid == other_out), "nothing on the other slot");
+            let on_slot: Vec<_> = wire.iter().filter(|(pid, _)| *pid == out_pid).map(|(_, p)| p).collect();
+            let pcrs: Vec<_> = on_slot.iter().filter_map(|p| extract_pcr(p)).collect();
+            assert_eq!(pcrs, [1_000_000, 1_000_900, 1_001_800].map(|base| base * 300), "a's, {out_pid:X}");
+            assert_eq!(on_slot.len(), 3, "and nothing else of a's or b's");
+            for p in &on_slot {
+                assert_eq!(p[3], 0x20, "adaptation field only, the CC of `feed`'s one PES");
+                assert_eq!((p[4], p[5]), (183, 0x10), "the PCR and nothing else, unmarked");
+                assert!(p[12..].iter().all(|b| *b == 0xFF));
+            }
+
+            // b's aligned AU commits the slot's splice.
+            let first_b = match stream_type {
+                0x1B => es_pes_of(src_pid, stream_type, 90_000 + 2 * step, &idr),
+                _ => es_pes(src_pid, stream_type, 90_000 + 2 * step),
+            };
+            rig.send("b", first_b);
+            until("the commit", || rig.on_air.contains("b")).await;
+            rig.send("a", es_pcr_at(src_pid, stream_type, 1_002_700));
+            rig.send("b", es_pcr_at(src_pid, stream_type, 6_000_000));
+            rig.send("b", es_pcr_at(src_pid, stream_type, 6_000_900));
+            let wire = rig.wire(Duration::from_millis(300)).await;
+            let pcrs: Vec<_> = wire
+                .iter()
+                .filter(|(pid, _)| *pid == out_pid)
+                .filter_map(|(_, p)| Some((extract_pcr(p)? / 300, marked(p))))
+                .collect();
+            assert_eq!(pcrs, [(6_000_000, true), (6_000_900, false)], "b's from the commit on");
+        }
     }
 
     // ── A PCR on a PID of its own ───────────────────────────────────────
