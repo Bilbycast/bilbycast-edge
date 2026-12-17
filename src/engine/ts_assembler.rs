@@ -369,6 +369,22 @@ fn publish_on_air(
     }
 }
 
+/// The text of the `pid_bus_slot_stalled` event for `s`. What brings the
+/// slot back is its source sending again, which for an input of another flow
+/// takes that flow running it: a stopped one's start, not a restart of one
+/// that runs, whose input is up and whose source is silent for its own
+/// reasons (a caller that never connected, a PID that matches nothing, a
+/// Switch leg gone dead).
+fn slot_stalled_text(flow_id: &str, s: &crate::stats::models::StalledSlotStats) -> String {
+    format!(
+        "Flow '{flow_id}': assembly slot stalled — no ES data from input '{}' source_pid \
+         0x{:04X} for {} s (program {} out_pid 0x{:04X}). Outputs carry PSI-only for this \
+         slot until the source resumes (if the input is another flow's and that flow has \
+         stopped, once it starts again)",
+        s.input_id, s.source_pid, s.seconds_since_data, s.program_number, s.out_pid,
+    )
+}
+
 /// 1 Hz stall scan. Advances `last_data` for slots whose forward counter
 /// moved since the previous scan, latches newly-stalled slots, and
 /// builds the [`AssemblyHealth`] wire snapshot. Returns the snapshot
@@ -2921,18 +2937,7 @@ async fn run_assembler(
                         es_.emit_flow_with_details(
                             crate::manager::events::EventSeverity::Warning,
                             crate::manager::events::category::FLOW,
-                            format!(
-                                "Flow '{flow_id}': assembly slot stalled — no ES data from \
-                                 input '{}' source_pid 0x{:04X} for {} s (program {} \
-                                 out_pid 0x{:04X}). Outputs carry PSI-only for this slot \
-                                 until the source resumes: for an input another flow owns, \
-                                 when that flow runs it again",
-                                s.input_id,
-                                s.source_pid,
-                                s.seconds_since_data,
-                                s.program_number,
-                                s.out_pid,
-                            ),
+                            slot_stalled_text(&flow_id, s),
                             &flow_id,
                             serde_json::json!({
                                 "error_code": "pid_bus_slot_stalled",
@@ -6057,6 +6062,36 @@ mod tests {
         );
         assert_eq!(health2.stalled_slot_count, 2);
         assert!(newly2.is_empty(), "stall events are latched per slot");
+    }
+
+    /// A stall's text gives the start of an input's flow as the remedy only
+    /// for a flow that has stopped: a running host's input is up, its
+    /// source silent for reasons of its own, and restarting the host brings
+    /// none of it back.
+    #[test]
+    fn a_stall_names_a_hosts_start_only_where_the_host_has_stopped() {
+        let stalled = crate::stats::models::StalledSlotStats {
+            program_number: 1,
+            out_pid: 0x200,
+            input_id: "in-a".into(),
+            source_pid: 0x100,
+            seconds_since_data: 11,
+        };
+        let text = slot_stalled_text("f1", &stalled);
+        assert!(
+            text.starts_with(
+                "Flow 'f1': assembly slot stalled — no ES data from input 'in-a' source_pid \
+                 0x0100 for 11 s (program 1 out_pid 0x0200). "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "until the source resumes (if the input is another flow's and that flow has \
+                 stopped, once it starts again)"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
