@@ -3949,7 +3949,13 @@ fn take_codec_mismatches(
 /// A Take ([`PlanCommand::SwitchActiveInput`]) that was not made: nothing it
 /// would have moved moved. `code` is the `error_code` its caller answers
 /// with: [`TakeRefused::STREAM_TYPE_MISMATCH`] from the assembler, or
-/// `pid_bus_assembler_unresponsive` from a caller that had no answer.
+/// [`TakeRefused::ASSEMBLER_UNRESPONSIVE`] from a caller that had no answer.
+///
+/// `message` is the Warning event's text. Its [`Display`](std::fmt::Display)
+/// is `message` with the code after it in brackets, as `pid_bus_psi_too_large`
+/// names itself, so a route that has no field for the code — REST
+/// `POST /api/v1/flows/{id}/activate-input`, whose error body is the text
+/// alone — still names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakeRefused {
     pub code: &'static str,
@@ -3960,11 +3966,14 @@ impl TakeRefused {
     /// A slot the Take would move has a leg on its input that carries
     /// another codec than the slot's PMT names ([`take_codec_mismatches`]).
     pub const STREAM_TYPE_MISMATCH: &'static str = "pid_bus_take_stream_type_mismatch";
+    /// The assembler gave no answer to the Take in time, so its caller
+    /// stopped waiting and nothing was switched.
+    pub const ASSEMBLER_UNRESPONSIVE: &'static str = "pid_bus_assembler_unresponsive";
 }
 
 impl std::fmt::Display for TakeRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        write!(f, "{} ({})", self.message, self.code)
     }
 }
 

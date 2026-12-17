@@ -1007,6 +1007,9 @@ pub async fn reload_config(
 /// - `Internal` if the running flow failed the switch otherwise, an assembler
 ///   that gave no answer within 3 s included (nothing switched, a Warning
 ///   `pid_bus_assembler_unresponsive`).
+///
+/// The error body has no field for a code, so a refused Take's text ends with
+/// it in brackets ([`TakeRefused`](crate::engine::ts_assembler::TakeRefused)).
 pub async fn activate_input(
     _admin: RequireAdmin,
     State(state): State<AppState>,
@@ -2363,7 +2366,8 @@ mod take_refusal_tests {
         PsiCatalogStore::seed_for_test(catalogue, PsiCatalog { programs: vec![program], last_updated_us: 1 });
     }
 
-    /// A refused Take is a `409`, and the active flags are neither changed
+    /// A refused Take is a `409` whose text names its code, the REST error
+    /// body having no field for it, and the active flags are neither changed
     /// nor saved: they were set and saved before the flow was asked, so a
     /// refusal left `config.json` naming an input that was not on air.
     #[tokio::test]
@@ -2423,7 +2427,9 @@ mod take_refusal_tests {
                 };
                 match take().await {
                     Err(ApiError::Conflict(message)) => {
-                        assert!(message.contains("refused, nothing switched"), "{message}")
+                        assert!(message.contains("refused, nothing switched"), "{message}");
+                        let code = crate::engine::ts_assembler::TakeRefused::STREAM_TYPE_MISMATCH;
+                        assert!(message.contains(&format!("({code})")), "the code, for want of a field: {message}");
                     }
                     other => {
                         use axum::response::IntoResponse;

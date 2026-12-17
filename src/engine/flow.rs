@@ -5286,13 +5286,14 @@ fn take_unanswered(
         message.clone(),
         flow_id,
         serde_json::json!({
-            "error_code": "pid_bus_assembler_unresponsive",
+            "error_code": crate::engine::ts_assembler::TakeRefused::ASSEMBLER_UNRESPONSIVE,
             "awaiting": "take",
             "input_id": new_input_id,
             "timeout_ms": ms,
         }),
     );
-    crate::engine::ts_assembler::TakeRefused { code: "pid_bus_assembler_unresponsive", message }.into()
+    let code = crate::engine::ts_assembler::TakeRefused::ASSEMBLER_UNRESPONSIVE;
+    crate::engine::ts_assembler::TakeRefused { code, message }.into()
 }
 
 /// Wait at most `timeout` (production: [`ASSEMBLER_ACK_TIMEOUT`]) for the
@@ -8770,6 +8771,7 @@ mod assembly_plan_tests {
         let (taken, made) = take(tokio::sync::mpsc::channel(1), None).await;
         let err = taken.expect_err("no word in time");
         assert_eq!(refused(&err), Some("pid_bus_assembler_unresponsive"));
+        assert!(err.to_string().ends_with("(pid_bus_assembler_unresponsive)"), "its text names it: {err}");
         assert!(!made, "the late word finds the caller gone, and the Take is not made");
 
         // No room in the queue.
