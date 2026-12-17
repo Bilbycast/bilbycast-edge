@@ -2584,6 +2584,26 @@ mod tests {
         assert!(mismatches(&mut events).is_empty());
     }
 
+    /// Seed `catalogue` as if its input's PMT listed PID 256 as H.264 and PID
+    /// 257 as `second`.
+    fn seed_pmt(catalogue: &crate::engine::ts_psi_catalog::PsiCatalogStore, second: u8) {
+        use crate::engine::ts_psi_catalog::*;
+        let stream = |pid: u16, stream_type: u8| CatalogStream {
+            pid,
+            stream_type,
+            codec: "test".to_string(),
+            kind: CatalogStreamKind::Video,
+            descriptors_hex: String::new(),
+        };
+        let program = CatalogProgram {
+            program_number: 1,
+            pmt_pid: 4096,
+            pcr_pid: Some(256),
+            streams: vec![stream(256, 27), stream(257, second)],
+        };
+        PsiCatalogStore::seed_for_test(catalogue, PsiCatalog { programs: vec![program], last_updated_us: 1 });
+    }
+
     /// A Take that would put a slot's leg of another codec under the slot's
     /// PMT is refused whole: the active input stays, nothing goes on air from
     /// the input, the error carries `pid_bus_take_stream_type_mismatch` and
@@ -2593,7 +2613,6 @@ mod tests {
     #[tokio::test]
     async fn a_take_to_a_leg_of_another_codec_moves_nothing() {
         use crate::engine::ts_assembler::TakeRefused;
-        use crate::engine::ts_psi_catalog::*;
         let (fm, mut events) = make_fm_with_events();
         let legs = ["a", "b"];
         let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
@@ -2602,22 +2621,7 @@ mod tests {
             .await
             .expect("a switched program");
         let catalogue = runtime.stats.per_input_counters.get("b").expect("b's counters").psi_catalog.clone();
-        let seed = move |second: u8| {
-            let stream = |pid: u16, stream_type: u8| CatalogStream {
-                pid,
-                stream_type,
-                codec: "test".to_string(),
-                kind: CatalogStreamKind::Video,
-                descriptors_hex: String::new(),
-            };
-            let program = CatalogProgram {
-                program_number: 1,
-                pmt_pid: 4096,
-                pcr_pid: Some(256),
-                streams: vec![stream(256, 27), stream(257, second)],
-            };
-            PsiCatalogStore::seed_for_test(&catalogue, PsiCatalog { programs: vec![program], last_updated_us: 1 });
-        };
+        let seed = move |second: u8| seed_pmt(&catalogue, second);
         let checks = {
             let (fm, runtime) = (fm.clone(), runtime.clone());
             async move {
@@ -2641,6 +2645,55 @@ mod tests {
                 fm.switch_active_input("f1", "b", None).await.expect("the same Take, matched");
                 assert_eq!(runtime.active_input_tx.borrow().as_str(), "b");
                 plays(&runtime, &["b"]).await;
+            }
+        };
+        then_stop(&fm, checks).await;
+    }
+
+    /// A Take to an input that joined the flow after its assembler started is
+    /// judged by that input's PMT as well. The assembler's catalogues were
+    /// gathered at its start, when the input did not run, and an input's
+    /// catalogue is made when it joins, so the assembler had none for it and
+    /// made the Take to a leg of another codec unjudged.
+    #[tokio::test]
+    async fn a_take_to_an_input_that_joined_is_judged_by_its_pmt() {
+        use crate::engine::ts_assembler::TakeRefused;
+        let (fm, mut events) = make_fm_with_events();
+        let legs = ["a", "c"];
+        let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
+        let runtime = fm
+            .create_flow(assembled_flow(42180, &["a"], "a", &assembly))
+            .await
+            .expect("a switched program, c not yet a member");
+        let checks = {
+            let (fm, runtime) = (fm.clone(), runtime.clone());
+            async move {
+                plays(&runtime, &["a"]).await;
+                let c = input(serde_json::json!({
+                    "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:42182"
+                }));
+                fm.add_input("f1", c).await.expect("c joins");
+                let catalogue =
+                    runtime.stats.per_input_counters.get("c").expect("c's counters").psi_catalog.clone();
+                while events.try_recv().is_ok() {}
+                seed_pmt(&catalogue, 0x24);
+                let err = fm.switch_active_input("f1", "c", None).await.expect_err("refused");
+                let refused = err.downcast_ref::<TakeRefused>().expect("a refused Take");
+                assert_eq!(refused.code, TakeRefused::STREAM_TYPE_MISMATCH);
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "a");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                plays(&runtime, &["a"]).await;
+                let said: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                    .filter_map(|e| e.details)
+                    .filter(|d| d["error_code"] == TakeRefused::STREAM_TYPE_MISMATCH)
+                    .map(|d| (d["input_id"].clone(), d["out_pid"].clone(), d["leg_stream_type"].clone()))
+                    .collect();
+                assert_eq!(said, [("c".into(), 513.into(), 0x24.into())]);
+
+                seed_pmt(&catalogue, 27);
+                fm.switch_active_input("f1", "c", None).await.expect("the same Take, matched");
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "c");
+                plays(&runtime, &["c"]).await;
             }
         };
         then_stop(&fm, checks).await;

@@ -2230,6 +2230,12 @@ impl FlowRuntime {
     /// ([`Self::switch_active_input`]). `Ok` at once for a flow with no
     /// assembler.
     ///
+    /// The Take carries the input's PSI catalogue as the flow holds it now,
+    /// which the assembler judges the Take by: the map of catalogues it was
+    /// started with, or last handed with a plan, has none for an input that
+    /// joined the flow since ([`Self::add_input`]), or one no longer kept up
+    /// for an input that was moved here from another flow.
+    ///
     /// # Errors
     ///
     /// A [`TakeRefused`](crate::engine::ts_assembler::TakeRefused) when nothing
@@ -2247,10 +2253,12 @@ impl FlowRuntime {
         let Some(handle) = self.pid_bus_assembler_handle.as_ref() else {
             return Ok(());
         };
+        let catalog = self.stats.per_input_counters.get(new_input_id).map(|c| c.psi_catalog.clone());
         take_on_assembler(
             &handle.plan_tx,
             &self.config.config.id,
             new_input_id,
+            catalog,
             splice_mode_override,
             &self.event_sender,
             ASSEMBLER_ACK_TIMEOUT,
@@ -5205,9 +5213,10 @@ async fn reserve_plan_slot<'a>(
     }
 }
 
-/// Hand the assembler a Take to `new_input_id` and wait, `timeout` in all
-/// (production: [`ASSEMBLER_ACK_TIMEOUT`]), for room in its queue and for its
-/// word on it ([`FlowRuntime::take_on_assembler`]).
+/// Hand the assembler a Take to `new_input_id`, judged by `catalog`, the
+/// input's PSI catalogue, and wait, `timeout` in all (production:
+/// [`ASSEMBLER_ACK_TIMEOUT`]), for room in its queue and for its word on it
+/// ([`FlowRuntime::take_on_assembler`]).
 ///
 /// A caller that has the word goes on, and one refused gets the
 /// [`TakeRefused`](crate::engine::ts_assembler::TakeRefused) the assembler
@@ -5221,6 +5230,7 @@ async fn take_on_assembler(
     plan_tx: &tokio::sync::mpsc::Sender<crate::engine::ts_assembler::PlanCommand>,
     flow_id: &str,
     new_input_id: &str,
+    catalog: Option<Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
     splice_mode_override: Option<crate::config::models::SpliceMode>,
     events: &EventSender,
     timeout: std::time::Duration,
@@ -5234,6 +5244,7 @@ async fn take_on_assembler(
     let (reply, mut word) = tokio::sync::oneshot::channel();
     permit.send(crate::engine::ts_assembler::PlanCommand::SwitchActiveInput {
         new_input_id: new_input_id.to_string(),
+        catalog,
         splice_mode_override,
         reply: Some(reply),
     });
@@ -8746,7 +8757,7 @@ mod assembly_plan_tests {
                         }
                     }
                 });
-                let taken = take_on_assembler(&plan_tx, "f1", "b", None, &events, wait).await;
+                let taken = take_on_assembler(&plan_tx, "f1", "b", None, None, &events, wait).await;
                 (taken, answering.await.expect("the assembler"))
             }
         };
@@ -8764,7 +8775,7 @@ mod assembly_plan_tests {
         // No room in the queue.
         let (plan_tx, _stalled) = tokio::sync::mpsc::channel(1);
         plan_tx.try_send(PlanCommand::InputClocks(HashMap::new())).expect("room for one");
-        let err = take_on_assembler(&plan_tx, "f1", "b", None, &events, wait).await.expect_err("full");
+        let err = take_on_assembler(&plan_tx, "f1", "b", None, None, &events, wait).await.expect_err("full");
         assert_eq!(refused(&err), Some("pid_bus_assembler_unresponsive"));
         let warnings: Vec<_> = std::iter::from_fn(|| raised.try_recv().ok())
             .filter(|e| e.severity == EventSeverity::Warning)
@@ -8777,7 +8788,7 @@ mod assembly_plan_tests {
         // A gone assembler refuses it as no stall.
         let (plan_tx, gone) = tokio::sync::mpsc::channel(1);
         drop(gone);
-        let err = take_on_assembler(&plan_tx, "f1", "b", None, &events, wait).await.expect_err("gone");
+        let err = take_on_assembler(&plan_tx, "f1", "b", None, None, &events, wait).await.expect_err("gone");
         assert_eq!(refused(&err), None);
     }
 

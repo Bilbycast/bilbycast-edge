@@ -703,6 +703,12 @@ pub enum PlanCommand {
     /// known yet is not judged.
     SwitchActiveInput {
         new_input_id: String,
+        /// The PSI catalogue of `new_input_id` as its flow holds it now, which
+        /// the Take is judged by ([`take_codec_mismatches`]). The assembler's
+        /// own map of catalogues is the one its plan came with, which has no
+        /// live catalogue of an input that joined the flow since; `None` (a
+        /// caller that has none) judges by that map.
+        catalog: Option<Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
         /// PES Switch Phase 4. `None` means "honour each slot's
         /// config-time `splice_mode`" (which itself defaults to
         /// [`SpliceMode::PmtBump`]) — the back-compatible behaviour for
@@ -1746,15 +1752,17 @@ async fn run_assembler(
                     }
                     PlanCommand::SwitchActiveInput {
                         new_input_id,
+                        catalog,
                         splice_mode_override,
                         reply,
                     } => {
                         // Judged whole before anything moves, the PES-aligned
                         // path included: one slot whose leg on the input
                         // carries another codec than its PMT names refuses it.
+                        let catalog = catalog.or_else(|| catalogs.get(&new_input_id).cloned());
                         let mismatches = take_codec_mismatches(
                             &plan,
-                            &catalogs,
+                            catalog.as_deref(),
                             &es_info_by_slot,
                             &active_leg_input,
                             &new_input_id,
@@ -3819,8 +3827,14 @@ fn observed_source_entry(
     catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
     source: &(String, u16),
 ) -> Option<(u8, Vec<u8>)> {
-    let cat = catalogs.get(&source.0)?.load()?;
-    let stream = cat.programs.iter().flat_map(|p| p.streams.iter()).find(|s| s.pid == source.1)?;
+    catalog_entry(catalogs.get(&source.0)?, source.1)
+}
+
+/// The stream_type and copied-through ES descriptors the PMT in `catalog`
+/// has for `pid` ([`observed_source_entry`] of one input's catalogue).
+fn catalog_entry(catalog: &crate::engine::ts_psi_catalog::PsiCatalogStore, pid: u16) -> Option<(u8, Vec<u8>)> {
+    let cat = catalog.load()?;
+    let stream = cat.programs.iter().flat_map(|p| p.streams.iter()).find(|s| s.pid == pid)?;
     let raw = crate::engine::ts_psi_catalog::hex_decode(&stream.descriptors_hex).unwrap_or_default();
     Some((stream.stream_type, filter_es_descriptors(&raw)))
 }
@@ -3884,13 +3898,16 @@ struct TakeCodecMismatch {
 /// slots as declared), with the descriptors it goes out with (`es_info`,
 /// its initial leg's). Its leg on the input is the one
 /// that would forward ([`AssemblySlot::source_on`]), and what that carries is
-/// what the input's PMT says now, from its PSI catalogue. A leg whose input's
-/// PMT has not been read, or does not list the leg's PID, is not known: it
-/// is not judged, and the Take moves its slot onto it as it did before the
-/// check, with no event.
+/// what the input's PMT says now, from `catalog`, the input's PSI catalogue:
+/// the one its flow holds, which the Take brings
+/// ([`PlanCommand::SwitchActiveInput`]), so an input that joined the flow
+/// after the assembler started is judged by its own PMT too. A leg whose
+/// input's PMT has not been read (no `catalog`, or nothing in it yet), or does
+/// not list the leg's PID, is not known: it is not judged, and the Take moves
+/// its slot onto it as it did before the check, with no event.
 fn take_codec_mismatches(
     plan: &AssemblyPlan,
-    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+    catalog: Option<&crate::engine::ts_psi_catalog::PsiCatalogStore>,
     es_info: &HashMap<u16, Vec<u8>>,
     active_leg_input: &HashMap<u16, String>,
     new_input_id: &str,
@@ -3907,7 +3924,8 @@ fn take_codec_mismatches(
             let Some(leg) = slot.source_on(new_input_id) else {
                 continue;
             };
-            let Some((leg_stream_type, leg_descriptors)) = observed_source_entry(catalogs, leg) else {
+            let Some((leg_stream_type, leg_descriptors)) = catalog.and_then(|c| catalog_entry(c, leg.1))
+            else {
                 continue;
             };
             let slot_descriptors = es_info.get(&slot.out_pid).map_or(&[][..], Vec::as_slice);
@@ -6783,6 +6801,7 @@ mod tests {
             .plan_tx
             .send(PlanCommand::SwitchActiveInput {
                 new_input_id: "srt-backup".to_string(),
+                catalog: None,
                 splice_mode_override: None,
                 reply: None,
             })
@@ -7011,6 +7030,7 @@ mod tests {
             .plan_tx
             .send(PlanCommand::SwitchActiveInput {
                 new_input_id: "srt-backup".to_string(),
+                catalog: None,
                 splice_mode_override: None,
                 reply: None,
             })
@@ -7079,6 +7099,7 @@ mod tests {
         async fn take(&self, input: &str, mode: Option<crate::config::models::SpliceMode>) {
             let take = PlanCommand::SwitchActiveInput {
                 new_input_id: input.to_string(),
+                catalog: None,
                 splice_mode_override: mode,
                 reply: None,
             };
@@ -9978,8 +9999,7 @@ mod tests {
         let on_a: HashMap<u16, String> =
             [0x200, 0x201, 0x202].into_iter().map(|pid| (pid, "a".to_string())).collect();
         let judged = |b: &[(u16, u8, &str)], on: &HashMap<u16, String>| {
-            let catalogs = HashMap::from([("b".to_string(), codec_catalogue(b))]);
-            take_codec_mismatches(&plan, &catalogs, &es_info, on, "b")
+            take_codec_mismatches(&plan, Some(&codec_catalogue(b)), &es_info, on, "b")
                 .into_iter()
                 .map(|m| (m.out_pid, m.slot_stream_type, m.leg_stream_type))
                 .collect::<Vec<_>>()
@@ -9995,7 +10015,7 @@ mod tests {
         let mut on_b = on_a.clone();
         on_b.insert(0x201, "b".to_string());
         assert_eq!(judged(&[(0x100, 0x06, "6A00"), (0x101, 0x03, "")], &on_b), [], "on b already");
-        assert!(take_codec_mismatches(&plan, &HashMap::new(), &es_info, &on_a, "b").is_empty());
+        assert!(take_codec_mismatches(&plan, None, &es_info, &on_a, "b").is_empty());
     }
 
     impl Rig {
@@ -10008,6 +10028,7 @@ mod tests {
             let (reply, answer) = tokio::sync::oneshot::channel();
             let take = PlanCommand::SwitchActiveInput {
                 new_input_id: input.to_string(),
+                catalog: None,
                 splice_mode_override: mode,
                 reply: Some(reply),
             };
@@ -10092,6 +10113,7 @@ mod tests {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let take = PlanCommand::SwitchActiveInput {
             new_input_id: "b".to_string(),
+            catalog: None,
             splice_mode_override: None,
             reply: Some(reply),
         };
