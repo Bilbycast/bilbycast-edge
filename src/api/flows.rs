@@ -126,7 +126,10 @@ pub async fn get_flow(
 /// # Errors
 ///
 /// - [`ApiError::BadRequest`] (400) if the flow config fails validation (e.g., invalid
-///   addresses, empty ID/name, invalid FEC parameters).
+///   addresses, empty ID/name, invalid FEC parameters), or its assembly has a
+///   shape the engine would refuse at the flow's start
+///   ([`crate::config::validation::AssemblyRefusal`], whose code the message
+///   names).
 /// - [`ApiError::Conflict`] (409) if a flow with the same ID already exists.
 /// - [`ApiError::Internal`] (500) if persisting the config to disk fails.
 ///
@@ -139,7 +142,7 @@ pub async fn create_flow(
     Json(flow): Json<FlowConfig>,
 ) -> Result<Json<ApiResponse<FlowConfig>>, ApiError> {
     validate_flow(&flow).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    crate::config::validation::validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+    crate::config::validation::validate_written_assembly(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut config = state.config.write().await;
@@ -189,10 +192,15 @@ pub async fn create_flow(
 /// # Errors
 ///
 /// - [`ApiError::BadRequest`] (400) if the new flow config fails validation, or
-///   brings an assembly whose PAT or a PMT would not fit one TS packet
-///   (`pid_bus_psi_too_large`). An assembly the flow already holds is not judged
-///   for that, so a flow held in `config.json` with one past the limit can still
-///   be renamed or disabled: it is refused at its start.
+///   brings an assembly the engine would refuse at the flow's start
+///   ([`crate::config::validation::AssemblyRefusal`]: a PAT or a PMT that
+///   would not fit one TS packet, `pid_bus_psi_too_large`; a Hitless slot with
+///   an essence leg, `pid_bus_hitless_leg_not_pid`; a Switch slot with two legs
+///   on one input, `pid_bus_switch_legs_share_input`; a PCR source only a
+///   Hitless slot's leg reads, `pid_bus_pcr_source_unresolved`). An assembly
+///   the flow already holds is not judged for those, so a flow held in
+///   `config.json` with one can still be renamed or disabled: it is refused at
+///   its start.
 /// - [`ApiError::NotFound`] (404) if no flow with the given `flow_id` exists.
 /// - [`ApiError::Internal`] (500) if persisting the config to disk fails.
 ///
@@ -209,7 +217,7 @@ pub async fn update_flow(
 
     let mut config = state.config.write().await;
     let held = config.flows.iter().find(|f| f.id == flow_id);
-    crate::config::validation::validate_changed_assembly_psi(held, &flow)
+    crate::config::validation::validate_changed_assembly(held, &flow)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     crate::config::validation::validate_flow_hitless_legs(&flow, &config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -445,7 +453,7 @@ async fn swap_flow_assembly(
         &format!("Flow '{flow_id}'"),
     )
     .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
-    crate::config::validation::validate_assembly_psi(Some(&new_assembly), &format!("Flow '{flow_id}'"))
+    crate::config::validation::validate_written_assembly(Some(&new_assembly), &format!("Flow '{flow_id}'"))
         .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
     // A seq-aware Hitless leg must carry an upstream sequence number, which
     // depends on the leg inputs' own config: checked against the node's,
@@ -822,7 +830,10 @@ pub async fn get_config(
 /// # Errors
 ///
 /// - [`ApiError::BadRequest`] (400) if the body is not a config, the new config
-///   fails validation (e.g., duplicate flow IDs, invalid addresses), a tunnel
+///   fails validation (e.g., duplicate flow IDs, invalid addresses), a flow it
+///   adds or changes brings an assembly the engine would refuse at the flow's
+///   start ([`crate::config::validation::AssemblyRefusal`]; a flow the node
+///   holds unchanged is not judged for that), a tunnel
 ///   it adds or changes fails the tunnel route's validation, a bonded input
 ///   or output it adds or changes sets `encryption_key` and has a RIST leg
 ///   (`validate_changed_bond_legs`), or the body names `setup_token`.
@@ -857,7 +868,7 @@ pub async fn replace_config(
     kept.forget_nulled(&body);
     kept.merge_into(&mut new_config);
     validate_config(&new_config).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    crate::config::validation::validate_changed_assemblies_psi(&config, &new_config)
+    crate::config::validation::validate_changed_assemblies(&config, &new_config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     crate::config::validation::validate_changed_output_delays(&config, &new_config)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -1409,10 +1420,15 @@ mod whole_config_tests {
                         "pcr_source": { "input_id": "in-a", "pid": 256 },
                         "programs": [{
                             "program_number": 1, "pmt_pid": 4096,
+                            // The PCR from a slot of its own: a Hitless
+                            // slot carries its merger's output, not its legs.
                             "streams": [{
                                 "out_pid": 256, "stream_type": 27,
                                 "source": { "type": "hitless", "mode": "seq_aware",
                                             "primary": pid("in-a"), "backup": pid("in-b") }
+                            }, {
+                                "out_pid": 257, "stream_type": 15,
+                                "source": { "type": "pid", "input_id": "in-a", "source_pid": 257 }
                             }]
                         }]
                     }
@@ -1969,7 +1985,9 @@ mod whole_config_tests {
 #[cfg(test)]
 mod psi_limit_tests {
     //! An assembly whose PAT or PMT would not fit the one TS packet the
-    //! assembler sends each in, on the REST routes that write one.
+    //! assembler sends each in, or with a shape the engine cannot play
+    //! (`config::validation::AssemblyRefusal`), on the REST routes that write
+    //! one.
     use super::*;
 
     use super::whole_config_tests::state;
@@ -2122,6 +2140,132 @@ mod psi_limit_tests {
                 let config = state.config.read().await;
                 let ok = config.flows.iter().find(|f| f.id == "ok").expect("saved");
                 assert_eq!(ok.assembly, Some(assembly("b", 1, 2)), "nothing saved");
+            }
+        });
+        let outcome = checks.await;
+        let _ = state.flow_manager.destroy_flow("ok").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
+    }
+
+    /// One program whose slots read `sources` (JSON), out PIDs 0x200 up, the
+    /// PCR source on PID 0x100 of `a`.
+    fn unplayable(sources: serde_json::Value) -> FlowAssembly {
+        let streams: Vec<_> = sources
+            .as_array()
+            .expect("slots")
+            .iter()
+            .enumerate()
+            .map(|(i, source)| serde_json::json!({ "source": source, "out_pid": 0x200 + i, "stream_type": 27 }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "kind": "spts",
+            "pcr_source": { "input_id": "a", "pid": 0x100 },
+            "programs": [{ "program_number": 1, "pmt_pid": 0x1000, "streams": streams }]
+        }))
+        .expect("assembly fixture")
+    }
+
+    /// The REST routes that write an assembly refuse a Hitless slot with an
+    /// essence leg, a Switch slot with two legs on one input and a PCR source
+    /// only a Hitless slot's leg reads, with 400 naming the engine's code,
+    /// nothing saved, started or swapped; they saved them, and the engine
+    /// refused the flow at its start (or played both legs at once). A held
+    /// flow left as it was is taken, as the load takes it.
+    #[tokio::test]
+    async fn the_routes_refuse_an_assembly_the_engine_cannot_play() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _events) = state(dir.path());
+        let pid = |input: &str, pid: u16| serde_json::json!({ "type": "pid", "input_id": input, "source_pid": pid });
+        let shared = unplayable(serde_json::json!([{
+            "type": "switch", "initial_input_id": "a", "legs": [pid("a", 0x100), pid("a", 0x101)]
+        }]));
+        let essence_leg = unplayable(serde_json::json!([{
+            "type": "hitless", "primary": pid("a", 0x100),
+            "backup": { "type": "essence", "input_id": "b", "kind": "video" }
+        }]));
+        let pcr_on_a_leg = unplayable(serde_json::json!([
+            { "type": "hitless", "primary": pid("a", 0x100), "backup": pid("b", 0x100) },
+            pid("b", 0x101)
+        ]));
+        {
+            let mut config = state.config.write().await;
+            config.inputs = serde_json::from_value(serde_json::json!([
+                { "id": "a", "name": "a", "type": "udp", "bind_addr": "127.0.0.1:29926" },
+                { "id": "b", "name": "b", "type": "udp", "bind_addr": "127.0.0.1:29927" }
+            ]))
+            .expect("inputs fixture");
+            // Held from before the refusal, as a `config.json` loaded at boot.
+            config.flows = vec![flow("held", false, "a", shared.clone())];
+        }
+        let names = |message: String, code: &str| {
+            assert!(message.ends_with(&format!("({code})")), "{message}");
+        };
+
+        let created =
+            create_flow(RequireAdmin, State(state.clone()), Json(flow("new", false, "a", essence_leg.clone()))).await;
+        names(refusal(created), "pid_bus_hitless_leg_not_pid");
+        let updated = update_flow(
+            RequireAdmin,
+            State(state.clone()),
+            Path("held".to_string()),
+            Json(flow("held", false, "a", pcr_on_a_leg.clone())),
+        )
+        .await;
+        names(refusal(updated), "pid_bus_pcr_source_unresolved");
+        let current = state.config.read().await.clone();
+        let whole = |change: &dyn Fn(&mut AppConfig)| {
+            let mut config = current.clone();
+            config.device_name = Some("renamed".into());
+            change(&mut config);
+            serde_json::to_value(config).expect("serialise")
+        };
+        let refused = replace_config(
+            RequireAdmin,
+            State(state.clone()),
+            Json(whole(&|c| c.flows.push(flow("new", false, "b", pcr_on_a_leg.clone())))),
+        )
+        .await;
+        names(refusal(refused), "pid_bus_pcr_source_unresolved");
+        assert!(!state.config_path.exists(), "nothing written");
+
+        let replaced = replace_config(RequireAdmin, State(state.clone()), Json(whole(&|_| {}))).await;
+        assert!(replaced.is_ok(), "a held flow left as it was is taken: {}", refusal(replaced));
+        let mut renamed = flow("held", false, "a", shared.clone());
+        renamed.name = "Held, renamed".into();
+        let updated =
+            update_flow(RequireAdmin, State(state.clone()), Path("held".to_string()), Json(renamed)).await;
+        assert!(updated.is_ok(), "an edit leaving the held assembly alone: {}", refusal(updated));
+        let config = state.config.read().await.clone();
+        assert_eq!(config.flows.len(), 1);
+        assert_eq!((config.flows[0].name.as_str(), config.flows[0].assembly.as_ref()), ("Held, renamed", Some(&shared)));
+
+        // A running flow's plan swap.
+        let mut playable = unplayable(serde_json::json!([pid("b", 0x100)]));
+        playable.pcr_source = Some(crate::config::models::PcrSource { input_id: "b".into(), pid: 0x100 });
+        let created =
+            create_flow(RequireAdmin, State(state.clone()), Json(flow("ok", true, "b", playable.clone()))).await;
+        assert!(created.is_ok(), "a playable assembly is taken");
+        assert!(state.flow_manager.get_runtime("ok").is_some(), "and starts");
+        let checks = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let mut shared_b = shared.clone();
+                shared_b.programs[0].streams[0].source = serde_json::from_value(serde_json::json!({
+                    "type": "switch", "initial_input_id": "b", "legs": [pid("b", 0x100), pid("b", 0x101)]
+                }))
+                .expect("slot fixture");
+                shared_b.pcr_source = playable.pcr_source.clone();
+                let swapped =
+                    update_flow_assembly(RequireAdmin, State(state.clone()), Path("ok".to_string()), Json(shared_b))
+                        .await;
+                names(refusal(swapped), "pid_bus_switch_legs_share_input");
+                let runtime = state.flow_manager.get_runtime("ok").expect("still running");
+                assert!(runtime.begin_assembly_swap().await.runs(&playable).await);
+                let config = state.config.read().await;
+                let ok = config.flows.iter().find(|f| f.id == "ok").expect("saved");
+                assert_eq!(ok.assembly, Some(playable), "nothing saved");
             }
         });
         let outcome = checks.await;

@@ -3646,57 +3646,203 @@ pub(crate) fn validate_assembly_for_hotswap(
     validate_flow_assembly(assembly, &[], context)
 }
 
-/// Refuse an assembly whose PAT or PMT would not fit the one TS packet the
-/// assembler sends each in: more than
-/// [`MAX_ASSEMBLED_PROGRAMS`](crate::engine::ts_assembler::MAX_ASSEMBLED_PROGRAMS)
-/// programs, or a program of more than
-/// [`MAX_STREAMS_PER_PROGRAM`](crate::engine::ts_assembler::MAX_STREAMS_PER_PROGRAM)
-/// streams ([`PsiTooLarge`](crate::engine::ts_assembler::PsiTooLarge)), with
-/// `context` ahead of it; its text names `pid_bus_psi_too_large`, which the
-/// WS routes carry on `command_ack.error_code`.
+/// What a route that writes an assembly refuses of it beyond the schema config
+/// load holds it to ([`validate_flow_assembly`]): a shape the engine refuses at
+/// the flow's start or plan swap, with a Critical event and the flow off air.
+/// `code` is the engine's `error_code` for it, which the WS routes carry on
+/// `command_ack.error_code`, and `message` ends with it in brackets, so a REST
+/// 400 names it too. The bilbycast-manager's `device_edge::validation`
+/// (`assembly_refusal`) refuses the same shapes, in the same order, word for
+/// word; both repos' tests pin the text.
+///
+/// Judged in this order, the first found answering:
+///
+/// - A PAT or PMT that would not fit the one TS packet the assembler sends
+///   each in ([`PsiTooLarge`](crate::engine::ts_assembler::PsiTooLarge),
+///   `pid_bus_psi_too_large`).
+/// - Then each program in turn, its slots in order:
+///   - a Hitless slot with an essence leg, primary then backup
+///     (`pid_bus_hitless_leg_not_pid`): `build_assembly_plan` takes only a
+///     PID leg;
+///   - a Switch slot with two or more legs on one input
+///     (`pid_bus_switch_legs_share_input`): the assembler plays every leg of
+///     a Switch slot on the input the slot is on, so they would go out on the
+///     slot's `out_pid` together;
+///
+///   and after its slots, the program's PCR source, its own or the
+///   assembly's, naming an input that no slot of the program reads but as a
+///   leg of a Hitless slot (`pid_bus_pcr_source_unresolved`): a Hitless slot
+///   carries its merger's output, so at start the PCR source resolves to no
+///   slot.
+///
+/// A passthrough assembly has no programs, so nothing to refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssemblyRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for AssemblyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AssemblyRefusal {}
+
+impl AssemblyRefusal {
+    /// `pid_bus_hitless_leg_not_pid`, the engine's code for a Hitless slot
+    /// whose leg is not a PID.
+    pub const HITLESS_LEG_NOT_PID: &'static str = "pid_bus_hitless_leg_not_pid";
+    /// `pid_bus_switch_legs_share_input`: a Switch slot with two or more legs
+    /// on one input.
+    pub const SWITCH_LEGS_SHARE_INPUT: &'static str = "pid_bus_switch_legs_share_input";
+    /// `pid_bus_pcr_source_unresolved`, the engine's code for a PCR source
+    /// that resolves to no slot of its program.
+    pub const PCR_SOURCE_UNRESOLVED: &'static str = "pid_bus_pcr_source_unresolved";
+
+    /// The first of the shapes above `assembly` has, if any.
+    pub(crate) fn of(assembly: &crate::config::models::FlowAssembly) -> Option<Self> {
+        use crate::config::models::SlotSource;
+        if let Some(too_large) = crate::engine::ts_assembler::PsiTooLarge::of(assembly) {
+            let code = crate::engine::ts_assembler::PsiTooLarge::CODE;
+            return Some(Self { code, message: too_large.to_string() });
+        }
+        // The input a Hitless leg names, which validation holds to a PID or
+        // an essence leg.
+        fn leg_input(leg: &SlotSource) -> Option<&str> {
+            match leg {
+                SlotSource::Pid { input_id, .. } | SlotSource::Essence { input_id, .. } => Some(input_id),
+                SlotSource::Hitless { .. } | SlotSource::Switch { .. } => None,
+            }
+        }
+        for program in &assembly.programs {
+            let number = program.program_number;
+            for stream in &program.streams {
+                let slot = stream.out_pid;
+                match &stream.source {
+                    SlotSource::Hitless { primary, backup, .. } => {
+                        for (leg, source) in [("primary", primary), ("backup", backup)] {
+                            if matches!(**source, SlotSource::Essence { .. }) {
+                                return Some(Self {
+                                    code: Self::HITLESS_LEG_NOT_PID,
+                                    message: format!(
+                                        "program {number} slot 0x{slot:04X}: the Hitless slot's {leg} leg \
+                                         is an essence leg, and a Hitless leg must name its PID ({})",
+                                        Self::HITLESS_LEG_NOT_PID
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    SlotSource::Switch { legs, .. } => {
+                        let shared = legs.iter().enumerate().find_map(|(i, leg)| {
+                            let input = leg.input_id();
+                            let first = !legs[..i].iter().any(|earlier| earlier.input_id() == input);
+                            let count = legs.iter().filter(|other| other.input_id() == input).count();
+                            (first && count > 1).then_some((input, count))
+                        });
+                        if let Some((input, count)) = shared {
+                            return Some(Self {
+                                code: Self::SWITCH_LEGS_SHARE_INPUT,
+                                message: format!(
+                                    "program {number} slot 0x{slot:04X} has {count} Switch legs on input \
+                                     '{input}'; a Switch slot plays every leg it has on the input it is on, \
+                                     so it may have only one leg an input ({})",
+                                    Self::SWITCH_LEGS_SHARE_INPUT
+                                ),
+                            });
+                        }
+                    }
+                    SlotSource::Pid { .. } | SlotSource::Essence { .. } => {}
+                }
+            }
+            let Some(pcr) = program.pcr_source.as_ref().or(assembly.pcr_source.as_ref()) else {
+                continue;
+            };
+            let input = pcr.input_id.as_str();
+            let read_outside_hitless = program.streams.iter().any(|stream| match &stream.source {
+                SlotSource::Pid { input_id, .. } | SlotSource::Essence { input_id, .. } => input_id == input,
+                SlotSource::Switch { legs, .. } => legs.iter().any(|leg| leg.input_id() == input),
+                SlotSource::Hitless { .. } => false,
+            });
+            if read_outside_hitless {
+                continue;
+            }
+            let hitless = program.streams.iter().find(|stream| match &stream.source {
+                SlotSource::Hitless { primary, backup, .. } => {
+                    [primary, backup].iter().any(|leg| leg_input(leg) == Some(input))
+                }
+                _ => false,
+            });
+            if let Some(stream) = hitless {
+                return Some(Self {
+                    code: Self::PCR_SOURCE_UNRESOLVED,
+                    message: format!(
+                        "program {number}: pcr_source input '{input}' is read only as a leg of the \
+                         Hitless slot 0x{:04X}, which carries its merger's output rather than its legs, \
+                         so the PCR source resolves to no slot of the program ({})",
+                        stream.out_pid,
+                        Self::PCR_SOURCE_UNRESOLVED
+                    ),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Refuse an [`AssemblyRefusal`] shape in `assembly`, with `context` ahead of
+/// its message.
 ///
 /// Called by every route that creates a flow or swaps its assembly —
 /// `POST /api/v1/flows`, `PUT /api/v1/flows/{id}/assembly` and the WS
 /// `create_flow` and `update_flow_assembly` — and, through
-/// [`validate_changed_assembly_psi`], by the ones that edit a flow or a whole
+/// [`validate_changed_assembly`], by the ones that edit a flow or a whole
 /// config. Not by [`validate_flow_assembly`], which config load runs too: a
-/// `config.json` that already holds one (no release before this limit refused
-/// it) must still boot the node, so such a flow is refused at its own start
-/// instead (`build_assembly_plan`), with a Critical event, and every other
-/// flow starts.
-pub(crate) fn validate_assembly_psi(
+/// `config.json` that already holds one (earlier releases took each of them)
+/// must still boot the node, so such a flow is refused at its own start
+/// instead (`build_assembly_plan` and the PCR-source fix-up after it), with a
+/// Critical event, and every other flow starts.
+pub(crate) fn validate_written_assembly(
     assembly: Option<&crate::config::models::FlowAssembly>,
     context: &str,
-) -> Result<()> {
-    match assembly.and_then(crate::engine::ts_assembler::PsiTooLarge::of) {
-        Some(too_large) => bail!("{context}: {too_large}"),
+) -> std::result::Result<(), AssemblyRefusal> {
+    match assembly.and_then(AssemblyRefusal::of) {
+        Some(refusal) => Err(AssemblyRefusal { message: format!("{context}: {}", refusal.message), ..refusal }),
         None => Ok(()),
     }
 }
 
-/// [`validate_assembly_psi`] for `flow` as an edit saves it over `held`, the
-/// flow of its id the node holds (`PUT /api/v1/flows/{id}`, WS
+/// [`validate_written_assembly`] for `flow` as an edit saves it over `held`,
+/// the flow of its id the node holds (`PUT /api/v1/flows/{id}`, WS
 /// `update_flow`): judged only where the edit adds or changes the assembly. A
-/// flow held with one past the limit is left to be refused at its start, as at
+/// flow held with a refused shape is left to be refused at its start, as at
 /// load, so it can still be renamed or disabled without being fixed first,
 /// which an edit of its other fields refused while every whole-config push
 /// took it.
-pub(crate) fn validate_changed_assembly_psi(held: Option<&FlowConfig>, flow: &FlowConfig) -> Result<()> {
+pub(crate) fn validate_changed_assembly(
+    held: Option<&FlowConfig>,
+    flow: &FlowConfig,
+) -> std::result::Result<(), AssemblyRefusal> {
     if held.is_some_and(|held| held.assembly == flow.assembly) {
         return Ok(());
     }
-    validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+    validate_written_assembly(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
 }
 
-/// [`validate_changed_assembly_psi`] for a whole config (`PUT /api/v1/config`,
-/// WS `update_config`), over each of its flows against the flow of that id
-/// `old` holds. A flow `old` already holds unchanged is left to be refused at
-/// its start, as at load: the manager may be replaying the config it cached
-/// before this limit, and refusing that would refuse every unrelated
-/// whole-config push until the flow is edited.
-pub(crate) fn validate_changed_assemblies_psi(old: &AppConfig, new: &AppConfig) -> Result<()> {
+/// [`validate_changed_assembly`] for a whole config (`PUT /api/v1/config`, WS
+/// `update_config`), over each of its flows against the flow of that id `old`
+/// holds. A flow `old` already holds unchanged is left to be refused at its
+/// start, as at load: the manager may be replaying the config it cached before
+/// these refusals, and refusing that would refuse every unrelated whole-config
+/// push until the flow is edited.
+pub(crate) fn validate_changed_assemblies(
+    old: &AppConfig,
+    new: &AppConfig,
+) -> std::result::Result<(), AssemblyRefusal> {
     for flow in &new.flows {
-        validate_changed_assembly_psi(old.flows.iter().find(|f| f.id == flow.id), flow)?;
+        validate_changed_assembly(old.flows.iter().find(|f| f.id == flow.id), flow)?;
     }
     Ok(())
 }
@@ -3975,7 +4121,10 @@ fn validate_flow_assembly(
 
         // Per-program pcr_source cross-check. Effective PCR =
         // program-level override or flow-level fallback. For SPTS or
-        // Passthrough without a configured PCR this is a no-op.
+        // Passthrough without a configured PCR this is a no-op. One found
+        // only on a Hitless slot's leg is taken here, as every release took
+        // it, and refused by the routes that write an assembly
+        // (`AssemblyRefusal`): the engine resolves it to no slot.
         let effective_pcr = prog.pcr_source.as_ref().or(assembly.pcr_source.as_ref());
         if let Some(pcr) = effective_pcr {
             // `pcr` may have been validated shape-wise already (flow-
@@ -11258,14 +11407,14 @@ pub(crate) mod tests {
     fn an_assembly_past_one_psi_packet_is_refused_by_the_routes_not_at_load() {
         for (programs, streams) in [(42, 1), (1, 33), (2, 33)] {
             let a = wide_assembly(programs, streams);
-            validate_assembly_psi(Some(&a), "Flow 'f'").expect("fits");
+            validate_written_assembly(Some(&a), "Flow 'f'").expect("fits");
         }
-        validate_assembly_psi(None, "Flow 'f'").expect("no assembly");
+        validate_written_assembly(None, "Flow 'f'").expect("no assembly");
         for (programs, streams, what) in
             [(43, 1, "the assembly has 43 programs"), (2, 34, "program 1 has 34 streams")]
         {
             let a = wide_assembly(programs, streams);
-            let err = validate_assembly_psi(Some(&a), "Flow 'f'").expect_err("refused").to_string();
+            let err = validate_written_assembly(Some(&a), "Flow 'f'").expect_err("refused").to_string();
             assert!(err.starts_with("Flow 'f': "), "{err}");
             assert!(err.contains(what) && err.contains("(pid_bus_psi_too_large)"), "{err}");
             validate_flow_assembly(&a, &["in-a".into()], "test").expect("load takes it");
@@ -11288,31 +11437,208 @@ pub(crate) mod tests {
         };
         let old = AppConfig { flows: vec![flow("held", wide_assembly(1, 34))], ..Default::default() };
         let mut new = old.clone();
-        validate_changed_assemblies_psi(&old, &new).expect("held unchanged");
+        validate_changed_assemblies(&old, &new).expect("held unchanged");
         new.flows.push(flow("ok", wide_assembly(1, 33)));
-        validate_changed_assemblies_psi(&old, &new).expect("a new one that fits");
+        validate_changed_assemblies(&old, &new).expect("a new one that fits");
         new.flows.push(flow("wide", wide_assembly(43, 1)));
-        let err = validate_changed_assemblies_psi(&old, &new).expect_err("a new one past it");
+        let err = validate_changed_assemblies(&old, &new).expect_err("a new one past it");
         assert!(err.to_string().starts_with("Flow 'wide': the assembly has 43 programs"), "{err}");
         new.flows.pop();
         new.flows[0].assembly = Some(wide_assembly(1, 35));
-        let err = validate_changed_assemblies_psi(&old, &new).expect_err("a changed one past it");
+        let err = validate_changed_assemblies(&old, &new).expect_err("a changed one past it");
         assert!(err.to_string().contains("program 1 has 35 streams"), "{err}");
         new.flows[0].assembly = Some(wide_assembly(1, 33));
-        validate_changed_assemblies_psi(&old, &new).expect("brought within it");
+        validate_changed_assemblies(&old, &new).expect("brought within it");
 
         // One flow's edit, against the flow of its id the node holds.
         let held = &old.flows[0];
         let mut edited = held.clone();
         edited.name = "renamed".into();
         edited.enabled = false;
-        validate_changed_assembly_psi(Some(held), &edited).expect("its assembly left alone");
-        validate_changed_assembly_psi(None, &edited).expect_err("a flow the node does not hold");
+        validate_changed_assembly(Some(held), &edited).expect("its assembly left alone");
+        validate_changed_assembly(None, &edited).expect_err("a flow the node does not hold");
         edited.assembly = Some(wide_assembly(1, 35));
-        let err = validate_changed_assembly_psi(Some(held), &edited).expect_err("its assembly changed");
+        let err = validate_changed_assembly(Some(held), &edited).expect_err("its assembly changed");
         assert!(err.to_string().starts_with("Flow 'held': program 1 has 35 streams"), "{err}");
         edited.assembly = None;
-        validate_changed_assembly_psi(Some(held), &edited).expect("its assembly taken off");
+        validate_changed_assembly(Some(held), &edited).expect("its assembly taken off");
+    }
+
+    /// One program on PMT PID 0x1000 whose slots read `sources` (JSON), out
+    /// PIDs 0x200 up, the assembly's PCR source on PID 0x100 of `pcr_input`.
+    fn assembly_of(pcr_input: &str, sources: &[serde_json::Value]) -> FlowAssembly {
+        let streams: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| serde_json::json!({ "source": source, "out_pid": 0x200 + i, "stream_type": 0x1B }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "kind": "spts",
+            "pcr_source": { "input_id": pcr_input, "pid": 0x100 },
+            "programs": [{ "program_number": 1, "pmt_pid": 0x1000, "streams": streams }]
+        }))
+        .expect("assembly fixture")
+    }
+
+    fn pid_slot(input: &str, pid: u16) -> serde_json::Value {
+        serde_json::json!({ "type": "pid", "input_id": input, "source_pid": pid })
+    }
+
+    fn essence_slot(input: &str) -> serde_json::Value {
+        serde_json::json!({ "type": "essence", "input_id": input, "kind": "video" })
+    }
+
+    fn hitless_slot(primary: serde_json::Value, backup: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "type": "hitless", "primary": primary, "backup": backup })
+    }
+
+    /// A Switch slot over `legs`, starting on the first one's input.
+    fn switch_slot(legs: &[serde_json::Value]) -> serde_json::Value {
+        serde_json::json!({ "type": "switch", "initial_input_id": legs[0]["input_id"], "legs": legs })
+    }
+
+    /// A Hitless slot with an essence leg, a Switch slot with two legs on one
+    /// input and a PCR source only a Hitless slot's leg reads are refused by
+    /// the routes, with the engine's own code — word for word what
+    /// bilbycast-manager's `device_edge::validation` answers, whose tests pin
+    /// the same strings — and taken at load, as every release took them. The
+    /// engine refuses the first and third at the flow's start with a
+    /// Critical, and plays both legs of the second on the slot's PID at once.
+    #[test]
+    fn the_routes_refuse_what_the_engine_cannot_play_with_its_code_not_at_load() {
+        let inputs: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let cases = [
+            (
+                assembly_of("a", &[hitless_slot(pid_slot("a", 0x100), essence_slot("b"))]),
+                "pid_bus_hitless_leg_not_pid",
+                "program 1 slot 0x0200: the Hitless slot's backup leg is an essence leg, and a \
+                 Hitless leg must name its PID (pid_bus_hitless_leg_not_pid)",
+            ),
+            (
+                assembly_of("a", &[hitless_slot(essence_slot("a"), pid_slot("b", 0x100))]),
+                "pid_bus_hitless_leg_not_pid",
+                "program 1 slot 0x0200: the Hitless slot's primary leg is an essence leg, and a \
+                 Hitless leg must name its PID (pid_bus_hitless_leg_not_pid)",
+            ),
+            (
+                assembly_of(
+                    "a",
+                    &[switch_slot(&[pid_slot("a", 0x100), pid_slot("b", 0x100), pid_slot("a", 0x101)])],
+                ),
+                "pid_bus_switch_legs_share_input",
+                "program 1 slot 0x0200 has 2 Switch legs on input 'a'; a Switch slot plays every \
+                 leg it has on the input it is on, so it may have only one leg an input \
+                 (pid_bus_switch_legs_share_input)",
+            ),
+            (
+                assembly_of(
+                    "a",
+                    &[
+                        pid_slot("a", 0x100),
+                        switch_slot(&[pid_slot("a", 0x101), pid_slot("b", 0x101), essence_slot("b"), pid_slot("b", 0x102)]),
+                    ],
+                ),
+                "pid_bus_switch_legs_share_input",
+                "program 1 slot 0x0201 has 3 Switch legs on input 'b'; a Switch slot plays every \
+                 leg it has on the input it is on, so it may have only one leg an input \
+                 (pid_bus_switch_legs_share_input)",
+            ),
+            (
+                assembly_of("a", &[hitless_slot(pid_slot("a", 0x100), pid_slot("b", 0x100)), pid_slot("c", 0x101)]),
+                "pid_bus_pcr_source_unresolved",
+                "program 1: pcr_source input 'a' is read only as a leg of the Hitless slot 0x0200, \
+                 which carries its merger's output rather than its legs, so the PCR source resolves \
+                 to no slot of the program (pid_bus_pcr_source_unresolved)",
+            ),
+            (
+                assembly_of("b", &[pid_slot("c", 0x101), hitless_slot(pid_slot("a", 0x100), pid_slot("b", 0x100))]),
+                "pid_bus_pcr_source_unresolved",
+                "program 1: pcr_source input 'b' is read only as a leg of the Hitless slot 0x0201, \
+                 which carries its merger's output rather than its legs, so the PCR source resolves \
+                 to no slot of the program (pid_bus_pcr_source_unresolved)",
+            ),
+        ];
+        for (assembly, code, message) in cases {
+            validate_flow_assembly(&assembly, &inputs, "test").expect("load takes it");
+            validate_assembly_for_hotswap(&assembly, "test").expect("its schema");
+            assert_eq!(
+                AssemblyRefusal::of(&assembly),
+                Some(AssemblyRefusal { code, message: message.to_string() })
+            );
+            let err = validate_written_assembly(Some(&assembly), "Flow 'f'").expect_err("refused");
+            assert_eq!(err.code, code);
+            assert_eq!(err.to_string(), format!("Flow 'f': {message}"));
+        }
+    }
+
+    /// What the engine plays is not refused: a PCR source a Hitless slot's
+    /// leg names that another slot of the program reads as well (the engine
+    /// takes its PCR from that slot), a program's own PCR source past an
+    /// assembly's that names a Hitless leg, Hitless legs that name PIDs and a
+    /// Switch slot with one leg an input.
+    #[test]
+    fn what_the_engine_plays_is_not_refused() {
+        let hitless = || hitless_slot(pid_slot("a", 0x100), pid_slot("b", 0x100));
+        for assembly in [
+            assembly_of("a", &[hitless(), pid_slot("a", 0x101)]),
+            assembly_of("a", &[hitless(), essence_slot("a")]),
+            assembly_of("a", &[hitless(), switch_slot(&[pid_slot("c", 0x101), essence_slot("a")])]),
+            assembly_of("c", &[hitless(), switch_slot(&[pid_slot("c", 0x100), essence_slot("a")])]),
+        ] {
+            assert_eq!(AssemblyRefusal::of(&assembly), None, "{assembly:?}");
+        }
+        let mut own_pcr = assembly_of("a", &[hitless(), pid_slot("c", 0x101)]);
+        own_pcr.programs[0].pcr_source = Some(PcrSource { input_id: "c".into(), pid: 0x101 });
+        assert_eq!(AssemblyRefusal::of(&own_pcr), None);
+        own_pcr.programs[0].pcr_source = None;
+        assert_eq!(
+            AssemblyRefusal::of(&own_pcr).map(|r| r.code),
+            Some("pid_bus_pcr_source_unresolved"),
+            "the assembly's PCR source is the program's fallback"
+        );
+        // The size of the tables is judged first.
+        let mut wide = wide_assembly(43, 1);
+        wide.programs[0].streams[0].source = serde_json::from_value(hitless_slot(essence_slot("a"), pid_slot("b", 1)))
+            .expect("slot fixture");
+        assert_eq!(AssemblyRefusal::of(&wide).map(|r| r.code), Some("pid_bus_psi_too_large"));
+    }
+
+    /// A whole config, or an edit of one flow, is refused such a shape where
+    /// it adds or changes the assembly, and takes one the node holds
+    /// unchanged, as the load does.
+    #[test]
+    fn a_whole_config_is_refused_only_the_unplayable_assembly_it_brings() {
+        let flow = |id: &str, assembly: FlowAssembly| -> FlowConfig {
+            let mut flow: FlowConfig = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "input_ids": ["a", "b"], "output_ids": []
+            }))
+            .expect("flow fixture");
+            flow.assembly = Some(assembly);
+            flow
+        };
+        let shared = assembly_of("a", &[switch_slot(&[pid_slot("a", 0x100), pid_slot("a", 0x101)])]);
+        let old = AppConfig { flows: vec![flow("held", shared.clone())], ..Default::default() };
+        let mut new = old.clone();
+        new.device_name = Some("renamed".into());
+        validate_changed_assemblies(&old, &new).expect("held unchanged");
+        new.flows.push(flow("new", assembly_of("a", &[hitless_slot(pid_slot("a", 0x100), essence_slot("b"))])));
+        let err = validate_changed_assemblies(&old, &new).expect_err("a new one");
+        assert_eq!(err.code, "pid_bus_hitless_leg_not_pid");
+        assert!(err.to_string().starts_with("Flow 'new': program 1 slot 0x0200"), "{err}");
+        new.flows.pop();
+        new.flows[0].assembly =
+            Some(assembly_of("a", &[switch_slot(&[pid_slot("a", 0x100), pid_slot("a", 0x102)])]));
+        let err = validate_changed_assemblies(&old, &new).expect_err("a changed one");
+        assert_eq!(err.code, "pid_bus_switch_legs_share_input");
+
+        let held = &old.flows[0];
+        let mut edited = held.clone();
+        edited.name = "renamed".into();
+        validate_changed_assembly(Some(held), &edited).expect("its assembly left alone");
+        let err = validate_changed_assembly(None, &edited).expect_err("a flow the node does not hold");
+        assert_eq!(err.code, "pid_bus_switch_legs_share_input");
+        edited.assembly = Some(assembly_of("a", &[switch_slot(&[pid_slot("a", 0x100), pid_slot("b", 0x100)])]));
+        validate_changed_assembly(Some(held), &edited).expect("changed to one it can play");
     }
 
     #[test]

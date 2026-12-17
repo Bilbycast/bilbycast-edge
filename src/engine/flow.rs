@@ -5660,13 +5660,18 @@ fn es_kind_from_config(k: EssenceKind) -> EsKind {
 ///   `SlotSource::Essence` (resolved against the input's PSI catalogue —
 ///   `pid_bus_essence_{kind_not_implemented,no_catalogue,no_match}`), or
 ///   `SlotSource::Hitless` (pre-bus merger spawned in
-///   `FlowRuntime::start`; each leg must itself be `Pid` or `Essence` —
+///   `FlowRuntime::start`; each leg must itself be `Pid` —
 ///   `pid_bus_hitless_leg_not_pid`).
 /// - `pcr_source` existence is validated here; the match against a
 ///   concrete slot is deferred until after essence resolution and
 ///   surfaced as `pid_bus_pcr_source_unresolved` if it still doesn't
-///   hit. MPTS programs without an effective PCR produce
-///   `pid_bus_mpts_pcr_source_required`.
+///   hit — as for a PCR source that only a Hitless slot's leg reads, since
+///   that slot reads its merger's output. MPTS programs without an
+///   effective PCR produce `pid_bus_mpts_pcr_source_required`.
+/// - The routes that write an assembly refuse a Hitless slot with an essence
+///   leg and such a PCR source first
+///   ([`crate::config::validation::AssemblyRefusal`]); this is where a
+///   `config.json` that holds one is refused, at that flow's start.
 /// - A PAT or PMT that would not fit the one TS packet the assembler sends
 ///   it in — more than 42 programs, or a program of more than 33 streams —
 ///   is `pid_bus_psi_too_large`

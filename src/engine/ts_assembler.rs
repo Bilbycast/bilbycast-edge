@@ -3407,7 +3407,7 @@ pub const MAX_STREAMS_PER_PROGRAM: usize = (ONE_PACKET_SECTION_LENGTH - 9 - 4) /
 /// What of an assembly would not fit the one TS packet the assembler sends
 /// its PAT and each PMT in. Refused with [`PsiTooLarge::CODE`] by every route
 /// that creates or edits a flow or its assembly
-/// ([`crate::config::validation::validate_assembly_psi`]), and at the start
+/// ([`crate::config::validation::AssemblyRefusal`]), and at the start
 /// or swap of a plan (`build_assembly_plan` in [`crate::engine::flow`]) — not
 /// at config load, so a `config.json` that holds such a flow still boots, and
 /// only that flow is refused. The PAT and PMT builders refuse it too, rather

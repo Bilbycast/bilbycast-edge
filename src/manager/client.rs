@@ -30,7 +30,6 @@ use crate::config::validation::{
 };
 use crate::engine::manager::FlowManager;
 use crate::engine::resource_monitor::SystemResourceState;
-use crate::engine::ts_assembler::PsiTooLarge;
 use crate::tunnel::TunnelConfig;
 use crate::tunnel::manager::TunnelManager;
 
@@ -2721,8 +2720,8 @@ async fn execute_command(
             let flow: FlowConfig = serde_json::from_value(action["flow"].clone())
                 .map_err(|e| format!("Invalid flow config: {e}"))?;
             validate_flow(&flow).map_err(|e| CommandError::from_validation("Invalid flow config", e))?;
-            crate::config::validation::validate_assembly_psi(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
-                .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), PsiTooLarge::CODE))?;
+            crate::config::validation::validate_written_assembly(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+                .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), e.code))?;
             // Check for duplicate flow ID
             {
                 let cfg = app_config.read().await;
@@ -2798,12 +2797,12 @@ async fn execute_command(
             {
                 let cfg = app_config.read().await;
                 // Judged as the flow it replaces: an assembly that flow holds
-                // unchanged is not judged for the size of its PAT and PMTs,
-                // and the inputs it keeps are held by it.
+                // unchanged is not judged for what only the write routes
+                // refuse of one, and the inputs it keeps are held by it.
                 let replacing = FlowConfig { id: flow_id.to_string(), ..new_flow.clone() };
                 let held = cfg.flows.iter().find(|f| f.id == flow_id);
-                crate::config::validation::validate_changed_assembly_psi(held, &replacing)
-                    .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), PsiTooLarge::CODE))?;
+                crate::config::validation::validate_changed_assembly(held, &replacing)
+                    .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), e.code))?;
                 crate::config::validation::validate_flow_hitless_legs(&new_flow, &cfg).map_err(|e| {
                     CommandError::with_code(
                         format!("Invalid flow config: {e}"),
@@ -3117,8 +3116,8 @@ async fn execute_command(
                 &format!("Flow '{flow_id}'"),
             )
             .map_err(|e| CommandError::from_validation("Invalid assembly", e))?;
-            crate::config::validation::validate_assembly_psi(Some(&new_assembly), &format!("Flow '{flow_id}'"))
-                .map_err(|e| CommandError::with_code(format!("Invalid assembly: {e}"), PsiTooLarge::CODE))?;
+            crate::config::validation::validate_written_assembly(Some(&new_assembly), &format!("Flow '{flow_id}'"))
+                .map_err(|e| CommandError::with_code(format!("Invalid assembly: {e}"), e.code))?;
             // A seq-aware Hitless leg must carry an upstream sequence number,
             // which depends on the leg inputs' own config: checked against
             // the node's, which also says how long each leg holds a packet,
@@ -4176,8 +4175,8 @@ async fn execute_command(
             // refuse is kept and reported.
             let rtsp_repairs = crate::config::validation::repair_rtsp_inputs(&mut new_config);
             validate_config(&new_config).map_err(|e| CommandError::from_validation("Invalid config", e))?;
-            crate::config::validation::validate_changed_assemblies_psi(&old_config, &new_config)
-                .map_err(|e| CommandError::with_code(format!("Invalid config: {e}"), PsiTooLarge::CODE))?;
+            crate::config::validation::validate_changed_assemblies(&old_config, &new_config)
+                .map_err(|e| CommandError::with_code(format!("Invalid config: {e}"), e.code))?;
             crate::config::validation::validate_changed_output_delays(&old_config, &new_config)
                 .map_err(|e| CommandError::from_validation("Invalid config", e))?;
             crate::config::validation::validate_changed_bond_legs(&old_config, &new_config)
@@ -9144,11 +9143,16 @@ mod update_config_hitless_repair_tests {
                     "pcr_source": { "input_id": "in-a", "pid": 256 },
                     "programs": [{
                         "program_number": 1, "pmt_pid": 4096,
+                        // The PCR from a slot of its own: a Hitless slot
+                        // carries its merger's output, not its legs.
                         "streams": [{
                             "out_pid": 256, "stream_type": 27,
                             "source": { "type": "hitless", "mode": "seq_aware",
                                         "primary": pid("in-a"), "backup": pid("in-b"),
                                         "path_differential_ms": 50 }
+                        }, {
+                            "out_pid": 257, "stream_type": 15,
+                            "source": { "type": "pid", "input_id": "in-a", "source_pid": 257 }
                         }]
                     }]
                 }
@@ -12432,7 +12436,9 @@ mod manager_link_tests {
 #[cfg(test)]
 mod psi_limit_tests {
     //! An assembly whose PAT or PMT would not fit the one TS packet the
-    //! assembler sends each in, on the manager's commands that write one.
+    //! assembler sends each in, or with a shape the engine cannot play
+    //! (`config::validation::AssemblyRefusal`), on the manager's commands
+    //! that write one.
     use super::*;
     use crate::stats::collector::StatsCollector;
 
@@ -12564,6 +12570,140 @@ mod psi_limit_tests {
         assert_eq!(config.flows[0].name, "Held, renamed");
         assert_eq!(config.flows[0].assembly, Some(assembly("a", 1, 34)), "the held flow as it was");
         assert!(fm.get_runtime("new").is_none() && fm.get_runtime("held").is_none());
+    }
+
+    /// One program whose slots read `sources` (JSON), out PIDs 0x200 up, the
+    /// PCR source on PID 0x100 of `a`.
+    fn unplayable(sources: serde_json::Value) -> FlowAssembly {
+        let streams: Vec<_> = sources
+            .as_array()
+            .expect("slots")
+            .iter()
+            .enumerate()
+            .map(|(i, source)| serde_json::json!({ "source": source, "out_pid": 0x200 + i, "stream_type": 27 }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "kind": "spts",
+            "pcr_source": { "input_id": "a", "pid": 0x100 },
+            "programs": [{ "program_number": 1, "pmt_pid": 0x1000, "streams": streams }]
+        }))
+        .expect("assembly fixture")
+    }
+
+    /// A Hitless slot with an essence leg, a Switch slot with two legs on one
+    /// input, and a PCR source only a Hitless slot's leg reads, which the
+    /// engine refuses at the flow's start (or, the second, plays both legs of
+    /// at once), are refused by `create_flow`, `update_flow`,
+    /// `update_flow_assembly` and `update_config` with the engine's code on
+    /// `command_ack.error_code`, nothing saved. They were acked and saved, and
+    /// the flow went off air at its start. A held flow left as it was is
+    /// taken, as the load takes it.
+    #[tokio::test]
+    async fn the_commands_refuse_an_assembly_the_engine_cannot_play_with_its_code() {
+        let (event_sender, _events) = crate::manager::events::event_channel();
+        let fm = Arc::new(FlowManager::new(
+            Arc::new(StatsCollector::new()),
+            false,
+            event_sender.clone(),
+            Arc::new(SystemResourceState::new()),
+            None,
+            None,
+            #[cfg(all(feature = "display", target_os = "linux"))]
+            crate::display::claim_registry::DisplayClaimRegistry::new(),
+            #[cfg(feature = "webrtc")]
+            None,
+        ));
+        let tm = Arc::new(TunnelManager::new(event_sender));
+        let pid = |input: &str, pid: u16| serde_json::json!({ "type": "pid", "input_id": input, "source_pid": pid });
+        let essence = serde_json::json!({ "type": "essence", "input_id": "b", "kind": "video" });
+        let shared = unplayable(serde_json::json!([{
+            "type": "switch", "initial_input_id": "a", "legs": [pid("a", 0x100), pid("a", 0x101)]
+        }]));
+        let essence_leg = unplayable(serde_json::json!([{
+            "type": "hitless", "primary": pid("a", 0x100), "backup": essence
+        }]));
+        let pcr_on_a_leg = unplayable(serde_json::json!([
+            { "type": "hitless", "primary": pid("a", 0x100), "backup": pid("b", 0x100) },
+            pid("b", 0x101)
+        ]));
+        let mut config = AppConfig {
+            inputs: serde_json::from_value(serde_json::json!([
+                { "id": "a", "name": "a", "type": "udp", "bind_addr": "127.0.0.1:29924" },
+                { "id": "b", "name": "b", "type": "udp", "bind_addr": "127.0.0.1:29925" }
+            ]))
+            .expect("inputs fixture"),
+            ..Default::default()
+        };
+        let flow = |id: &str, assembly: &FlowAssembly| {
+            let mut flow: FlowConfig = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "enabled": false, "input_ids": ["a", "b"], "output_ids": []
+            }))
+            .expect("flow fixture");
+            flow.assembly = Some(assembly.clone());
+            flow
+        };
+        // Held from before the refusal, as a `config.json` loaded at boot.
+        config.flows = vec![flow("held", &shared)];
+        let current = config.clone();
+        let cfg = Arc::new(RwLock::new(config));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = async |action_type: &str, action: serde_json::Value| {
+            execute_command(
+                action_type,
+                &action,
+                &fm,
+                &tm,
+                &cfg,
+                &dir.path().join("config.json"),
+                &dir.path().join("secrets.json"),
+                &WebrtcRegistry::default(),
+            )
+            .await
+        };
+        let refused = |result: Result<Option<serde_json::Value>, CommandError>, code: &str| {
+            let err = result.expect_err("refused");
+            assert_eq!(err.code.as_deref(), Some(code), "{}", err.message);
+            assert!(err.message.ends_with(&format!("({code})")), "{}", err.message);
+        };
+
+        let new_flow = flow("new", &essence_leg);
+        refused(run("create_flow", serde_json::json!({ "flow": new_flow })).await, "pid_bus_hitless_leg_not_pid");
+        let held = flow("held", &pcr_on_a_leg);
+        refused(
+            run("update_flow", serde_json::json!({ "flow_id": "held", "flow": held })).await,
+            "pid_bus_pcr_source_unresolved",
+        );
+        refused(
+            run("update_flow_assembly", serde_json::json!({ "flow_id": "held", "assembly": essence_leg })).await,
+            "pid_bus_hitless_leg_not_pid",
+        );
+        let whole = |change: &dyn Fn(&mut AppConfig)| {
+            let mut config = current.clone();
+            config.device_name = Some("renamed".into());
+            change(&mut config);
+            serde_json::json!({ "config": config })
+        };
+        refused(
+            run("update_config", whole(&|c| c.flows[0].assembly = Some(pcr_on_a_leg.clone()))).await,
+            "pid_bus_pcr_source_unresolved",
+        );
+        refused(
+            run("update_config", whole(&|c| c.flows.push(flow("new", &shared)))).await,
+            "pid_bus_switch_legs_share_input",
+        );
+        assert_eq!(cfg.read().await.device_name, None, "nothing saved");
+
+        run("update_config", whole(&|_| {})).await.expect("a held flow left as it was is taken");
+        let mut renamed = flow("held", &shared);
+        renamed.name = "Held, renamed".into();
+        run("update_flow", serde_json::json!({ "flow_id": "held", "flow": renamed }))
+            .await
+            .expect("an edit leaving the held assembly alone");
+        let config = cfg.read().await;
+        assert_eq!(config.device_name.as_deref(), Some("renamed"));
+        assert_eq!(config.flows.len(), 1, "nothing added");
+        assert_eq!(config.flows[0].name, "Held, renamed");
+        assert_eq!(config.flows[0].assembly, Some(shared), "the held flow as it was");
     }
 }
 
