@@ -668,6 +668,17 @@ pub enum PlanCommand {
     /// The flow's clocks, [`AssemblyPlan::clocks`], after an input joined it:
     /// the running plan may have a Switch leg on that input.
     InputClocks(HashMap<String, ClockIdentity>),
+    /// The PSI catalogue of `input_id`, an input of another flow the running
+    /// plan reads, whose flow has started it since the plan came — after
+    /// the assembled flow's start, or again: what the plan was handed then
+    /// is no catalogue, or the run before's, which nothing writes to any
+    /// more. Read from the next PSI tick on, as one a plan swap hands over
+    /// is: where the input has its PCR ([`pcr_carriage`]), its ES
+    /// descriptors, its stream types.
+    Catalog {
+        input_id: String,
+        catalog: Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>,
+    },
     /// Tests: hold the assembler, as a host too starved to run it would,
     /// until `release` is sent or dropped.
     #[cfg(test)]
@@ -1929,6 +1940,9 @@ async fn run_assembler(
                         }
                     }
                     PlanCommand::InputClocks(clocks) => plan.clocks = clocks,
+                    PlanCommand::Catalog { input_id, catalog } => {
+                        catalogs.insert(input_id, catalog);
+                    }
                     #[cfg(test)]
                     PlanCommand::Stall { release } => {
                         let _ = release.await;

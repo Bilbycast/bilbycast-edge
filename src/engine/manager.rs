@@ -3195,6 +3195,52 @@ mod tests {
         then_stop_both(&fm, checks).await;
     }
 
+    /// An assembled flow started before its input-host flow is handed the
+    /// host input's PSI catalogue when the host starts it, as a plan swap
+    /// would hand it over: a source whose PMT names a PCR PID of its own
+    /// goes out with its PCR on the program's PCR_PID (out_pid 512). Without
+    /// it the assembler, its plan handed no catalogue for the input, took the
+    /// PCR to be on the slot's own PID, which carries none, and the program
+    /// went out with no PCR.
+    #[tokio::test]
+    async fn an_assembled_flow_started_before_its_host_reads_the_hosts_pmt() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
+        use std::time::Duration;
+        let fm = make_fm();
+        let host_port = 42166;
+        let (assembled, host) = on_a_hosted_input(42164, host_port);
+        let runtime = fm.create_flow(assembled).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let mut out = runtime.broadcast_tx.subscribe();
+                fm.create_flow(host).await.expect("the host starts");
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                let pat = pat_section(&[(1, 0x1000)], 0);
+                let pmt = pmt_section(1, 0, 0x1FE, &[], &[(0x1B, 256, &[]), (0x1B, 257, &[])]);
+                let psi = packetize_sections(0, &[&pat], 0).into_iter().chain(packetize_sections(0x1000, &[&pmt], 0));
+                let psi: Vec<u8> = psi.flatten().collect();
+                let mut seen = Vec::new();
+                for i in 0..100u64 {
+                    let stamp = 900_000_000 + 3_600 * i;
+                    let mut datagram = psi.clone();
+                    for (pid, pcr) in [(0x1FE, true), (256, false), (257, false)] {
+                        datagram.extend_from_slice(&es_packet(pid, stamp, pcr).payload);
+                    }
+                    let _ = sock.send_to(&datagram, ("127.0.0.1", host_port));
+                    seen.extend(es_out(&mut out, &[512, 513], Duration::from_millis(40)).await);
+                    if seen.iter().filter(|s| s.0 == 512 && s.1.is_some()).count() >= 5 {
+                        break;
+                    }
+                }
+                assert!(seen.iter().any(|s| s.0 == 513 && s.2.is_some()), "the host's ES: {seen:?}");
+                let pcrs = seen.iter().filter(|s| s.0 == 512 && s.1.is_some()).count();
+                assert!(pcrs >= 5, "the host's PCR on the PCR_PID: {seen:?}");
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
     /// The demuxer an assembled flow holds for an input-host flow's input ends
     /// when the host restarts: its input's publisher is a new one. The
     /// assembled flow takes the input's demuxer again as the host starts it,

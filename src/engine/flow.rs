@@ -3726,7 +3726,9 @@ impl FlowRuntime {
     /// input-host flow, as at a boot that starts flows in `config.json`
     /// order), or started it again (a restart, which ends the demuxer of the
     /// run before: [`crate::engine::manager::FlowManager::register_input_publisher`]).
-    /// Those inputs' slots come back on air with no plan swap; the slots on
+    /// Those inputs' slots come back on air with no plan swap, and the
+    /// assembler is handed each one's PSI catalogue
+    /// ([`crate::engine::ts_assembler::PlanCommand::Catalog`]); the slots on
     /// any other input, and every demuxer held live, are left as they are.
     ///
     /// Called by [`crate::engine::manager::FlowManager`] when an input's
@@ -3766,6 +3768,26 @@ impl FlowRuntime {
                 "flow '{flow_id}': input '{id}', which another flow owns, has started; \
                  its demuxer is held for the assembly's slots on it"
             );
+            // And its PSI catalogue, which the plan on air was handed when
+            // the input was not running, or for its run before. With no room
+            // in the queue the next plan swap hands it over.
+            let (Some(handle), Some(catalog)) =
+                (self.pid_bus_assembler_handle.as_ref(), flow_manager.psi_catalog_for_input(id))
+            else {
+                continue;
+            };
+            let catalog = crate::engine::ts_assembler::PlanCommand::Catalog {
+                input_id: id.clone(),
+                catalog,
+            };
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                handle.plan_tx.try_send(catalog)
+            {
+                tracing::warn!(
+                    "flow '{flow_id}': the assembler's queue is full; the PSI catalogue of \
+                     input '{id}' waits for the next assembly swap"
+                );
+            }
         }
     }
 
