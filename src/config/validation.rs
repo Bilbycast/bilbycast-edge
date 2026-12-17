@@ -388,19 +388,7 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
         config.inputs.iter().map(|d| d.id.as_str()).collect();
     for flow in &config.flows {
         let Some(assembly) = flow.assembly.as_ref() else { continue };
-        let mut refs: Vec<&str> = Vec::new();
-        if let Some(pcr) = &assembly.pcr_source {
-            refs.push(pcr.input_id.as_str());
-        }
-        for prog in &assembly.programs {
-            if let Some(pcr) = &prog.pcr_source {
-                refs.push(pcr.input_id.as_str());
-            }
-            for stream in &prog.streams {
-                collect_slot_input_refs(&stream.source, &mut refs);
-            }
-        }
-        for iid in refs {
+        for iid in assembly.input_ids() {
             if !node_input_ids.contains(iid) {
                 bail!(
                     "Flow '{}': assembly references input_id '{}' which is not defined in the top-level inputs array",
@@ -3996,34 +3984,6 @@ fn validate_flow_assembly(
     }
 
     Ok(())
-}
-
-/// Walk a `SlotSource` tree and push every referenced `input_id` (Pid,
-/// Essence, both legs of Hitless, all Switch legs) into `out`. Used by
-/// `validate_config` to confirm every assembly ref names a real
-/// top-level input on the node (cross-flow refs allowed; typos
-/// rejected).
-fn collect_slot_input_refs<'a>(
-    src: &'a crate::config::models::SlotSource,
-    out: &mut Vec<&'a str>,
-) {
-    use crate::config::models::{SlotSource, SwitchLeg};
-    match src {
-        SlotSource::Pid { input_id, .. } => out.push(input_id.as_str()),
-        SlotSource::Essence { input_id, .. } => out.push(input_id.as_str()),
-        SlotSource::Hitless { primary, backup, .. } => {
-            collect_slot_input_refs(primary, out);
-            collect_slot_input_refs(backup, out);
-        }
-        SlotSource::Switch { legs, .. } => {
-            for leg in legs {
-                match leg {
-                    SwitchLeg::Pid { input_id, .. } => out.push(input_id.as_str()),
-                    SwitchLeg::Essence { input_id, .. } => out.push(input_id.as_str()),
-                }
-            }
-        }
-    }
 }
 
 fn collect_slot_ref<'a>(
