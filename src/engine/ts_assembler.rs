@@ -1112,10 +1112,10 @@ type FromFanin = (usize, Option<EsPacket>);
 /// a leg not known to be on the clock of the one before. Ahead of the new
 /// leg's first PCR its PES would go out on the old one's clock.
 enum PcrHold {
-    /// A Take, `since` then: it lasts until the PCR. A Take to a leg whose
-    /// input's PMT names no PCR PID ([`PcrCarriage::Nowhere`]) holds nothing,
-    /// as none is to come. `reported` once the Take has been said to wait for
-    /// it in vain.
+    /// A Take, `since` then: it lasts until the PCR, or until the input's PMT,
+    /// read since, names no PCR PID for the leg ([`PcrCarriage::Nowhere`]): a
+    /// Take to such a leg holds nothing, as none is to come. `reported` once
+    /// the Take has been said to wait for it in vain.
     Take { since: Instant, reported: bool },
     /// A plan swap. The slots of `goes_on`, by `out_pid`, stay on the clock
     /// they were on, as far from the last PCR as they were: they go out as
@@ -2720,6 +2720,15 @@ async fn run_assembler(
                     &mut slot_cancels,
                     &mut slot_tasks,
                 );
+                // A Take's wait for a PCR its input's PMT, read since, says is
+                // not to come ends, as a Take to an input whose PMT said so
+                // then holds nothing: the PMT had not been read at the Take,
+                // or no longer names a PCR PID for the leg.
+                awaiting_pcr.retain(|program_number, hold| {
+                    !matches!(hold, PcrHold::Take { .. })
+                        || pcr_leg_of(*program_number, &plan, &pcr_out_pid_by_program, &active_leg_input)
+                            .is_none_or(|leg| pcr_carriage(&catalogs, &leg.source) != PcrCarriage::Nowhere)
+                });
                 push_psi(
                     &mut buf,
                     &plan,
@@ -8234,6 +8243,28 @@ mod tests {
                 "same clock: {same_clock}"
             );
         }
+    }
+
+    /// A Take to a leg whose input's PMT has not been read waits for its PCR
+    /// on the slot's PID; once the PMT is read to name no PCR PID, the wait
+    /// ends with the next PSI tick, as no PCR is to come. It went on for good.
+    #[tokio::test]
+    async fn a_takes_wait_ends_when_the_pmt_says_no_pcr_is_to_come() {
+        let es: &[u16] = &[0x100, 0x101];
+        let late = Arc::new(crate::engine::ts_psi_catalog::PsiCatalogStore::new());
+        let catalogs = HashMap::from([
+            ("a".to_string(), pcr_catalogue(&[(Some(0x100), es)])),
+            ("b".to_string(), late.clone()),
+        ]);
+        let mut rig = Rig::start_with(switched_program(), None, catalogs).await;
+        assert_eq!(take_and_feed(&mut rig, "b", 90_000, 0).await, [0u16; 0], "not known: held");
+        tokio::time::sleep(PSI_INTERVAL * 2).await;
+        assert_eq!(feed(&mut rig, "b", 93_600, 0).await, [0u16; 0], "still");
+        seed_programs(&late, &[(None, es)]);
+        tokio::time::sleep(PSI_INTERVAL * 2).await;
+        assert_eq!(feed(&mut rig, "b", 97_200, 2).await, [0x200, 0x201]);
+        tokio::time::sleep(PCR_HOLD_ALARM).await;
+        assert!(rig.raised("pid_bus_take_no_pcr").is_empty(), "the Take waits no more");
     }
 
     // ── A PCR on a PID of its own ───────────────────────────────────────
