@@ -2939,7 +2939,9 @@ async fn run_assembler(
                                  0x{source_pid:04X}, which carries the program's clock on \
                                  out_pid 0x{out_pid:04X}. It goes out again with the first \
                                  PCR there, with a Take to an input that sends one, or with a \
-                                 plan swap that takes the program's PCR to another input",
+                                 plan swap that takes the program's PCR to another input; and \
+                                 without a PCR with a Take to an input whose PMT names no PCR \
+                                 PID, or once the PMT of '{input_id}' is read to name none",
                             ),
                             &flow_id,
                             serde_json::json!({
