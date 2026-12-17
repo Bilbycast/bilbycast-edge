@@ -497,12 +497,12 @@ pub struct AssemblySlot {
     pub out_pid: u16,
     pub stream_type: u8,
     /// When `Some(legs)`, this slot is a [`SlotSource::Switch`] and the
-    /// assembler subscribes to every leg concurrently (warm). Only the
-    /// leg whose `input_id` matches the flow's currently-active input
-    /// forwards bytes on `out_pid`. On `SwitchActiveInput` the active
-    /// leg pointer flips, the program's PMT version bumps, and DI=1
-    /// is armed on the next PCR for `out_pid` so receivers stay locked
-    /// without re-tuning. `None` for non-switch slots.
+    /// assembler subscribes concurrently (warm) to every leg that can
+    /// forward, the first on each input ([`Self::forwarding_legs`]). Only
+    /// the one on the slot's active input forwards bytes on `out_pid`. On
+    /// `SwitchActiveInput` the active leg pointer flips, the program's PMT
+    /// version bumps, and DI=1 is armed on the next PCR for `out_pid` so
+    /// receivers stay locked without re-tuning. `None` for non-switch slots.
     #[allow(dead_code)] // read by build_assembly_plan / SwitchActiveInput handler
     pub switch_legs: Option<Vec<(String, u16)>>,
     /// When `Some(legs)`, this slot is a [`SlotSource::Hitless`] and
@@ -536,12 +536,54 @@ impl AssemblySlot {
             || self.switch_legs.as_ref().is_some_and(|legs| legs.contains(source))
     }
 
-    /// What the slot reads from `input_id`, if it does.
+    /// What the slot reads from `input_id`, if it does: of a Switch slot, the
+    /// first of its legs on that input, the one that forwards
+    /// ([`Self::forwarding_legs`]).
     pub fn source_on(&self, input_id: &str) -> Option<&(String, u16)> {
         match &self.switch_legs {
             Some(legs) => legs.iter().find(|leg| leg.0 == input_id),
             None => Some(&self.source).filter(|source| source.0 == input_id),
         }
+    }
+
+    /// What can go out on the slot's `out_pid`, each read by a fan-in of its
+    /// own: of a Switch slot, the first of its legs on each input; of any
+    /// other, its source.
+    ///
+    /// A Take names an input, not a leg, so it cannot choose between two legs
+    /// on one input: the first of them is the input's on the slot, and those
+    /// after it never forward ([`Self::legs_sharing_input`]). Gated on the
+    /// input alone, every one of them forwarded onto the one `out_pid`, two
+    /// streams interleaved under one PID.
+    pub fn forwarding_legs(&self) -> Vec<&(String, u16)> {
+        match &self.switch_legs {
+            Some(legs) => legs
+                .iter()
+                .enumerate()
+                .filter(|(i, leg)| !legs[..*i].iter().any(|before| before.0 == leg.0))
+                .map(|(_, leg)| leg)
+                .collect(),
+            None => vec![&self.source],
+        }
+    }
+
+    /// The legs of a Switch slot that never forward, by input: for each input
+    /// with more than one leg, the leg that forwards and those after it,
+    /// in the order of the slot's legs ([`Self::forwarding_legs`]).
+    pub fn legs_sharing_input(&self) -> Vec<(&(String, u16), Vec<&(String, u16)>)> {
+        let Some(legs) = &self.switch_legs else {
+            return Vec::new();
+        };
+        self.forwarding_legs()
+            .into_iter()
+            .filter_map(|first| {
+                let ignored: Vec<_> = legs
+                    .iter()
+                    .filter(|leg| leg.0 == first.0 && !std::ptr::eq(*leg, first))
+                    .collect();
+                (!ignored.is_empty()).then_some((first, ignored))
+            })
+            .collect()
     }
 }
 
@@ -1055,7 +1097,8 @@ pub fn spawn_spts_assembler(
 /// Flattened slot view used internally by the assembler. One entry per
 /// **bus subscription** — for `Pid` / `Essence` / `Hitless` slots that's
 /// one FlatSlot per AssemblySlot, but for Switch slots it's one
-/// FlatSlot per leg (all sharing the same `out_pid` and `program_idx`).
+/// FlatSlot per leg that can forward, the first on each input (all sharing
+/// the same `out_pid` and `program_idx`).
 /// `program_idx` is the program's place in the running plan; a plan swap
 /// sets it anew on every fan-in it keeps.
 #[derive(Debug, Clone)]
@@ -1083,13 +1126,14 @@ struct FlatSlot {
     pcr_feed: bool,
 }
 
-/// The bus subscriptions of `plan`, in its order.
+/// The bus subscriptions of `plan`, in its order: of a Switch slot, one for
+/// each leg that can forward ([`AssemblySlot::forwarding_legs`]), so no more
+/// than one per input; a leg after the first on its input has none.
 fn flatten(plan: &AssemblyPlan) -> Vec<FlatSlot> {
     let mut flat = Vec::new();
     for (program_idx, prog) in plan.programs.iter().enumerate() {
         for slot in &prog.slots {
-            let sources = slot.switch_legs.as_deref().unwrap_or(std::slice::from_ref(&slot.source));
-            flat.extend(sources.iter().map(|source| FlatSlot {
+            flat.extend(slot.forwarding_legs().into_iter().map(|source| FlatSlot {
                 program_idx,
                 source: source.clone(),
                 out_pid: slot.out_pid,
@@ -1375,6 +1419,7 @@ async fn run_assembler(
         &mut pcr_out_pid_by_program,
         &mut active_leg_input,
     );
+    warn_legs_sharing_input(&event_sender, &flow_id, &plan, None);
     sync_pcr_feeds(
         &plan,
         &catalogs,
@@ -1434,6 +1479,7 @@ async fn run_assembler(
             }
             let pcr_from = pcr_legs(&plan, &pcr_out_pid_by_program, &active_leg_input);
             let old = std::mem::replace(&mut plan, new_plan);
+            warn_legs_sharing_input(&event_sender, &flow_id, &plan, Some(&old));
 
             // The leg each Switch slot is on now. A splice the plan has no leg
             // or no slot for ends here: left to run it would move a slot to a
@@ -2031,7 +2077,10 @@ async fn run_assembler(
                 // Switch-slot leg gating: drop packets from non-active
                 // legs at the main-loop edge — cheap compare, no rewrite,
                 // no CC advance (CC stays monotonic on out_pid because
-                // only the active leg ever wraps cc_table[out_pid]).
+                // only the active leg ever wraps cc_table[out_pid]). The
+                // compare is on the input alone, which is enough: a slot
+                // has one fan-in on an input, its first leg there
+                // ([`flatten`]).
                 //
                 // PES Switch Phase 4: when a splice is pending, the
                 // gating becomes splice-aware:
@@ -2957,17 +3006,20 @@ fn install_plan(
     active_leg_input: &mut HashMap<u16, String>,
 ) {
     // Spawn one fan-in per bus subscription. Pid / Essence / Hitless slots
-    // produce one. Switch slots produce one per leg, all sharing the slot's
-    // `out_pid` so the main loop can gate on a single out_pid → active_input
-    // lookup and drop non-active-leg packets at the edge.
+    // produce one. Switch slots produce one per leg that can forward — the
+    // first on each input — all sharing the slot's `out_pid`, so the main
+    // loop can gate on a single out_pid → active_input lookup and drop
+    // non-active-leg packets at the edge.
     for slot in flatten(plan) {
         spawn_fanin(slot, bus, fanin_tx, cancel, flat, slot_cancels, slot_tasks);
     }
     for s in plan.programs.iter().flat_map(|prog| &prog.slots) {
         if s.switch_legs.is_some() {
-            // Initial active leg = AssemblySlot.source — populated
+            // Initial active leg = AssemblySlot.source's input — populated
             // by build_assembly_plan from the config's
-            // initial_input_id (or flow.active_input_id on restart).
+            // initial_input_id (or flow.active_input_id on restart). What
+            // goes out is that input's first leg, whatever `source.1`
+            // says ([`flatten`]).
             active_leg_input.insert(s.out_pid, s.source.0.clone());
         }
     }
@@ -3730,6 +3782,68 @@ fn observed_source_stream_type(
     })
 }
 
+/// Say, of each Switch slot of `plan` with more than one leg on an input,
+/// that only the first of them goes out ([`AssemblySlot::legs_sharing_input`]):
+/// a Warning `pid_bus_switch_legs_share_input` for each such input. Nothing
+/// refuses such a plan: the routes that write an assembly do, and a
+/// `config.json` that holds one still starts. `before` is the plan a swap
+/// replaces: a slot it had on the same `out_pid` with the same legs was said
+/// of when it came.
+fn warn_legs_sharing_input(
+    event_sender: &Option<crate::manager::events::EventSender>,
+    flow_id: &str,
+    plan: &AssemblyPlan,
+    before: Option<&AssemblyPlan>,
+) {
+    let said = |slot: &AssemblySlot| {
+        before.is_some_and(|before| {
+            before
+                .programs
+                .iter()
+                .flat_map(|p| &p.slots)
+                .any(|s| s.out_pid == slot.out_pid && s.switch_legs == slot.switch_legs)
+        })
+    };
+    for prog in &plan.programs {
+        for slot in prog.slots.iter().filter(|s| !said(s)) {
+            for (forwards, ignored) in slot.legs_sharing_input() {
+                let input_id = &forwards.0;
+                let pids: Vec<String> = ignored.iter().map(|leg| format!("0x{:04X}", leg.1)).collect();
+                let never = match pids.as_slice() {
+                    [one] => format!("the one on PID {one} never does"),
+                    more => format!("those on PIDs {} never do", more.join(", ")),
+                };
+                let message = format!(
+                    "Flow '{flow_id}': program {} out_pid 0x{:04X} has {} legs on input \
+                     '{input_id}' — only the first, on PID 0x{:04X}, goes out, and {never}: a \
+                     Take names an input, not a leg. Give each leg an input of its own",
+                    prog.program_number,
+                    slot.out_pid,
+                    ignored.len() + 1,
+                    forwards.1,
+                );
+                tracing::warn!("{message}");
+                if let Some(events) = event_sender {
+                    events.emit_flow_with_details(
+                        crate::manager::events::EventSeverity::Warning,
+                        crate::manager::events::category::FLOW,
+                        message,
+                        flow_id,
+                        serde_json::json!({
+                            "error_code": "pid_bus_switch_legs_share_input",
+                            "program_number": prog.program_number,
+                            "out_pid": slot.out_pid,
+                            "input_id": input_id,
+                            "source_pid": forwards.1,
+                            "ignored_source_pids": ignored.iter().map(|leg| leg.1).collect::<Vec<_>>(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Where an input has the PCR of the program a PID of it is in, by its PMTs as
 /// last read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3769,10 +3883,11 @@ fn pcr_carriage(
 }
 
 /// The PCR feeds `plan` wants: for each input the slot that carries a
-/// program's PCR can play (each leg of a Switch slot), the PID that input has
-/// the PCR on, where that is another than the one the slot reads
-/// ([`PcrCarriage::Pid`]). Without one the program's `PCR_PID` carries no PCR:
-/// some muxes put it on a PID of its own, which no slot reads. As
+/// program's PCR can play (each leg of a Switch slot that can forward,
+/// [`AssemblySlot::forwarding_legs`]), the PID that input has the PCR on,
+/// where that is another than the one the slot reads ([`PcrCarriage::Pid`]).
+/// Without one the program's `PCR_PID` carries no PCR: some muxes put it on a
+/// PID of its own, which no slot reads. As
 /// `(program index, PCR out_pid, (input, PCR PID))`.
 ///
 /// A Hitless slot carries no program's PCR: its `source` is its merger's.
@@ -3786,8 +3901,7 @@ fn pcr_feeds_wanted(
         let Some(slot) = prog.slots.iter().find(|s| s.out_pid == *out_pid) else {
             continue;
         };
-        let legs = slot.switch_legs.as_deref().unwrap_or(std::slice::from_ref(&slot.source));
-        for leg in legs {
+        for leg in slot.forwarding_legs() {
             if let PcrCarriage::Pid(pcr_pid) = pcr_carriage(catalogs, leg) {
                 wanted.push((pidx, *out_pid, (leg.0.clone(), pcr_pid)));
             }
@@ -9467,5 +9581,92 @@ mod tests {
             }
         }
         kept
+    }
+
+    // ── A Switch slot with two legs on one input ─────────────────────────
+
+    /// A Switch slot `out_pid` with a leg on each of `legs`, `(input, PID)`,
+    /// starting on the first.
+    fn legs_slot(legs: &[(&str, u16)], out_pid: u16, stream_type: u8) -> AssemblySlot {
+        let mut s = slot(legs[0].0, legs[0].1, out_pid, stream_type);
+        s.switch_legs = Some(legs.iter().map(|(id, pid)| (id.to_string(), *pid)).collect());
+        s
+    }
+
+    /// Of a Switch slot's legs on one input the first forwards and the others
+    /// have no fan-in at all; a slot of one leg on each input has nothing to
+    /// say, and neither has any other slot.
+    #[test]
+    fn a_switch_slot_forwards_the_first_leg_on_each_input() {
+        let s = legs_slot(&[("a", 0x100), ("b", 0x100), ("a", 0x102), ("a", 0x103)], 0x200, 0x0F);
+        let leg = |id: &str, pid: u16| (id.to_string(), pid);
+        let (a, b) = (leg("a", 0x100), leg("b", 0x100));
+        assert_eq!(s.forwarding_legs(), [&a, &b]);
+        assert_eq!(s.legs_sharing_input(), [(&a, vec![&leg("a", 0x102), &leg("a", 0x103)])]);
+        assert_eq!(s.source_on("a"), Some(&a));
+        let flat: Vec<_> = flatten(&one_program(vec![s])).into_iter().map(|f| f.source).collect();
+        assert_eq!(flat, [a.clone(), b]);
+        assert!(switch_slot(&["a", "b"], 0x100, 0x200, 0x0F).legs_sharing_input().is_empty());
+        assert!(slot("a", 0x100, 0x200, 0x0F).legs_sharing_input().is_empty());
+        assert_eq!(slot("a", 0x100, 0x200, 0x0F).forwarding_legs(), [&a]);
+    }
+
+    /// A leg that never forwards wants no PCR feed: it would carry a second
+    /// clock's PCRs onto the slot's `out_pid` with the first leg's ES.
+    #[test]
+    fn a_leg_that_never_forwards_wants_no_pcr_feed() {
+        let plan = one_program(vec![legs_slot(&[("a", 0x100), ("a", 0x102)], 0x200, 0x1B)]);
+        let catalogs = HashMap::from([(
+            "a".to_string(),
+            pcr_catalogue(&[(Some(0x1FE), &[0x100]), (Some(0x1FD), &[0x102])]),
+        )]);
+        let wanted = pcr_feeds_wanted(&plan, &catalogs, &pcr_out_pids(&plan));
+        assert_eq!(wanted, [(0, 0x200, ("a".to_string(), 0x1FE))]);
+    }
+
+    /// Only the first of two legs on one input goes out — at start, after a
+    /// Take away and back — and the flow says so once, at start, and again
+    /// only for a swap that brings another such slot.
+    #[tokio::test]
+    async fn two_legs_on_one_input_send_only_the_first() {
+        let code = "pid_bus_switch_legs_share_input";
+        let legs = [("a", 0x100), ("a", 0x102), ("b", 0x100)];
+        let plan = one_clock(one_program(vec![legs_slot(&legs, 0x200, 0x0F)]));
+        let mut rig = Rig::start(plan.clone()).await;
+        assert_eq!(
+            rig.raised(code),
+            [serde_json::json!({
+                "error_code": code,
+                "program_number": 1,
+                "out_pid": 0x200,
+                "input_id": "a",
+                "source_pid": 0x100,
+                "ignored_source_pids": [0x102],
+            })]
+        );
+        // The leg after the first on its input has no fan-in to send to.
+        let both = async |rig: &mut Rig, input: &str, pts: u64, expected: usize| {
+            let second = es_pes(0x102, 0x0F, pts + 1);
+            let _ = rig.bus.sender_for(input, 0x102, 0x0F).send(second);
+            rig.send(input, es_pes(0x100, 0x0F, pts));
+            stamps(&rig.sent(expected).await)
+        };
+        assert_eq!(both(&mut rig, "a", 90_000, 1).await, [(0x200, 90_000)]);
+        assert_eq!(rig.bus.sender_for("a", 0x102, 0).receiver_count(), 0);
+        rig.take("b", None).await;
+        until("the cut", || rig.plays(&["b"])).await;
+        assert_eq!(both(&mut rig, "b", 93_600, 1).await, [(0x200, 93_600)]);
+        rig.take("a", None).await;
+        until("the cut back", || rig.plays(&["a"])).await;
+        assert_eq!(both(&mut rig, "a", 97_200, 1).await, [(0x200, 97_200)]);
+
+        rig.replace(plan).await;
+        assert!(rig.raised(code).is_empty(), "said when it came");
+        let shared_b = [("a", 0x100), ("b", 0x100), ("b", 0x104), ("b", 0x105)];
+        rig.replace(one_clock(one_program(vec![legs_slot(&shared_b, 0x200, 0x0F)]))).await;
+        let said = rig.raised(code);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["input_id"], "b");
+        assert_eq!(said[0]["ignored_source_pids"], serde_json::json!([0x104, 0x105]));
     }
 }

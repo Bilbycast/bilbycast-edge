@@ -5681,7 +5681,9 @@ fn es_kind_from_config(k: EssenceKind) -> EsKind {
 /// Patch a resolved Essence PID into either the slot's `source` (top-level
 /// `SlotSource::Essence`) or one of its `switch_legs` (Essence-typed leg
 /// of a `SlotSource::Switch`). For the latter, also refresh `slot.source`
-/// when the patched leg matches the slot's currently-active leg.
+/// when the patched leg is the slot's currently-active leg: the first of its
+/// legs on the active input, the one that forwards
+/// ([`AssemblySlot::forwarding_legs`]) — a later leg on that input never does.
 fn patch_essence_pid(slot: &mut AssemblySlot, leg_idx: Option<usize>, pid: u16) {
     match leg_idx {
         None => slot.source.1 = pid,
@@ -5694,7 +5696,8 @@ fn patch_essence_pid(slot: &mut AssemblySlot, leg_idx: Option<usize>, pid: u16) 
                 // — the assembler's install_plan and its plan swap
                 // read `source` to seed `active_leg_input` and the
                 // PCR-resolution lookup uses it as well.
-                if leg.0 == slot.source.0 {
+                let active = &slot.source.0;
+                if legs.iter().position(|leg| &leg.0 == active) == Some(li) {
                     slot.source.1 = pid;
                 }
             }
@@ -8585,6 +8588,29 @@ mod assembly_plan_tests {
             .expect("nothing reads the channels of a gone assembler");
         let err = reserve_plan_slot(&plan_tx, "f1", &events, wait).await.expect_err("a gone assembler");
         assert_eq!(code(&err), None, "is not a stall");
+    }
+
+    /// A Switch slot's own source is its first leg on the input it starts on:
+    /// the one that goes out. Patching a later leg on that input, which never
+    /// goes out, left the slot naming it, so the PCR and the PMT descriptors
+    /// were looked for on a PID the slot does not send.
+    #[test]
+    fn an_essence_leg_that_never_forwards_is_not_the_slots_source() {
+        let mut slot = AssemblySlot {
+            source: ("a".to_string(), 0),
+            out_pid: 0x200,
+            stream_type: 0x1B,
+            switch_legs: Some(vec![("a".into(), 0), ("b".into(), 0), ("a".into(), 0)]),
+            hitless_legs: None,
+            splice_mode: Default::default(),
+            splice_budget_ms: None,
+        };
+        patch_essence_pid(&mut slot, Some(0), 0x100);
+        patch_essence_pid(&mut slot, Some(1), 0x101);
+        patch_essence_pid(&mut slot, Some(2), 0x102);
+        assert_eq!(slot.source, ("a".to_string(), 0x100));
+        let legs = slot.switch_legs.as_deref().expect("legs");
+        assert_eq!(legs, [("a".into(), 0x100), ("b".into(), 0x101), ("a".into(), 0x102)]);
     }
 }
 
