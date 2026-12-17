@@ -3328,6 +3328,94 @@ mod tests {
         then_stop_both(&fm, checks).await;
     }
 
+    /// An input of another flow that comes up while an assembled flow starts,
+    /// after the start has held what was up and before the flow is among the
+    /// running flows, which its coming up asks, is taken as the flow joins
+    /// them. Here `f1` waits on the Essence slot of its own input `a` while
+    /// the host starts `h`; `a`'s PMT then lets it finish starting.
+    #[tokio::test]
+    async fn an_input_coming_up_while_an_assembled_flow_starts_is_taken_once_it_runs() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
+        use std::time::Duration;
+        let fm = make_fm();
+        let (port, host_port) = (42190, 42192);
+        let udp = |id: &str, port: u16| {
+            input(serde_json::json!({
+                "id": id, "name": id, "active": true, "type": "udp",
+                "passthrough_clock": true, "bind_addr": format!("127.0.0.1:{port}")
+            }))
+        };
+        let cfg = crate::config::models::AppConfig {
+            inputs: vec![udp("a", port), udp("h", host_port)],
+            flows: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "f1", "name": "f1", "input_ids": ["a"], "output_ids": [],
+                    "assembly": {
+                        "kind": "spts",
+                        "pcr_source": { "input_id": "h", "pid": 256 },
+                        "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                            { "source": pid_source("h", 256), "out_pid": 512, "stream_type": 27 },
+                            { "source": pid_source("h", 257), "out_pid": 513, "stream_type": 27 },
+                            { "source": { "type": "essence", "input_id": "a", "kind": "video" },
+                              "out_pid": 514, "stream_type": 27 }
+                        ]}]
+                    }
+                }))
+                .expect("flow fixture"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "host", "name": "host", "input_ids": ["h"], "output_ids": []
+                }))
+                .expect("host fixture"),
+            ],
+            ..Default::default()
+        };
+        let assembled = cfg.resolve_flow(&cfg.flows[0]).expect("resolve");
+        let host = cfg.resolve_flow(&cfg.flows[1]).expect("resolve");
+        let start = tokio::spawn({
+            let fm = fm.clone();
+            async move { fm.create_flow(assembled).await }
+        });
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                // `a` up: the start has passed its hold of other flows' inputs,
+                // which takes nothing of `h`, and waits on the Essence slot.
+                for _ in 0..200 {
+                    if fm.input_publishers.contains_key("a") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(fm.input_publishers.contains_key("a"), "f1's inputs start");
+                assert!(!start.is_finished(), "still resolving the Essence slot");
+                fm.create_flow(host).await.expect("the host starts");
+                // Its coming up has asked the running flows, f1 not among them.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!fm.flows.contains_key("f1"), "f1 still starting");
+                assert_eq!(demuxer_of(&fm, "h"), None, "held by none yet");
+
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                let pat = pat_section(&[(1, 0x1000)], 0);
+                let pmt = pmt_section(1, 0, 256, &[], &[(0x1B, 256, &[])]);
+                let psi = packetize_sections(0, &[&pat], 0).into_iter().chain(packetize_sections(0x1000, &[&pmt], 0));
+                let psi: Vec<u8> = psi.flatten().collect();
+                for _ in 0..100 {
+                    if start.is_finished() {
+                        break;
+                    }
+                    let _ = sock.send_to(&psi, ("127.0.0.1", port));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let runtime = start.await.expect("join").expect("f1 starts");
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "taken as f1 joins the running flows");
+                let mut out = runtime.broadcast_tx.subscribe();
+                let mut stamp = 900_000_000;
+                assert!(hosted_plays(&mut out, host_port, 257, &mut stamp).await, "the host's ES");
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
     /// What a Take put a program on it stays on when a swap moves the program
     /// in the plan, or drops one ahead of it, and so does a Hitless slot's
     /// merger on its backup.
