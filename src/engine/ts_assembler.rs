@@ -647,7 +647,9 @@ pub enum PlanCommand {
     /// one. Where the slot that carries a program's PCR moves to another
     /// clock, the program's packets are held until the first PCR from the
     /// new leg ([`PcrHold::Take`]): a PES ahead of it would go out on the old
-    /// leg's clock.
+    /// leg's clock. Not where the input's PMT names no PCR PID for the leg
+    /// ([`PcrCarriage::Nowhere`]): no PCR is to come, the program goes out
+    /// without one, and a hold it had ends.
     ///
     /// Slots whose leg list does not include `new_input_id` are left
     /// untouched — per design, `ActivateInput` is silent for slots
@@ -1110,8 +1112,10 @@ type FromFanin = (usize, Option<EsPacket>);
 /// a leg not known to be on the clock of the one before. Ahead of the new
 /// leg's first PCR its PES would go out on the old one's clock.
 enum PcrHold {
-    /// A Take, `since` then: it lasts until the PCR. `reported` once the Take
-    /// has been said to wait for it in vain.
+    /// A Take, `since` then: it lasts until the PCR. A Take to a leg whose
+    /// input's PMT names no PCR PID ([`PcrCarriage::Nowhere`]) holds nothing,
+    /// as none is to come. `reported` once the Take has been said to wait for
+    /// it in vain.
     Take { since: Instant, reported: bool },
     /// A plan swap. The slots of `goes_on`, by `out_pid`, stay on the clock
     /// they were on, as far from the last PCR as they were: they go out as
@@ -1885,6 +1889,23 @@ async fn run_assembler(
                                 pmt_versions.bump(prog);
                                 pending_di_for_out_pid.insert(slot.out_pid, true);
                                 any_flipped = true;
+                                // Where the slot carries the program's PCR and
+                                // the input's PMT names no PCR PID for the leg,
+                                // no PCR is to come: nothing waits for one, as
+                                // after a plan swap to such an input, and a
+                                // wait for the leg before ends. The program
+                                // goes out without a PCR, which
+                                // `pid_bus_program_no_pcr` reports. Held, it
+                                // stayed off air until the next Take or swap.
+                                let carries_pcr =
+                                    pcr_out_pid_by_program.get(pidx) == Some(&slot.out_pid);
+                                let no_pcr_to_come = carries_pcr
+                                    && legs.iter().find(|(iid, _)| *iid == new_input_id).is_some_and(
+                                        |leg| pcr_carriage(&catalogs, leg) == PcrCarriage::Nowhere,
+                                    );
+                                if no_pcr_to_come {
+                                    awaiting_pcr.remove(&prog.program_number);
+                                }
                                 if !same_clock {
                                     // The next splice has nothing to measure
                                     // until the new leg's first PES: the old
@@ -1895,7 +1916,7 @@ async fn run_assembler(
                                     last_a_video_params.remove(&key);
                                     // The other slots of the program move with
                                     // the one that carries its PCR.
-                                    if pcr_out_pid_by_program.get(pidx) == Some(&slot.out_pid) {
+                                    if carries_pcr && !no_pcr_to_come {
                                         let hold =
                                             PcrHold::Take { since: Instant::now(), reported: false };
                                         awaiting_pcr.insert(prog.program_number, hold);
@@ -8028,8 +8049,9 @@ mod tests {
     /// A swap to an input whose PMT names no PCR PID does not wait for one: no
     /// packet of the program is lost, and the event comes at once, once, and
     /// for a swap within the input too. It ends another swap's hold for the
-    /// same leg, whose PMT has come since, but not a Take's. One whose PMT has
-    /// the PCR on another PID has it carried ([`a_pcr_on_a_pid_of_its_own_goes_out`]).
+    /// same leg, whose PMT has come since. A Take's, for a PCR that is to come,
+    /// goes on through a swap that leaves it on its leg. One whose PMT has the
+    /// PCR on another PID has it carried ([`a_pcr_on_a_pid_of_its_own_goes_out`]).
     #[tokio::test]
     async fn a_swap_waits_for_no_pcr_that_is_not_to_come() {
         let code = "pid_bus_swap_no_pcr";
@@ -8108,8 +8130,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2_500)).await;
         assert!(rig.raised(code).is_empty(), "for the hold that ended");
 
-        // A Take's is over with the PCR, or with a swap to another leg.
-        let mut rig = Rig::start_with(beside(switched_program()), None, catalogs()).await;
+        // A Take's, to an input whose PMT has its PCR on the slot's PID and
+        // which sends none, is over with the PCR, or with a swap to another
+        // leg. A Take to one whose PMT names none holds nothing
+        // ([`a_take_waits_for_no_pcr_that_is_not_to_come`]).
+        let mut held = catalogs();
+        held.insert("b".to_string(), pcr_catalogue(&[(Some(0x100), es)]));
+        let mut rig = Rig::start_with(beside(switched_program()), None, held).await;
         rig.take("b", None).await;
         until("the cut", || rig.plays(&["b", "c"])).await;
         let mut more = beside(switched_program());
@@ -8120,6 +8147,93 @@ mod tests {
         rig.replace(pinned_beside("late")).await;
         assert_eq!(rig.raised(code), said("late", 0x200, 0x100));
         assert_eq!(feed(&mut rig, "late", 90_000, 2).await, [0x200, 0x201]);
+    }
+
+    /// Everything the assembler has said since the last look.
+    fn said_since(rig: &mut Rig) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| rig.events.try_recv().ok()).filter_map(|e| e.details).collect()
+    }
+
+    /// A Take to `input` that the assembler makes with `input`'s PES for each
+    /// slot of [`switched_program`] queued behind it, so that no PSI tick falls
+    /// between the two: whether those PES go out.
+    async fn take_and_feed(rig: &mut Rig, input: &str, pts: u64, expected: usize) -> Vec<u16> {
+        let stall = rig.stall().await;
+        rig.take(input, None).await;
+        rig.send(input, es_pes(0x100, 0x1B, pts));
+        rig.send(input, es_pes(0x101, 0x0F, pts));
+        until("the fan-ins to take them", || rig.untaken(input, 0x100) + rig.untaken(input, 0x101) == 0)
+            .await;
+        drop(stall);
+        rig.sent_pids(expected).await
+    }
+
+    /// A Take to an input whose PMT names no PCR PID (0x1FFF) waits for none,
+    /// as a swap to one does not: no packet of the program is lost, and the
+    /// program, out with no PCR, is reported so, `pcr_pid` null, never as off
+    /// air. The Take waited for a PCR no feed brings, and left the program off
+    /// air until the next Take or swap. A wait for another leg's PCR ends at a
+    /// Take to such a leg, from another clock or from the same.
+    #[tokio::test]
+    async fn a_take_waits_for_no_pcr_that_is_not_to_come() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = || {
+            HashMap::from([
+                ("a".to_string(), pcr_catalogue(&[(Some(0x100), es)])),
+                ("b".to_string(), pcr_catalogue(&[(Some(0x1FFF), es)])),
+                ("c".to_string(), pcr_catalogue(&[(Some(0x100), es)])),
+            ])
+        };
+        let mut rig = Rig::start_with(switched_program(), None, catalogs()).await;
+        rig.send("a", es_pcr(0x100, 0x1B));
+        assert_eq!(feed(&mut rig, "a", 90_000, 3).await, [0x200, 0x200, 0x201]);
+        assert_eq!(take_and_feed(&mut rig, "b", 90_000, 2).await, [0x200, 0x201], "nothing held");
+        assert!(rig.plays(&["b"]));
+        let mut said = Vec::new();
+        for pts in 1..50 {
+            said.extend(said_since(&mut rig));
+            if said.iter().any(|d| d["error_code"] == "pid_bus_program_no_pcr") {
+                break;
+            }
+            assert_eq!(feed(&mut rig, "b", 90_000 + pts * 3_600, 2).await, [0x200, 0x201]);
+        }
+        let no_pcr: Vec<_> = said.iter().filter(|d| d["error_code"] == "pid_bus_program_no_pcr").collect();
+        assert_eq!(
+            no_pcr,
+            [&serde_json::json!({
+                "error_code": "pid_bus_program_no_pcr",
+                "program_number": 1,
+                "out_pid": 0x200,
+                "input_id": "b",
+                "source_pid": 0x100,
+                "pcr_pid": null,
+            })]
+        );
+        assert!(!said.iter().any(|d| d["error_code"] == "pid_bus_take_no_pcr"), "{said:?}");
+        // Back to a, whose PCR is waited for as ever.
+        assert_eq!(take_and_feed(&mut rig, "a", 93_600, 0).await, [0u16; 0], "held for a's PCR");
+        rig.send("a", es_pcr(0x100, 0x1B));
+        assert_eq!(rig.sent_pids(1).await, [0x200]);
+
+        // c sends no PCR: the Take to it waits, until the Take to b, whether b
+        // is on another clock than c or on the same.
+        for same_clock in [false, true] {
+            let legs = ["a", "b", "c"];
+            let mut plan = one_program(vec![
+                switch_slot(&legs, 0x100, 0x200, 0x1B),
+                switch_slot(&legs, 0x101, 0x201, 0x0F),
+            ]);
+            if same_clock {
+                plan.clocks.insert("b".into(), source_pcr("c"));
+            }
+            let mut rig = Rig::start_with(plan, None, catalogs()).await;
+            assert_eq!(take_and_feed(&mut rig, "c", 90_000, 0).await, [0u16; 0], "held for c's PCR");
+            assert_eq!(
+                take_and_feed(&mut rig, "b", 93_600, 2).await,
+                [0x200, 0x201],
+                "same clock: {same_clock}"
+            );
+        }
     }
 
     // ── A PCR on a PID of its own ───────────────────────────────────────
