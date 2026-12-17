@@ -2826,6 +2826,9 @@ async fn execute_command(
             };
 
             let was_running = flow_manager.is_running(flow_id);
+            // Inputs the edit adds that the engine refused; left out of the
+            // flow saved below, and the command fails with the engine's code.
+            let mut refused_adds: Vec<RefusedAdd> = Vec::new();
 
             if let Some(old_flow) = old_flow {
                 if was_running && new_flow.enabled {
@@ -2922,6 +2925,7 @@ async fn execute_command(
                         let InputDiffOutcome {
                             unreconciled,
                             forced_active,
+                            refused_adds: refused,
                         } = diff_inputs(
                             flow_manager,
                             flow_id,
@@ -2930,6 +2934,11 @@ async fn execute_command(
                             _webrtc_sessions,
                         )
                         .await;
+                        // Left out of the flow from here on — the restart
+                        // below, should one be needed, and what is saved — as
+                        // a restart with them would be refused whole.
+                        RefusedAdd::leave_out(&refused, &mut new_flow);
+                        refused_adds = refused;
                         outputs_deferred =
                             diff_outputs(flow_manager, flow_id, &new_flow.output_ids, &cfg)
                                 .await
@@ -3087,6 +3096,9 @@ async fn execute_command(
                 cfg.flows.push(new_flow);
             }
             persist_config(&cfg, config_path, secrets_path).await?;
+            if !refused_adds.is_empty() {
+                return Err(refused_adds_error(&refused_adds));
+            }
             Ok(None)
         }
         "update_flow_assembly" => {
@@ -4281,6 +4293,11 @@ async fn execute_command(
             // `new_config` for the whole loop; applied below, before the config
             // is persisted (#87).
             let mut forced_actives: Vec<(String, String)> = Vec::new();
+            // Inputs the push adds to a running flow that the engine refused:
+            // left out of their flows before the config is persisted, the
+            // push then failing with the engine's code. Collected for the
+            // same borrow.
+            let mut refused_adds: Vec<RefusedAdd> = Vec::new();
 
             // Added or changed flows
             for (&id, &new_flow) in &new_flow_map {
@@ -4447,6 +4464,7 @@ async fn execute_command(
                                 let InputDiffOutcome {
                                     unreconciled,
                                     forced_active,
+                                    refused_adds: refused,
                                 } = diff_inputs(
                                     flow_manager,
                                     id,
@@ -4455,6 +4473,7 @@ async fn execute_command(
                                     _webrtc_sessions,
                                 )
                                 .await;
+                                refused_adds.extend(refused);
                                 // Same write-back as the per-flow route. This
                                 // one matters more: `new_config` is what gets
                                 // persisted below, so without it the drift
@@ -4518,8 +4537,13 @@ async fn execute_command(
                                 // one of them, so a rebuild that was never
                                 // going to resolve has to leave the flow
                                 // running rather than take it off air on
-                                // the way to finding that out.
-                                match new_config.resolve_flow(new_flow) {
+                                // the way to finding that out. Without the
+                                // inputs the engine refused to add, as it is
+                                // saved: its start would refuse them too, and
+                                // the whole flow with them.
+                                let mut rebuilt = new_flow.clone();
+                                RefusedAdd::leave_out(&refused_adds, &mut rebuilt);
+                                match new_config.resolve_flow(&rebuilt) {
                                     Ok(resolved) => {
                                         let _ = flow_manager.destroy_flow(id).await;
                                         match flow_manager.create_flow(resolved).await {
@@ -4586,6 +4610,9 @@ async fn execute_command(
             drop(old_flow_map);
             for (flow_id, survivor) in &forced_actives {
                 apply_forced_active(&mut new_config, flow_id, survivor);
+            }
+            for flow in &mut new_config.flows {
+                RefusedAdd::leave_out(&refused_adds, flow);
             }
 
             // --- Diff tunnels ---
@@ -4706,6 +4733,9 @@ async fn execute_command(
                 "Configuration updated",
             );
 
+            if !refused_adds.is_empty() {
+                return Err(refused_adds_error(&refused_adds));
+            }
             Ok(None)
         }
         // ── SMPTE ST 2110 read commands ──
@@ -8149,6 +8179,174 @@ mod config_diff_live_flow_tests {
 }
 
 #[cfg(test)]
+mod refused_add_tests {
+    //! An edit that adds an input to a running flow the engine refuses to
+    //! take on (`InputMembershipError`) fails with the engine's code, and the
+    //! input is left out of the flow it saves, as it is out of the flow that
+    //! runs; the rest of the edit is applied and saved, as an input it removes
+    //! is. Driven through `execute_command` against a live `FlowManager`.
+    use super::*;
+    use crate::stats::collector::StatsCollector;
+
+    /// Flow `f1` over UDP inputs a (on air), b and c from `port`, its members
+    /// a and b, its assembly a Switch slot with legs on a and c beside a PID
+    /// slot fixed to a: c on its own clock cannot join, as a Take to it would
+    /// put it in the program beside a.
+    fn config(port: u16) -> AppConfig {
+        let udp = |i: u16, id: &str| {
+            serde_json::json!({
+                "id": id, "name": id, "active": id == "a", "type": "udp",
+                "bind_addr": format!("127.0.0.1:{}", port + i)
+            })
+        };
+        let leg = |input: &str, pid: u16| serde_json::json!({ "type": "pid", "input_id": input, "source_pid": pid });
+        AppConfig {
+            inputs: serde_json::from_value(serde_json::json!([udp(0, "a"), udp(1, "b"), udp(2, "c")]))
+                .expect("inputs fixture"),
+            flows: vec![serde_json::from_value(serde_json::json!({
+                "id": "f1", "name": "f1", "input_ids": ["a", "b"], "output_ids": [],
+                "assembly": {
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "a", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                        { "source": { "type": "switch", "initial_input_id": "a",
+                                      "legs": [leg("a", 256), leg("c", 256)] },
+                          "out_pid": 512, "stream_type": 27 },
+                        { "source": leg("a", 257), "out_pid": 513, "stream_type": 27 }
+                    ]}]
+                }
+            }))
+            .expect("flow fixture")],
+            ..Default::default()
+        }
+    }
+
+    fn fm() -> Arc<FlowManager> {
+        let (event_sender, _events) = crate::manager::events::event_channel();
+        Arc::new(FlowManager::new(
+            Arc::new(StatsCollector::new()),
+            false,
+            event_sender,
+            Arc::new(SystemResourceState::new()),
+            None,
+            None,
+            #[cfg(all(feature = "display", target_os = "linux"))]
+            crate::display::claim_registry::DisplayClaimRegistry::new(),
+            #[cfg(feature = "webrtc")]
+            None,
+        ))
+    }
+
+    /// Run `checks` against `f1` started from `config`, and stop it whatever
+    /// they find: a running input's thread would hold the test runtime's
+    /// shutdown for ever.
+    async fn with_flow<F>(config: AppConfig, checks: impl FnOnce(Arc<FlowManager>, Arc<RwLock<AppConfig>>) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::config::validation::validate_config(&config).expect("a valid config to start");
+        let fm = fm();
+        fm.create_flow(config.resolve_flow(&config.flows[0]).expect("resolve")).await.expect("starts");
+        let cfg = Arc::new(RwLock::new(config));
+        let outcome = tokio::spawn(checks(fm.clone(), cfg)).await;
+        let _ = fm.destroy_flow("f1").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
+    }
+
+    async fn run(
+        fm: &Arc<FlowManager>,
+        cfg: &Arc<RwLock<AppConfig>>,
+        dir: &std::path::Path,
+        action_type: &str,
+        action: serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, CommandError> {
+        let tm = Arc::new(TunnelManager::new(fm.event_sender().clone()));
+        execute_command(
+            action_type,
+            &action,
+            fm,
+            &tm,
+            cfg,
+            &dir.join("config.json"),
+            &dir.join("secrets.json"),
+            &WebrtcRegistry::default(),
+        )
+        .await
+    }
+
+    async fn members(fm: &FlowManager) -> Vec<String> {
+        let mut members = fm.running_input_ids("f1").await.expect("running");
+        members.sort();
+        members
+    }
+
+    fn refused(result: Result<Option<serde_json::Value>, CommandError>) {
+        let err = result.expect_err("refused");
+        assert_eq!(err.code.as_deref(), Some("pid_bus_master_clock_mismatch"), "{}", err.message);
+        assert!(err.message.starts_with("flow 'f1': input 'c' cannot join it — program 1"), "{}", err.message);
+        assert!(
+            err.message.ends_with("The rest of the change was applied and saved, leaving out input 'c' from flow 'f1'"),
+            "{}",
+            err.message
+        );
+    }
+
+    /// `update_flow` swapping b for c: b goes, as the edit asks, and c, which
+    /// the engine refuses, is left out of the flow saved, the command failing
+    /// with the engine's code. It was saved as a member and the command
+    /// acked: the flow ran without c, and its next start was refused whole.
+    #[tokio::test]
+    async fn update_flow_leaves_out_an_input_the_engine_refuses_and_fails_with_its_code() {
+        with_flow(config(29951), |fm, cfg| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut edited = cfg.read().await.flows[0].clone();
+            edited.input_ids = vec!["a".into(), "c".into()];
+            edited.name = "renamed".into();
+            let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
+            refused(run(&fm, &cfg, dir.path(), "update_flow", body).await);
+            assert_eq!(members(&fm).await, ["a"], "b removed, c not added");
+            let saved = cfg.read().await.clone();
+            assert_eq!(saved.flows[0].input_ids, ["a"], "saved as it runs");
+            assert_eq!(saved.flows[0].name, "renamed", "the rest of the edit saved");
+            crate::config::validation::validate_config(&saved).expect("the saved config loads");
+            assert!(dir.path().join("config.json").exists(), "and written");
+
+            // An input the engine takes is added and saved, and the command
+            // acked, as before.
+            edited.input_ids = vec!["a".into(), "b".into()];
+            let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
+            run(&fm, &cfg, dir.path(), "update_flow", body).await.expect("b joins");
+            assert_eq!(members(&fm).await, ["a", "b"]);
+            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "b"]);
+        })
+        .await;
+    }
+
+    /// `update_config` the same: the push is applied and saved, c left out
+    /// of f1, and fails with the engine's code.
+    #[tokio::test]
+    async fn update_config_leaves_out_an_input_the_engine_refuses_and_fails_with_its_code() {
+        with_flow(config(29954), |fm, cfg| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut pushed = cfg.read().await.clone();
+            pushed.device_name = Some("renamed".into());
+            pushed.flows[0].input_ids = vec!["a".into(), "c".into()];
+            let body = serde_json::json!({ "config": pushed });
+            refused(run(&fm, &cfg, dir.path(), "update_config", body).await);
+            assert_eq!(members(&fm).await, ["a"], "b removed, c not added");
+            let saved = cfg.read().await.clone();
+            assert_eq!(saved.flows[0].input_ids, ["a"], "saved as it runs");
+            assert_eq!(saved.device_name.as_deref(), Some("renamed"), "the rest of the push saved");
+            assert_eq!(saved.inputs.len(), 3, "c is still defined");
+            crate::config::validation::validate_config(&saved).expect("the saved config loads");
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
 mod update_input_restart_tests {
     //! `update_input` on an input whose flow is running rebuilds that flow.
     //! Driven end to end through `execute_command` against a live
@@ -10362,31 +10560,6 @@ mod surviving_active_candidates_tests {
     }
 }
 
-/// Reconcile a running flow's input roster against the new config, and report
-/// the ids that could not be reconciled.
-///
-/// **Additions run before removals.** They used to run after, which made a
-/// 1→1 replacement impossible to satisfy: the outgoing input was still the
-/// flow's only member and therefore still the active one, and
-/// [`FlowRuntime::remove_input`] refuses to pull the input that is on air.
-/// The removal was attempted, refused, and the refusal discarded — so the
-/// deleted input kept feeding every output while the persisted config, the
-/// deployment record and the manager UI all showed the replacement. Adding
-/// first means a replacement always has a survivor to hand the slot to.
-///
-/// Returns the ids still running that the new config does not contain, and
-/// stops at the first one — the same contract, and the same reason, as
-/// [`replace_edited_inputs`]. A non-empty result means **the runtime no longer
-/// matches its configuration** and the caller should escalate to a flow restart
-/// rather than persist a config the engine did not adopt.
-///
-/// An *addition* that fails is reported as an operator-visible event and left
-/// out of the return value, again matching [`replace_edited_inputs`]: a restart
-/// would hit the identical failure having interrupted the on-air input to get
-/// there. The one case where that costs something is a swap onto an address the
-/// outgoing input still holds — additions run first, so the incoming listener
-/// meets a bound port — which is why the event says so rather than the flow
-/// quietly running one input short.
 /// Write a reconciler-forced Take into the config's `active` flags.
 ///
 /// Mirrors what `activate_input` does: within the flow's member set, exactly
@@ -10423,12 +10596,88 @@ fn apply_forced_active(cfg: &mut AppConfig, flow_id: &str, survivor: &str) {
 /// matched, and every output emitted only the 250 ms NULL-PID keepalive while
 /// the flow reported running: latent black output on a flow that looked healthy
 /// when it was edited (issue #87).
+///
+/// `refused_adds` are the inputs the new member set adds that the engine
+/// refused to take on with a code of its own ([`FlowRuntime::add_input`]'s
+/// `InputMembershipError`: a Switch leg on another clock than the program it
+/// would play in, `pid_bus_master_clock_mismatch`, among others). A restart
+/// would not take one either — the same check refuses the whole flow at its
+/// start — so the caller leaves each out of the flow it saves, and of any
+/// restart, and fails the command with the engine's code once the rest of
+/// the edit is applied and saved; [`refused_adds_error`]. They used to be
+/// saved as members and the command acked: the flow ran without them and was
+/// refused at its next start.
 #[derive(Debug, Default)]
 struct InputDiffOutcome {
     unreconciled: Vec<String>,
     forced_active: Option<String>,
+    refused_adds: Vec<RefusedAdd>,
 }
 
+/// An input the engine refused to add to a running flow, with its code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefusedAdd {
+    flow_id: String,
+    input_id: String,
+    code: &'static str,
+    message: String,
+}
+
+impl RefusedAdd {
+    /// Leave the refused inputs out of `flow`'s members.
+    fn leave_out(refused: &[RefusedAdd], flow: &mut FlowConfig) {
+        flow.input_ids
+            .retain(|id| !refused.iter().any(|r| r.flow_id == flow.id && r.input_id == *id));
+    }
+}
+
+/// The command's answer when the engine refused inputs an edit added: the
+/// first refusal's code on `command_ack.error_code`, every refusal's message,
+/// and what became of the edit — applied and saved, those inputs left out of
+/// their flows, so the node's `config.json` holds what is running.
+fn refused_adds_error(refused: &[RefusedAdd]) -> CommandError {
+    let each: Vec<String> = refused.iter().map(|r| r.message.clone()).collect();
+    let left_out: Vec<String> =
+        refused.iter().map(|r| format!("'{}' from flow '{}'", r.input_id, r.flow_id)).collect();
+    CommandError::with_code(
+        format!(
+            "{}. The rest of the change was applied and saved, leaving out input {}",
+            each.join("; "),
+            left_out.join(", input ")
+        ),
+        refused[0].code,
+    )
+}
+
+/// Reconcile a running flow's input roster against the new config, and report
+/// the ids that could not be reconciled.
+///
+/// **Additions run before removals.** They used to run after, which made a
+/// 1→1 replacement impossible to satisfy: the outgoing input was still the
+/// flow's only member and therefore still the active one, and
+/// [`FlowRuntime::remove_input`] refuses to pull the input that is on air.
+/// The removal was attempted, refused, and the refusal discarded — so the
+/// deleted input kept feeding every output while the persisted config, the
+/// deployment record and the manager UI all showed the replacement. Adding
+/// first means a replacement always has a survivor to hand the slot to.
+///
+/// Returns the ids still running that the new config does not contain, and
+/// stops at the first one — the same contract, and the same reason, as
+/// [`replace_edited_inputs`]. A non-empty result means **the runtime no longer
+/// matches its configuration** and the caller should escalate to a flow restart
+/// rather than persist a config the engine did not adopt.
+///
+/// An *addition* that fails is left out of the ids returned, again matching
+/// [`replace_edited_inputs`]: a restart would hit the identical failure having
+/// interrupted the on-air input to get there. One the engine refuses with a
+/// code of its own (`InputMembershipError`) is returned in
+/// [`InputDiffOutcome::refused_adds`], for the caller to leave out of the flow
+/// it saves and fail the command with that code; any other failure is reported
+/// as an operator-visible event, the input left in the saved flow. The one case
+/// where that costs something is a swap onto an address the outgoing input
+/// still holds — additions run first, so the incoming listener meets a bound
+/// port — which is why the event says so rather than the flow quietly running
+/// one input short.
 async fn diff_inputs(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
@@ -10459,6 +10708,7 @@ async fn diff_inputs(
         return InputDiffOutcome {
             unreconciled: new_input_ids.to_vec(),
             forced_active: None,
+            refused_adds: Vec::new(),
         };
     };
     let running_set: HashSet<&str> = running.iter().map(|s| s.as_str()).collect();
@@ -10473,6 +10723,8 @@ async fn diff_inputs(
     // Adds that failed to bind. Retried once after the removal loop has freed
     // the addresses the outgoing inputs were holding — see the bind-failure arm.
     let mut deferred_adds: Vec<&str> = Vec::new();
+    // Adds the engine refused with a code of its own; see `InputDiffOutcome`.
+    let mut refused_adds: Vec<RefusedAdd> = Vec::new();
 
     // Add newly referenced inputs FIRST — see the note on this function.
     for &id in &new_set {
@@ -10503,6 +10755,21 @@ async fn diff_inputs(
             Ok(info) => info,
             Err(e) => {
                 tracing::warn!("Failed to add input '{id}' to flow '{flow_id}': {e}");
+                if let Some(refusal) = e.downcast_ref::<crate::engine::flow::InputMembershipError>() {
+                    // A member already: running, as the edit asks.
+                    if refusal.code == "input_already_member" {
+                        continue;
+                    }
+                    // Refused: the engine has raised its events, and the
+                    // caller leaves the input out of what it saves.
+                    refused_adds.push(RefusedAdd {
+                        flow_id: flow_id.to_string(),
+                        input_id: id.to_string(),
+                        code: refusal.code,
+                        message: refusal.message.clone(),
+                    });
+                    continue;
+                }
                 flow_manager.event_sender().emit_input(
                     EventSeverity::Warning,
                     category::FLOW,
@@ -10718,6 +10985,7 @@ async fn diff_inputs(
     InputDiffOutcome {
         unreconciled,
         forced_active,
+        refused_adds,
     }
 }
 
