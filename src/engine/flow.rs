@@ -2167,20 +2167,25 @@ impl FlowRuntime {
 
         // Fresh catalogue handles for the new plan — a swap can retarget
         // slots onto inputs the assembler has never seen (descriptor
-        // copy-through needs their PSI catalogues).
-        let catalogs = self
-            .flow_manager_weak
-            .upgrade()
-            .map(|fm| collect_psi_catalogs_for_plan(&build.plan, &self.stats, &fm))
-            .unwrap_or_default();
-
+        // copy-through needs their PSI catalogues). Taken and sent under the
+        // lock a take of another flow's input that has started sends that
+        // input's catalogue under ([`Self::take_foreign_demuxers`]), so the
+        // assembler never takes this plan's after a newer one sent meanwhile.
         let (applied, on_air) = tokio::sync::oneshot::channel();
-        permit.send(crate::engine::ts_assembler::PlanCommand::ReplacePlan {
-            plan: build.plan,
-            splice_mode_override,
-            catalogs,
-            applied: Some(applied),
-        });
+        {
+            let _foreign = self.foreign_demuxers.lock().await;
+            let catalogs = self
+                .flow_manager_weak
+                .upgrade()
+                .map(|fm| collect_psi_catalogs_for_plan(&build.plan, &self.stats, &fm))
+                .unwrap_or_default();
+            permit.send(crate::engine::ts_assembler::PlanCommand::ReplacePlan {
+                plan: build.plan,
+                splice_mode_override,
+                catalogs,
+                applied: Some(applied),
+            });
+        }
         // Once the assembler runs the new plan — or has gone — nothing reads
         // the bus channels of the Hitless slots the plan dropped or took to
         // another primary: the assembler's fan-ins for them are cancelled.
