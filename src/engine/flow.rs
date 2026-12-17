@@ -2206,6 +2206,58 @@ impl FlowRuntime {
         }
     }
 
+    /// Whether `input_id` is one of the flow's inputs, as
+    /// [`Self::switch_active_input`] judges it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error `switch_active_input` would for a stranger.
+    pub async fn ensure_input_member(&self, input_id: &str) -> Result<()> {
+        if !self.input_handles.read().await.contains_key(input_id) {
+            bail!(
+                "Flow '{}': cannot switch to input '{}' — not a member of this flow",
+                self.config.config.id,
+                input_id
+            );
+        }
+        Ok(())
+    }
+
+    /// The operator's Take on an assembled flow: hand the assembler
+    /// [`PlanCommand::SwitchActiveInput`](crate::engine::ts_assembler::PlanCommand::SwitchActiveInput)
+    /// and wait for its word that it moves the Switch slots with a leg on
+    /// `new_input_id`, before the caller moves the flow's active input
+    /// ([`Self::switch_active_input`]). `Ok` at once for a flow with no
+    /// assembler.
+    ///
+    /// # Errors
+    ///
+    /// A [`TakeRefused`](crate::engine::ts_assembler::TakeRefused) when nothing
+    /// was switched: `pid_bus_take_stream_type_mismatch` where a slot the Take
+    /// would move has a leg on the input that carries another codec than the
+    /// slot's PMT names (the assembler raises the Warning), and
+    /// `pid_bus_assembler_unresponsive` where the assembler gave no answer
+    /// within [`ASSEMBLER_ACK_TIMEOUT`] (a Warning of that code here). A plain
+    /// error when the assembler has stopped.
+    pub async fn take_on_assembler(
+        &self,
+        new_input_id: &str,
+        splice_mode_override: Option<crate::config::models::SpliceMode>,
+    ) -> Result<()> {
+        let Some(handle) = self.pid_bus_assembler_handle.as_ref() else {
+            return Ok(());
+        };
+        take_on_assembler(
+            &handle.plan_tx,
+            &self.config.config.id,
+            new_input_id,
+            splice_mode_override,
+            &self.event_sender,
+            ASSEMBLER_ACK_TIMEOUT,
+        )
+        .await
+    }
+
     /// Switch the currently active input of a running flow.
     ///
     /// This is a zero-task-restart operation: every input task already runs
@@ -2219,15 +2271,7 @@ impl FlowRuntime {
     /// Returns an error if `new_input_id` is not the ID of one of the flow's
     /// registered inputs.
     pub async fn switch_active_input(&self, new_input_id: &str) -> Result<()> {
-        let handles = self.input_handles.read().await;
-        if !handles.contains_key(new_input_id) {
-            bail!(
-                "Flow '{}': cannot switch to input '{}' — not a member of this flow",
-                self.config.config.id,
-                new_input_id
-            );
-        }
-        drop(handles);
+        self.ensure_input_member(new_input_id).await?;
 
         // No-op when the requested input is already the active one. Re-sending
         // on the `active_input_tx` watch channel would re-run the full switch
@@ -5159,6 +5203,85 @@ async fn reserve_plan_slot<'a>(
         Ok(Err(_)) => bail!("flow '{flow_id}' assembler receiver closed"),
         Err(_) => Err(assembler_unresponsive(flow_id, "queue", timeout, events)),
     }
+}
+
+/// Hand the assembler a Take to `new_input_id` and wait, `timeout` in all
+/// (production: [`ASSEMBLER_ACK_TIMEOUT`]), for room in its queue and for its
+/// word on it ([`FlowRuntime::take_on_assembler`]).
+///
+/// A caller that has the word goes on, and one refused gets the
+/// [`TakeRefused`](crate::engine::ts_assembler::TakeRefused) the assembler
+/// answered. With no word in time it stops waiting and closes its end, and
+/// the assembler, which answers before it moves anything, then makes no
+/// Take: the flow stays as it was, for a Warning
+/// `pid_bus_assembler_unresponsive` (`awaiting: "take"`) and a
+/// `TakeRefused` of that code — unless the word came just as it closed,
+/// which it then goes by.
+async fn take_on_assembler(
+    plan_tx: &tokio::sync::mpsc::Sender<crate::engine::ts_assembler::PlanCommand>,
+    flow_id: &str,
+    new_input_id: &str,
+    splice_mode_override: Option<crate::config::models::SpliceMode>,
+    events: &EventSender,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = match tokio::time::timeout_at(deadline, plan_tx.reserve()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => bail!("flow '{flow_id}' assembler receiver closed"),
+        Err(_) => return Err(take_unanswered(flow_id, new_input_id, timeout, events)),
+    };
+    let (reply, mut word) = tokio::sync::oneshot::channel();
+    permit.send(crate::engine::ts_assembler::PlanCommand::SwitchActiveInput {
+        new_input_id: new_input_id.to_string(),
+        splice_mode_override,
+        reply: Some(reply),
+    });
+    let answer = match tokio::time::timeout_at(deadline, &mut word).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            word.close();
+            match word.try_recv() {
+                Ok(answer) => Ok(answer),
+                Err(_) => return Err(take_unanswered(flow_id, new_input_id, timeout, events)),
+            }
+        }
+    };
+    match answer {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(refused)) => Err(refused.into()),
+        Err(_) => bail!("flow '{flow_id}': the assembler stopped before it answered the Take"),
+    }
+}
+
+/// Raise the Warning `pid_bus_assembler_unresponsive` for a Take to
+/// `new_input_id` the assembler did not answer in `timeout`, and hand back the
+/// [`TakeRefused`](crate::engine::ts_assembler::TakeRefused) of that code to
+/// report: nothing was switched.
+fn take_unanswered(
+    flow_id: &str,
+    new_input_id: &str,
+    timeout: std::time::Duration,
+    events: &EventSender,
+) -> anyhow::Error {
+    let ms = timeout.as_millis();
+    let message = format!(
+        "flow '{flow_id}': Take to '{new_input_id}' refused, nothing switched — the assembler \
+         did not answer it within {ms} ms; to clear the stall, restart the flow"
+    );
+    events.emit_flow_with_details(
+        EventSeverity::Warning,
+        category::FLOW,
+        message.clone(),
+        flow_id,
+        serde_json::json!({
+            "error_code": "pid_bus_assembler_unresponsive",
+            "awaiting": "take",
+            "input_id": new_input_id,
+            "timeout_ms": ms,
+        }),
+    );
+    crate::engine::ts_assembler::TakeRefused { code: "pid_bus_assembler_unresponsive", message }.into()
 }
 
 /// Wait at most `timeout` (production: [`ASSEMBLER_ACK_TIMEOUT`]) for the
@@ -8588,6 +8711,74 @@ mod assembly_plan_tests {
             .expect("nothing reads the channels of a gone assembler");
         let err = reserve_plan_slot(&plan_tx, "f1", &events, wait).await.expect_err("a gone assembler");
         assert_eq!(code(&err), None, "is not a stall");
+    }
+
+    /// A Take on an assembled flow waits a bounded time for its assembler's
+    /// word, and goes by it: made, or refused with the code it answered. An
+    /// assembler with no room or no word in time refuses it with a Warning
+    /// `pid_bus_assembler_unresponsive` (`awaiting: "take"`), and having
+    /// stopped waiting the caller has closed its end, so the assembler, which
+    /// answers before it moves anything, makes no Take it gets to later.
+    #[tokio::test]
+    async fn a_take_waits_for_its_assemblers_word() {
+        use crate::engine::ts_assembler::{PlanCommand, TakeRefused};
+        use std::time::Duration;
+        let wait = Duration::from_millis(50);
+        let (events, mut raised) = crate::manager::events::event_channel();
+        let refused = |e: &anyhow::Error| e.downcast_ref::<TakeRefused>().map(|e| e.code);
+        let take = |plan_tx, answer: Option<Result<(), TakeRefused>>| {
+            let events = events.clone();
+            async move {
+                let (plan_tx, mut assembler): (_, tokio::sync::mpsc::Receiver<PlanCommand>) = plan_tx;
+                let answering = tokio::spawn(async move {
+                    let Some(PlanCommand::SwitchActiveInput { reply: Some(reply), new_input_id, .. }) =
+                        assembler.recv().await
+                    else {
+                        panic!("a Take that asks");
+                    };
+                    assert_eq!(new_input_id, "b");
+                    match answer {
+                        Some(answer) => reply.send(answer).is_ok(),
+                        None => {
+                            // Answered past the caller's wait: not made.
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            reply.send(Ok(())).is_ok()
+                        }
+                    }
+                });
+                let taken = take_on_assembler(&plan_tx, "f1", "b", None, &events, wait).await;
+                (taken, answering.await.expect("the assembler"))
+            }
+        };
+
+        let (taken, made) = take(tokio::sync::mpsc::channel(1), Some(Ok(()))).await;
+        assert!(taken.is_ok() && made, "made");
+        let mismatch = TakeRefused { code: TakeRefused::STREAM_TYPE_MISMATCH, message: "no".into() };
+        let (taken, _) = take(tokio::sync::mpsc::channel(1), Some(Err(mismatch))).await;
+        assert_eq!(refused(&taken.expect_err("refused")), Some(TakeRefused::STREAM_TYPE_MISMATCH));
+        let (taken, made) = take(tokio::sync::mpsc::channel(1), None).await;
+        let err = taken.expect_err("no word in time");
+        assert_eq!(refused(&err), Some("pid_bus_assembler_unresponsive"));
+        assert!(!made, "the late word finds the caller gone, and the Take is not made");
+
+        // No room in the queue.
+        let (plan_tx, _stalled) = tokio::sync::mpsc::channel(1);
+        plan_tx.try_send(PlanCommand::InputClocks(HashMap::new())).expect("room for one");
+        let err = take_on_assembler(&plan_tx, "f1", "b", None, &events, wait).await.expect_err("full");
+        assert_eq!(refused(&err), Some("pid_bus_assembler_unresponsive"));
+        let warnings: Vec<_> = std::iter::from_fn(|| raised.try_recv().ok())
+            .filter(|e| e.severity == EventSeverity::Warning)
+            .filter_map(|e| e.details)
+            .filter(|d| d["error_code"] == "pid_bus_assembler_unresponsive")
+            .map(|d| (d["awaiting"].clone(), d["input_id"].clone()))
+            .collect();
+        assert_eq!(warnings, [("take".into(), "b".into()), ("take".into(), "b".into())]);
+
+        // A gone assembler refuses it as no stall.
+        let (plan_tx, gone) = tokio::sync::mpsc::channel(1);
+        drop(gone);
+        let err = take_on_assembler(&plan_tx, "f1", "b", None, &events, wait).await.expect_err("gone");
+        assert_eq!(refused(&err), None);
     }
 
     /// A Switch slot's own source is its first leg on the input it starts on:

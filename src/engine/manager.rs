@@ -1159,35 +1159,39 @@ impl FlowManager {
         new_input_id: &str,
         splice_mode_override: Option<crate::config::models::SpliceMode>,
     ) -> Result<()> {
+        // The runtime, not the registry's guard on it: a Take on an assembled
+        // flow waits for its assembler.
         let runtime = self
             .flows
             .get(flow_id)
+            .map(|entry| entry.value().clone())
             .ok_or_else(|| anyhow::anyhow!("Flow '{}' is not running", flow_id))?;
         let previous_input_id = runtime.active_input_tx.borrow().clone();
-        runtime.switch_active_input(new_input_id).await?;
-        // PID-bus / Flow Assembly: when the flow has a running assembler,
-        // additionally signal the switch via PlanCommand. The assembler
-        // walks every Switch slot whose leg list contains `new_input_id`,
-        // flips that slot's active-leg pointer, bumps the owning program's
-        // PMT version, and arms DI=1 on the next PCR for the slot's
-        // out_pid. Slots without a matching leg are silently skipped.
+        // PID-bus / Flow Assembly: when the flow has a running assembler, the
+        // Take is its first, and the active input moves only once it has
+        // said it makes it. It walks every Switch slot whose leg list
+        // contains `new_input_id`, flips that slot's active-leg pointer,
+        // bumps the owning program's PMT version, and arms DI=1 on the next
+        // PCR for the slot's out_pid. Slots without a matching leg are
+        // silently skipped. It refuses the whole Take where a slot it would
+        // move has a leg on the input of another codec than the slot's PMT
+        // names (`pid_bus_take_stream_type_mismatch`), and the flow stays as
+        // it was.
         //
         // `splice_mode_override` lets the caller bypass the slot's
         // config-time `splice_mode` for *this one switch* — useful for
         // ad-hoc operator overrides without reconfiguring the flow.
         // The assembler honours the override on a per-call basis; the
         // config-time value remains the slot's default.
-        //
-        // Channel try_send is fine here — channel depth 16 is plenty for
-        // operator-paced switches; if full, the operator can re-Take.
-        if let Some(handle) = runtime.pid_bus_assembler_handle.as_ref() {
-            let _ = handle.plan_tx.try_send(
-                crate::engine::ts_assembler::PlanCommand::SwitchActiveInput {
-                    new_input_id: new_input_id.to_string(),
-                    splice_mode_override,
-                },
-            );
-        } else if let Some(mode) = splice_mode_override {
+        if runtime.pid_bus_assembler_handle.is_some() {
+            // A stranger is refused before the assembler moves anything.
+            runtime.ensure_input_member(new_input_id).await?;
+            runtime.take_on_assembler(new_input_id, splice_mode_override).await?;
+        }
+        runtime.switch_active_input(new_input_id).await?;
+        if runtime.pid_bus_assembler_handle.is_none()
+            && let Some(mode) = splice_mode_override
+        {
             // Passthrough flow: there is no assembler to honour a
             // PES-aligned / forced-PMT-bump splice. The TsContinuityFixer
             // does a plain seamless cut. Surface a Warning so the operator
@@ -2578,6 +2582,68 @@ mod tests {
             then_stop(&fm, checks).await;
         }
         assert!(mismatches(&mut events).is_empty());
+    }
+
+    /// A Take that would put a slot's leg of another codec under the slot's
+    /// PMT is refused whole: the active input stays, nothing goes on air from
+    /// the input, the error carries `pid_bus_take_stream_type_mismatch` and
+    /// the Warning of that code is the one event; no "switched" event says
+    /// otherwise. Once the input's PMT names the slot's codec the same Take
+    /// is made. The active input used to move before the assembler was asked.
+    #[tokio::test]
+    async fn a_take_to_a_leg_of_another_codec_moves_nothing() {
+        use crate::engine::ts_assembler::TakeRefused;
+        use crate::engine::ts_psi_catalog::*;
+        let (fm, mut events) = make_fm_with_events();
+        let legs = ["a", "b"];
+        let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
+        let runtime = fm
+            .create_flow(assembled_flow(42160, &legs, "a", &assembly))
+            .await
+            .expect("a switched program");
+        let catalogue = runtime.stats.per_input_counters.get("b").expect("b's counters").psi_catalog.clone();
+        let seed = move |second: u8| {
+            let stream = |pid: u16, stream_type: u8| CatalogStream {
+                pid,
+                stream_type,
+                codec: "test".to_string(),
+                kind: CatalogStreamKind::Video,
+                descriptors_hex: String::new(),
+            };
+            let program = CatalogProgram {
+                program_number: 1,
+                pmt_pid: 4096,
+                pcr_pid: Some(256),
+                streams: vec![stream(256, 27), stream(257, second)],
+            };
+            PsiCatalogStore::seed_for_test(&catalogue, PsiCatalog { programs: vec![program], last_updated_us: 1 });
+        };
+        let checks = {
+            let (fm, runtime) = (fm.clone(), runtime.clone());
+            async move {
+                plays(&runtime, &["a"]).await;
+                while events.try_recv().is_ok() {}
+                seed(0x24);
+                let err = fm.switch_active_input("f1", "b", None).await.expect_err("refused");
+                let refused = err.downcast_ref::<TakeRefused>().expect("a refused Take");
+                assert_eq!(refused.code, TakeRefused::STREAM_TYPE_MISMATCH);
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "a");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                plays(&runtime, &["a"]).await;
+                let said: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                    .map(|e| (e.severity, e.details.map(|d| d["error_code"].clone()), e.message))
+                    .collect();
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert_eq!(said[0].0, EventSeverity::Warning);
+                assert_eq!(said[0].1, Some(TakeRefused::STREAM_TYPE_MISMATCH.into()));
+
+                seed(27);
+                fm.switch_active_input("f1", "b", None).await.expect("the same Take, matched");
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "b");
+                plays(&runtime, &["b"]).await;
+            }
+        };
+        then_stop(&fm, checks).await;
     }
 
     /// What still does not start: two encoders in one program, or a Switch

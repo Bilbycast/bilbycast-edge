@@ -694,6 +694,13 @@ pub enum PlanCommand {
     /// Slots whose leg list does not include `new_input_id` are left
     /// untouched — per design, `ActivateInput` is silent for slots
     /// that don't speak that source.
+    ///
+    /// Before any slot moves, the Take is judged whole: where a slot it would
+    /// move has a leg on `new_input_id` that carries another codec than the
+    /// slot's PMT names ([`take_codec_mismatches`]), nothing moves, a pending
+    /// splice goes on as it was, and a Warning
+    /// `pid_bus_take_stream_type_mismatch` says why. A leg whose codec is not
+    /// known yet is not judged.
     SwitchActiveInput {
         new_input_id: String,
         /// PES Switch Phase 4. `None` means "honour each slot's
@@ -706,6 +713,10 @@ pub enum PlanCommand {
         /// `splice_mode_override.unwrap_or(slot.splice_mode)` in the
         /// handler.
         splice_mode_override: Option<crate::config::models::SpliceMode>,
+        /// Told whether the Take is made, before anything moves: `Err` for
+        /// one refused. A caller that has stopped waiting has closed it, and
+        /// the Take is then not made. With `None` it is made unasked.
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), TakeRefused>>>,
     },
     /// The flow's clocks, [`AssemblyPlan::clocks`], after an input joined it:
     /// the running plan may have a Switch leg on that input.
@@ -1736,7 +1747,38 @@ async fn run_assembler(
                     PlanCommand::SwitchActiveInput {
                         new_input_id,
                         splice_mode_override,
+                        reply,
                     } => {
+                        // Judged whole before anything moves, the PES-aligned
+                        // path included: one slot whose leg on the input
+                        // carries another codec than its PMT names refuses it.
+                        let mismatches = take_codec_mismatches(
+                            &plan,
+                            &catalogs,
+                            &es_info_by_slot,
+                            &active_leg_input,
+                            &new_input_id,
+                        );
+                        if !mismatches.is_empty() {
+                            let refused =
+                                refuse_take(&event_sender, &flow_id, &new_input_id, &mismatches);
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(refused));
+                            }
+                            continue;
+                        }
+                        // Answered before it is made: a caller that has stopped
+                        // waiting has closed its end, and reports the Take as not
+                        // made, so it is not.
+                        if let Some(reply) = reply
+                            && reply.send(Ok(())).is_err()
+                        {
+                            tracing::warn!(
+                                "Flow '{flow_id}': Take to '{new_input_id}' not made — its \
+                                 caller stopped waiting for the assembler"
+                            );
+                            continue;
+                        }
                         // Walk every switch slot. If its leg list
                         // contains `new_input_id`, route by the slot's
                         // config-time `splice_mode`:
@@ -3724,20 +3766,8 @@ fn refresh_slot_es_info(
             let key = slot.out_pid;
             // `Some(bytes)` = source ES found in its catalogue (bytes may
             // legitimately be empty); `None` = no catalogue / ES missing.
-            let resolved: Option<Vec<u8>> = catalogs
-                .get(&slot.source.0)
-                .and_then(|store| store.load())
-                .and_then(|cat| {
-                    cat.programs
-                        .iter()
-                        .flat_map(|p| p.streams.iter())
-                        .find(|s| s.pid == slot.source.1)
-                        .map(|s| {
-                            crate::engine::ts_psi_catalog::hex_decode(&s.descriptors_hex)
-                                .unwrap_or_default()
-                        })
-                })
-                .map(|raw| filter_es_descriptors(&raw));
+            let resolved: Option<Vec<u8>> =
+                observed_source_entry(catalogs, &slot.source).map(|(_, descriptors)| descriptors);
             let bytes = match resolved {
                 Some(b) => b,
                 None if keep_on_miss(slot) => {
@@ -3780,6 +3810,209 @@ fn observed_source_stream_type(
             .find(|s| s.pid == source.1)
             .map(|s| s.stream_type)
     })
+}
+
+/// [`observed_source_stream_type`] with the ES descriptors the input's PMT has
+/// for `source`, as far as an assembled PMT copies them through
+/// ([`filter_es_descriptors`]).
+fn observed_source_entry(
+    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+    source: &(String, u16),
+) -> Option<(u8, Vec<u8>)> {
+    let cat = catalogs.get(&source.0)?.load()?;
+    let stream = cat.programs.iter().flat_map(|p| p.streams.iter()).find(|s| s.pid == source.1)?;
+    let raw = crate::engine::ts_psi_catalog::hex_decode(&stream.descriptors_hex).unwrap_or_default();
+    Some((stream.stream_type, filter_es_descriptors(&raw)))
+}
+
+/// Whether an ES whose PMT entry is `leg`, a `(stream_type, ES descriptors)`,
+/// carries the codec the PMT entry `slot` names, as a Take judges it
+/// ([`take_codec_mismatches`]): its stream_type, save that
+///
+/// - of two DVB private ES (`0x06`) the codec is the one their descriptors
+///   name ([`crate::engine::ts_parse::descriptor_audio_kind`]: AC-3, E-AC-3,
+///   DTS, AAC, and the registration forms), and two whose descriptors name
+///   different codecs differ. One whose descriptors name none (teletext,
+///   subtitles, or descriptors not read yet) is not told apart from the other;
+/// - DVB AC-3, E-AC-3 and AAC-LATM carriage under `0x06` is the codec ATSC and
+///   MPEG carry under `0x81`, `0x87` and `0x11`.
+fn carries_codec_of(slot: (u8, &[u8]), leg: (u8, &[u8])) -> bool {
+    use crate::engine::ts_parse::{descriptor_audio_kind, PrivateEsAudioKind};
+    let carried_as = |descriptors: &[u8]| match descriptor_audio_kind(descriptors)? {
+        PrivateEsAudioKind::Ac3 => Some(0x81),
+        PrivateEsAudioKind::Eac3 => Some(0x87),
+        PrivateEsAudioKind::AacLatm => Some(0x11),
+        _ => None,
+    };
+    match (slot, leg) {
+        ((0x06, slot), (0x06, leg)) => {
+            match (descriptor_audio_kind(slot), descriptor_audio_kind(leg)) {
+                (Some(slot), Some(leg)) => slot == leg,
+                _ => true,
+            }
+        }
+        ((0x06, private), (other, _)) | ((other, _), (0x06, private)) => {
+            carried_as(private) == Some(other)
+        }
+        ((slot, _), (leg, _)) => slot == leg,
+    }
+}
+
+/// A Switch slot a Take would move onto a leg whose live codec is not the one
+/// the slot's PMT names ([`take_codec_mismatches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TakeCodecMismatch {
+    program_number: u16,
+    out_pid: u16,
+    /// What the slot's PMT says it carries, and the codec that names.
+    slot_stream_type: u8,
+    slot_codec: String,
+    /// The leg the Take puts on air, and what its input's PMT says it carries.
+    leg: (String, u16),
+    leg_stream_type: u8,
+    leg_codec: String,
+}
+
+/// The Switch slots of `plan` a Take to `new_input_id` would move onto a leg
+/// that carries another codec than the slot's PMT names ([`carries_codec_of`]).
+/// The assembler refuses such a Take whole: a decoder downstream, bound to the
+/// codec the PMT names, would be fed the other one.
+///
+/// A slot the Take moves is one with a leg on the input that is on another
+/// input now. What its PMT names is its `stream_type` in the running plan,
+/// the byte its PMT carries ([`reconcile_slot_stream_types`] leaves Switch
+/// slots as declared), with the descriptors it goes out with (`es_info`,
+/// its initial leg's). Its leg on the input is the one
+/// that would forward ([`AssemblySlot::source_on`]), and what that carries is
+/// what the input's PMT says now, from its PSI catalogue. A leg whose input's
+/// PMT has not been read, or does not list the leg's PID, is not known: it
+/// is not judged, and the Take moves its slot onto it as it did before the
+/// check, with no event.
+fn take_codec_mismatches(
+    plan: &AssemblyPlan,
+    catalogs: &HashMap<String, Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+    es_info: &HashMap<u16, Vec<u8>>,
+    active_leg_input: &HashMap<u16, String>,
+    new_input_id: &str,
+) -> Vec<TakeCodecMismatch> {
+    let codec = |stream_type: u8, descriptors: &[u8]| {
+        crate::engine::ts_psi_catalog::classify_stream(stream_type, descriptors).0
+    };
+    let mut mismatches = Vec::new();
+    for prog in &plan.programs {
+        for slot in prog.slots.iter().filter(|s| s.switch_legs.is_some()) {
+            if active_leg_input.get(&slot.out_pid).map(String::as_str) == Some(new_input_id) {
+                continue;
+            }
+            let Some(leg) = slot.source_on(new_input_id) else {
+                continue;
+            };
+            let Some((leg_stream_type, leg_descriptors)) = observed_source_entry(catalogs, leg) else {
+                continue;
+            };
+            let slot_descriptors = es_info.get(&slot.out_pid).map_or(&[][..], Vec::as_slice);
+            if carries_codec_of((slot.stream_type, slot_descriptors), (leg_stream_type, &leg_descriptors)) {
+                continue;
+            }
+            mismatches.push(TakeCodecMismatch {
+                program_number: prog.program_number,
+                out_pid: slot.out_pid,
+                slot_stream_type: slot.stream_type,
+                slot_codec: codec(slot.stream_type, slot_descriptors),
+                leg: leg.clone(),
+                leg_stream_type,
+                leg_codec: codec(leg_stream_type, &leg_descriptors),
+            });
+        }
+    }
+    mismatches
+}
+
+/// A Take ([`PlanCommand::SwitchActiveInput`]) that was not made: nothing it
+/// would have moved moved. `code` is the `error_code` its caller answers
+/// with: [`TakeRefused::STREAM_TYPE_MISMATCH`] from the assembler, or
+/// `pid_bus_assembler_unresponsive` from a caller that had no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeRefused {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl TakeRefused {
+    /// A slot the Take would move has a leg on its input that carries
+    /// another codec than the slot's PMT names ([`take_codec_mismatches`]).
+    pub const STREAM_TYPE_MISMATCH: &'static str = "pid_bus_take_stream_type_mismatch";
+}
+
+impl std::fmt::Display for TakeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TakeRefused {}
+
+/// Refuse a Take to `new_input_id` for `mismatches`, which are not empty: a
+/// Warning `pid_bus_take_stream_type_mismatch` naming the first slot, with
+/// every one in `details.mismatches`, and the [`TakeRefused`] to answer with.
+fn refuse_take(
+    event_sender: &Option<crate::manager::events::EventSender>,
+    flow_id: &str,
+    new_input_id: &str,
+    mismatches: &[TakeCodecMismatch],
+) -> TakeRefused {
+    let first = &mismatches[0];
+    let more = match mismatches.len() - 1 {
+        0 => String::new(),
+        1 => "; one more slot's leg on it differs too".to_string(),
+        n => format!("; {n} more slots' legs on it differ too"),
+    };
+    let message = format!(
+        "Flow '{flow_id}': Take to '{new_input_id}' refused, nothing switched — program {} \
+         out_pid 0x{:04X} goes out as stream_type 0x{:02X} ({}), and its leg on '{new_input_id}', \
+         PID 0x{:04X}, carries 0x{:02X} ({}){more}. A decoder bound to the one would be fed the \
+         other: give the slot legs of one codec",
+        first.program_number,
+        first.out_pid,
+        first.slot_stream_type,
+        first.slot_codec,
+        first.leg.1,
+        first.leg_stream_type,
+        first.leg_codec,
+    );
+    let entry = |m: &TakeCodecMismatch| {
+        serde_json::json!({
+            "program_number": m.program_number,
+            "out_pid": m.out_pid,
+            "source_pid": m.leg.1,
+            "slot_stream_type": m.slot_stream_type,
+            "slot_codec": m.slot_codec,
+            "leg_stream_type": m.leg_stream_type,
+            "leg_codec": m.leg_codec,
+        })
+    };
+    tracing::warn!("{message}");
+    if let Some(events) = event_sender {
+        events.emit_flow_with_details(
+            crate::manager::events::EventSeverity::Warning,
+            crate::manager::events::category::FLOW,
+            message.clone(),
+            flow_id,
+            serde_json::json!({
+                "error_code": TakeRefused::STREAM_TYPE_MISMATCH,
+                "input_id": new_input_id,
+                "program_number": first.program_number,
+                "out_pid": first.out_pid,
+                "source_pid": first.leg.1,
+                "slot_stream_type": first.slot_stream_type,
+                "slot_codec": first.slot_codec,
+                "leg_stream_type": first.leg_stream_type,
+                "leg_codec": first.leg_codec,
+                "mismatches": mismatches.iter().map(entry).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    TakeRefused { code: TakeRefused::STREAM_TYPE_MISMATCH, message }
 }
 
 /// Say, of each Switch slot of `plan` with more than one leg on an input,
@@ -6551,6 +6784,7 @@ mod tests {
             .send(PlanCommand::SwitchActiveInput {
                 new_input_id: "srt-backup".to_string(),
                 splice_mode_override: None,
+                reply: None,
             })
             .await
             .unwrap();
@@ -6778,6 +7012,7 @@ mod tests {
             .send(PlanCommand::SwitchActiveInput {
                 new_input_id: "srt-backup".to_string(),
                 splice_mode_override: None,
+                reply: None,
             })
             .await
             .unwrap();
@@ -6845,6 +7080,7 @@ mod tests {
             let take = PlanCommand::SwitchActiveInput {
                 new_input_id: input.to_string(),
                 splice_mode_override: mode,
+                reply: None,
             };
             self.handle.plan_tx.send(take).await.unwrap();
         }
@@ -8064,7 +8300,8 @@ mod tests {
     }
 
     /// The catalogue of an input with `programs`, each its PCR PID and the PIDs
-    /// of its streams.
+    /// of its streams: AAC on PID 0x101, as [`switched_program`] has it, H.264
+    /// on every other, so a Take finds the codec its slot names.
     fn pcr_catalogue(
         programs: &[(Option<u16>, &[u16])],
     ) -> Arc<crate::engine::ts_psi_catalog::PsiCatalogStore> {
@@ -8081,9 +8318,9 @@ mod tests {
         use crate::engine::ts_psi_catalog::*;
         let stream = |pid: &u16| CatalogStream {
             pid: *pid,
-            stream_type: 0x1B,
+            stream_type: if *pid == 0x101 { 0x0F } else { 0x1B },
             codec: "test".to_string(),
-            kind: CatalogStreamKind::Video,
+            kind: if *pid == 0x101 { CatalogStreamKind::Audio } else { CatalogStreamKind::Video },
             descriptors_hex: String::new(),
         };
         let program = |(i, (pcr_pid, pids)): (usize, &(Option<u16>, &[u16]))| CatalogProgram {
@@ -9668,5 +9905,201 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0]["input_id"], "b");
         assert_eq!(said[0]["ignored_source_pids"], serde_json::json!([0x104, 0x105]));
+    }
+
+    // ── A Take to a leg of another codec ─────────────────────────────────
+
+    /// A catalogue of one program of `streams`, `(PID, stream_type, ES
+    /// descriptors in hex)`.
+    fn codec_catalogue(streams: &[(u16, u8, &str)]) -> Arc<PsiCatalogStore> {
+        let store = Arc::new(PsiCatalogStore::new());
+        seed_codecs(&store, streams);
+        store
+    }
+
+    fn seed_codecs(store: &PsiCatalogStore, streams: &[(u16, u8, &str)]) {
+        let streams = streams
+            .iter()
+            .map(|(pid, stream_type, descriptors)| CatalogStream {
+                pid: *pid,
+                stream_type: *stream_type,
+                codec: "test".to_string(),
+                kind: CatalogStreamKind::Audio,
+                descriptors_hex: descriptors.to_string(),
+            })
+            .collect();
+        let program = CatalogProgram { program_number: 1, pmt_pid: 0x1000, pcr_pid: None, streams };
+        PsiCatalogStore::seed_for_test(store, PsiCatalog { programs: vec![program], last_updated_us: 1 });
+    }
+
+    /// The codec a Take compares: the stream_type, and of two DVB private
+    /// ES the codec their descriptors name, where both name one; DVB AC-3,
+    /// E-AC-3 and AAC carriage is the ATSC / MPEG carriage of that codec.
+    #[test]
+    fn a_take_compares_the_codec_the_pmt_names() {
+        let (ac3, eac3, aac, dts) = (&[0x6A, 0x00][..], &[0x7A, 0x00][..], &[0x7C, 0x00][..], &[0x7B, 0x00][..]);
+        let reg_ac3 = &[0x05, 0x04, b'A', b'C', b'-', b'3'][..];
+        let teletext = &[0x56, 0x00][..];
+        for (slot, leg, same) in [
+            ((0x1B, &[][..]), (0x1B, &[][..]), true),
+            ((0x1B, &[][..]), (0x24, &[][..]), false),
+            ((0x0F, &[][..]), (0x03, &[][..]), false),
+            ((0x06, ac3), (0x06, ac3), true),
+            ((0x06, ac3), (0x06, reg_ac3), true),
+            ((0x06, ac3), (0x06, eac3), false),
+            ((0x06, ac3), (0x06, dts), false),
+            ((0x06, ac3), (0x06, teletext), true),
+            ((0x06, &[][..]), (0x06, eac3), true),
+            ((0x81, &[][..]), (0x06, ac3), true),
+            ((0x06, ac3), (0x81, &[][..]), true),
+            ((0x87, &[][..]), (0x06, eac3), true),
+            ((0x11, &[][..]), (0x06, aac), true),
+            ((0x87, &[][..]), (0x06, ac3), false),
+            ((0x06, dts), (0x82, &[][..]), false),
+            ((0x06, &[][..]), (0x81, &[][..]), false),
+            ((0x0F, &[][..]), (0x06, aac), false),
+        ] {
+            assert_eq!(carries_codec_of(slot, leg), same, "{slot:02X?} against {leg:02X?}");
+        }
+    }
+
+    /// The slots a Take would move onto a leg of another codec: by what each
+    /// PMT says, the slot's as it goes out; not a slot on the input already,
+    /// not one with no leg there, and not a leg whose PMT has not come.
+    #[test]
+    fn a_take_judges_the_slots_it_moves() {
+        let plan = one_program(vec![
+            switch_slot(&["a", "b"], 0x100, 0x200, 0x06),
+            switch_slot(&["a", "b"], 0x101, 0x201, 0x0F),
+            switch_slot(&["a", "c"], 0x102, 0x202, 0x0F),
+            slot("b", 0x103, 0x203, 0x1B),
+        ]);
+        let es_info = HashMap::from([(0x200, vec![0x6A, 0x00])]);
+        let on_a: HashMap<u16, String> =
+            [0x200, 0x201, 0x202].into_iter().map(|pid| (pid, "a".to_string())).collect();
+        let judged = |b: &[(u16, u8, &str)], on: &HashMap<u16, String>| {
+            let catalogs = HashMap::from([("b".to_string(), codec_catalogue(b))]);
+            take_codec_mismatches(&plan, &catalogs, &es_info, on, "b")
+                .into_iter()
+                .map(|m| (m.out_pid, m.slot_stream_type, m.leg_stream_type))
+                .collect::<Vec<_>>()
+        };
+        let pinned = (0x103, 0x02, "");
+        assert_eq!(judged(&[(0x100, 0x06, "6A00"), (0x101, 0x0F, ""), pinned], &on_a), []);
+        assert_eq!(judged(&[(0x100, 0x81, ""), (0x101, 0x0F, ""), pinned], &on_a), []);
+        assert_eq!(
+            judged(&[(0x100, 0x06, "7A00"), (0x101, 0x03, ""), pinned], &on_a),
+            [(0x200, 0x06, 0x06), (0x201, 0x0F, 0x03)]
+        );
+        assert_eq!(judged(&[(0x101, 0x03, "")], &on_a), [(0x201, 0x0F, 0x03)], "0x100 not known");
+        let mut on_b = on_a.clone();
+        on_b.insert(0x201, "b".to_string());
+        assert_eq!(judged(&[(0x100, 0x06, "6A00"), (0x101, 0x03, "")], &on_b), [], "on b already");
+        assert!(take_codec_mismatches(&plan, &HashMap::new(), &es_info, &on_a, "b").is_empty());
+    }
+
+    impl Rig {
+        /// A Take to `input`, and what the assembler answers.
+        async fn take_answered(
+            &self,
+            input: &str,
+            mode: Option<crate::config::models::SpliceMode>,
+        ) -> Result<(), TakeRefused> {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let take = PlanCommand::SwitchActiveInput {
+                new_input_id: input.to_string(),
+                splice_mode_override: mode,
+                reply: Some(reply),
+            };
+            self.handle.plan_tx.send(take).await.unwrap();
+            answer.await.expect("an answer")
+        }
+    }
+
+    /// A Take that would move a slot onto a leg carrying another codec than
+    /// the slot's PMT names moves nothing, the slots whose legs match
+    /// included, whichever way the slots splice, and says why once. A Take
+    /// the leg's PMT matches again is made.
+    #[tokio::test]
+    async fn a_take_to_a_leg_of_another_codec_is_refused_whole() {
+        use crate::config::models::SpliceMode;
+        let code = TakeRefused::STREAM_TYPE_MISMATCH;
+        for (plan, mode) in [
+            (one_clock(switched_program()), None),
+            (pes_aligned(one_clock(switched_program()), 60_000), None),
+            (one_clock(switched_program()), Some(SpliceMode::PesAligned)),
+        ] {
+            let b = codec_catalogue(&[(0x100, 0x1B, ""), (0x101, 0x03, "")]);
+            let catalogs = HashMap::from([("b".to_string(), b.clone())]);
+            let mut rig = Rig::start_with(plan, None, catalogs).await;
+            assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
+            let version = rig.versions(&[0x1000]).await;
+
+            let refused = rig.take_answered("b", mode).await.expect_err("refused");
+            assert_eq!(refused.code, code);
+            let said = rig.raised(code);
+            assert_eq!(said.len(), 1, "{said:?}");
+            let d = &said[0];
+            assert_eq!(
+                (&d["input_id"], &d["program_number"], &d["out_pid"], &d["source_pid"]),
+                (&"b".into(), &1.into(), &0x201.into(), &0x101.into())
+            );
+            assert_eq!((&d["slot_stream_type"], &d["leg_stream_type"]), (&0x0F.into(), &0x03.into()));
+            assert_eq!(d["mismatches"].as_array().map(Vec::len), Some(1));
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(rig.plays(&["a"]), "nothing moved");
+            assert_eq!(feed(&mut rig, "b", 93_600, 0).await, [0u16; 0], "b is off air");
+            assert_eq!(feed(&mut rig, "a", 93_600, 2).await, [0x200, 0x201], "a plays on");
+            assert_eq!(rig.versions(&[0x1000]).await, version, "the PMT as it was");
+            assert!(rig.raised("pes_splice_degraded").is_empty());
+            assert!(rig.raised("pes_splice_timeout").is_empty());
+
+            // A splice waits for b's video to reach a picture it can take;
+            // its audio goes over at the PES aligned to a's.
+            seed_codecs(&b, &[(0x100, 0x1B, ""), (0x101, 0x0F, "")]);
+            assert_eq!(rig.take_answered("b", mode).await, Ok(()));
+            feed(&mut rig, "a", 97_200, 0).await;
+            assert!(!feed(&mut rig, "b", 97_200, 2).await.is_empty(), "b goes on air");
+            until("the cut", || rig.on_air.contains("b")).await;
+            assert!(rig.raised(code).is_empty());
+        }
+    }
+
+    /// A leg whose input's PMT has not come, or does not list its PID, is not
+    /// known, and the Take moves its slot as it did.
+    #[tokio::test]
+    async fn a_take_to_a_leg_not_known_yet_is_made() {
+        for catalogs in [
+            HashMap::new(),
+            HashMap::from([("b".to_string(), Arc::new(PsiCatalogStore::new()))]),
+            HashMap::from([("b".to_string(), codec_catalogue(&[(0x1FF, 0x03, "")]))]),
+        ] {
+            let mut rig = Rig::start_with(one_clock(switched_program()), None, catalogs).await;
+            assert_eq!(rig.take_answered("b", None).await, Ok(()));
+            until("the cut", || rig.plays(&["b"])).await;
+            assert_eq!(feed(&mut rig, "b", 90_000, 2).await, [0x200, 0x201]);
+            assert!(rig.raised(TakeRefused::STREAM_TYPE_MISMATCH).is_empty());
+        }
+    }
+
+    /// A Take whose caller has stopped waiting is not made: the caller
+    /// reports it as not made.
+    #[tokio::test]
+    async fn a_take_nobody_waits_for_is_not_made() {
+        let mut rig = Rig::start(one_clock(switched_program())).await;
+        let release = rig.stall().await;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let take = PlanCommand::SwitchActiveInput {
+            new_input_id: "b".to_string(),
+            splice_mode_override: None,
+            reply: Some(reply),
+        };
+        rig.handle.plan_tx.send(take).await.unwrap();
+        drop(answer);
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rig.plays(&["a"]), "not made");
+        assert_eq!(feed(&mut rig, "a", 90_000, 2).await, [0x200, 0x201]);
     }
 }
