@@ -1967,12 +1967,18 @@ async fn run_assembler(
                         flat[slot_idx] = None;
                         continue;
                     }
-                    // Upstream publisher dropped — the input task that
-                    // owns this `(input_id, source_pid)` channel exited.
-                    // Most commonly the owning flow was stopped while
-                    // sibling flows still reference its inputs via
-                    // assembly slots (the "input-host flow" pattern). The
-                    // operator needs to see why output went silent.
+                    // The slot's bus channel closed under its fan-in. Not
+                    // an input's: the bus keeps those for the life of the
+                    // node, so an input that stops — its flow stopped, an
+                    // input-host flow's included — stalls its slots
+                    // (`pid_bus_slot_stalled`) and they resume when it runs
+                    // again. What can close is a Hitless slot's merger
+                    // output, released once its merger has gone for good,
+                    // which a restart of this flow alone starts again. The
+                    // fan-in is not replaced here; a plan swap that keeps
+                    // the slot subscribes it again, which for a released
+                    // merger output is closed once more. The operator needs
+                    // to see why output went silent.
                     if let Some(es_) = &event_sender {
                         es_.emit_flow_with_details(
                             crate::manager::events::EventSeverity::Warning,
@@ -1980,7 +1986,7 @@ async fn run_assembler(
                             format!(
                                 "Flow '{flow_id}': assembly slot source disappeared — \
                                  input '{}' source_pid 0x{:04X} (program {} out_pid 0x{:04X}). \
-                                 Most likely the owning flow stopped; restart it to recover.",
+                                 Restart this flow to recover the slot.",
                                 slot.source.0,
                                 slot.source.1,
                                 slot_program_number,
@@ -2919,7 +2925,8 @@ async fn run_assembler(
                                 "Flow '{flow_id}': assembly slot stalled — no ES data from \
                                  input '{}' source_pid 0x{:04X} for {} s (program {} \
                                  out_pid 0x{:04X}). Outputs carry PSI-only for this slot \
-                                 until the source resumes",
+                                 until the source resumes: for an input another flow owns, \
+                                 when that flow runs it again",
                                 s.input_id,
                                 s.source_pid,
                                 s.seconds_since_data,
@@ -6838,9 +6845,14 @@ mod tests {
         }
 
         fn raised(&mut self, code: &str) -> Vec<serde_json::Value> {
+            self.said(code).into_iter().map(|(details, _)| details).collect()
+        }
+
+        /// [`Self::raised`], with each event's text.
+        fn said(&mut self, code: &str) -> Vec<(serde_json::Value, String)> {
             std::iter::from_fn(|| self.events.try_recv().ok())
-                .filter_map(|e| e.details)
-                .filter(|d| d["error_code"] == code)
+                .filter_map(|e| Some((e.details?, e.message)))
+                .filter(|(d, _)| d["error_code"] == code)
                 .collect()
         }
     }
@@ -9182,14 +9194,15 @@ mod tests {
         drop(sender);
         let mut closed = Vec::new();
         for _ in 0..100 {
-            closed = rig.raised("pid_bus_slot_source_closed");
+            closed = rig.said("pid_bus_slot_source_closed");
             if !closed.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let (details, text): (Vec<_>, Vec<_>) = closed.into_iter().unzip();
         assert_eq!(
-            closed,
+            details,
             [serde_json::json!({
                 "error_code": "pid_bus_slot_source_closed",
                 "program_number": 9,
@@ -9198,6 +9211,9 @@ mod tests {
                 "source_pid": 0x100,
             })]
         );
+        // What brings the slot back: not a restart of the input's flow, which
+        // a closed channel is not of.
+        assert!(text[0].ends_with("Restart this flow to recover the slot."), "{text:?}");
         // The next swap reads it again.
         plan.programs.reverse();
         rig.replace(plan).await;
