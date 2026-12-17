@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
@@ -114,6 +114,8 @@ pub struct FlowManager {
     /// that mirrors the operator-facing "this input is offline"
     /// state, not a panic.
     input_publishers: DashMap<String, Arc<NodeInputPublisher>>,
+    /// The last [`NodeInputPublisher::generation`] handed out, node-wide.
+    publisher_generation: AtomicU64,
     /// Refcounted per-input `TsEsDemuxer` registry (PES Switch
     /// Phase 2.1). When a flow's assembly references `input_id`, it
     /// calls [`Self::acquire_demuxer`] which returns a
@@ -146,6 +148,10 @@ pub struct NodeInputPublisher {
     /// and read the same snapshot. Non-TS inputs spawn no observer
     /// (gated on `InputConfig::is_ts_carrier`); the store stays empty.
     pub psi_catalog: Arc<PsiCatalogStore>,
+    /// Which registration this is: every [`FlowManager::register_input_publisher`]
+    /// takes a new one, larger than any before it on the node. A demuxer
+    /// records the one it subscribed to ([`DemuxerSlot::generation`]).
+    pub generation: u64,
 }
 
 /// One node-wide refcounted `TsEsDemuxer` task. The owning
@@ -173,6 +179,9 @@ pub struct DemuxerSlot {
     /// Input ID this demuxer is fed by. Persisted on the slot for
     /// the cleanup path on `release_demuxer`.
     input_id: String,
+    /// The [`NodeInputPublisher::generation`] of the publisher the task
+    /// subscribed to: the only one it ever reads.
+    generation: u64,
 }
 
 /// RAII handle returned by [`FlowManager::acquire_demuxer`]. Dropping
@@ -186,8 +195,9 @@ pub struct DemuxerHandle {
 
 impl DemuxerHandle {
     /// A token cancelled once this demuxer has stopped: its last holder let
-    /// it go, or its input's publisher went away (an owning flow that
-    /// stopped or restarted), which ends the task for good.
+    /// it go, its input's publisher went away (an owning flow that stopped
+    /// or restarted), which ends the task for good, or another publisher of
+    /// its input registered ([`FlowManager::register_input_publisher`]).
     pub fn stopped(&self) -> CancellationToken {
         self.slot.cancel.clone()
     }
@@ -274,6 +284,7 @@ impl FlowManager {
             webrtc_sessions,
             node_es_bus: Arc::new(NodeEsBus::new()),
             input_publishers: DashMap::new(),
+            publisher_generation: AtomicU64::new(0),
             demuxers: DashMap::new(),
             leg_holds: Default::default(),
         }
@@ -324,6 +335,14 @@ impl FlowManager {
     /// Idempotent on the publisher slot: re-registering an `input_id`
     /// replaces the previous broadcast `Sender` so cross-flow
     /// consumers attaching afterwards see the new owner's bytes.
+    ///
+    /// The input's demuxer, if one runs on an earlier publisher, is ended
+    /// here ([`DemuxerHandle::stopped`]): it reads that publisher alone and
+    /// can never follow, and its own task may not see the old channel close
+    /// for a while yet — not until the last of the old run's senders goes,
+    /// which a slow input task can hold past its flow's stop. Left running
+    /// until then, it would be taken for live by the next consumer of the
+    /// input and by every holder judging whether to take it again.
     #[allow(dead_code)]
     pub fn register_input_publisher(
         &self,
@@ -331,24 +350,42 @@ impl FlowManager {
         sender: broadcast::Sender<RtpPacket>,
     ) -> Arc<PsiCatalogStore> {
         // `entry` keeps it atomic against concurrent register calls for
-        // the same input id (e.g. a flow stop+restart racing).
-        let entry = self
-            .input_publishers
-            .entry(input_id.to_string())
-            .and_modify(|existing| {
-                let psi = Arc::clone(&existing.psi_catalog);
-                *existing = Arc::new(NodeInputPublisher {
-                    sender: sender.clone(),
-                    psi_catalog: psi,
-                });
-            })
-            .or_insert_with(|| {
-                Arc::new(NodeInputPublisher {
-                    sender: sender.clone(),
-                    psi_catalog: Arc::new(PsiCatalogStore::new()),
+        // the same input id (e.g. a flow stop+restart racing), and the
+        // generation taken under it orders them.
+        let (psi_catalog, generation) = {
+            let entry = self
+                .input_publishers
+                .entry(input_id.to_string())
+                .and_modify(|existing| {
+                    let psi = Arc::clone(&existing.psi_catalog);
+                    *existing = Arc::new(NodeInputPublisher {
+                        sender: sender.clone(),
+                        psi_catalog: psi,
+                        generation: self.publisher_generation.fetch_add(1, Ordering::AcqRel) + 1,
+                    });
                 })
-            });
-        Arc::clone(&entry.value().psi_catalog)
+                .or_insert_with(|| {
+                    Arc::new(NodeInputPublisher {
+                        sender: sender.clone(),
+                        psi_catalog: Arc::new(PsiCatalogStore::new()),
+                        generation: self.publisher_generation.fetch_add(1, Ordering::AcqRel) + 1,
+                    })
+                });
+            (Arc::clone(&entry.value().psi_catalog), entry.value().generation)
+        };
+        // Taken once the publisher entry is let go: `acquire_demuxer` holds
+        // a demuxer entry while it reads the publishers, so holding both
+        // here the other way round could deadlock. A demuxer built from
+        // this publisher meanwhile has its generation, and is left alone.
+        let stale = self
+            .demuxers
+            .get(input_id)
+            .map(|slot| Arc::clone(slot.value()))
+            .filter(|slot| slot.generation < generation);
+        if let Some(slot) = stale {
+            slot.cancel.cancel();
+        }
+        psi_catalog
     }
 
     /// Unregister an input's publisher when the owning flow stops.
@@ -409,7 +446,9 @@ impl FlowManager {
         // *replaces* that sender when an input restarts — an already
         // attached demuxer can never follow. The task therefore cancels
         // its own token on every exit path (see the demuxer consumer in
-        // `flow.rs`), and a cancelled slot is treated as absent here so
+        // `flow.rs`), `register_input_publisher` cancels it as soon as a
+        // newer publisher replaces its own, and a cancelled slot is
+        // treated as absent here so
         // the entry is rebuilt against the live publisher. Without this,
         // a slot whose task has exited stays mapped forever and every
         // later consumer of that input adopts the corpse and goes silent.
@@ -450,7 +489,10 @@ impl FlowManager {
     where
         F: FnOnce(broadcast::Receiver<RtpPacket>, CancellationToken) -> Option<JoinHandle<()>>,
     {
-        let rx = self.subscribe_input(input_id)?;
+        let (rx, generation) = self
+            .input_publishers
+            .get(input_id)
+            .map(|e| (e.value().sender.subscribe(), e.value().generation))?;
         let cancel = CancellationToken::new();
         let join = spawn_fn(rx, cancel.clone())?;
         Some(Arc::new(DemuxerSlot {
@@ -458,6 +500,7 @@ impl FlowManager {
             cancel,
             refcount: AtomicUsize::new(0),
             input_id: input_id.to_string(),
+            generation,
         }))
     }
 
@@ -1814,6 +1857,48 @@ mod tests {
             fm.demuxers.contains_key("in-a"),
             "dropping a stale handle must not remove the live successor"
         );
+    }
+
+    /// A demuxer whose input's publisher a restart replaced is ended at the
+    /// new publisher's registration, though the old channel has not closed:
+    /// the next consumer gets a demuxer of the new publisher, and a holder of
+    /// the old one is told. A demuxer of the new publisher is left alone by a
+    /// registration that comes after it. Before, the old one ran on until the
+    /// last sender of the old run went — past its flow's stop when an input
+    /// task was slow to end — and was adopted meanwhile, silent for good.
+    #[tokio::test]
+    async fn a_new_publisher_ends_the_demuxer_of_the_one_before() {
+        let fm = make_fm();
+        let (tx, _rx) = broadcast::channel::<RtpPacket>(8);
+        let old_sender = tx.clone();
+        fm.register_input_publisher("in-a", tx);
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let spawn_fn = |spawned: Arc<AtomicUsize>| {
+            move |_rx: broadcast::Receiver<RtpPacket>, cancel: CancellationToken| -> Option<JoinHandle<()>> {
+                spawned.fetch_add(1, Ordering::Relaxed);
+                Some(tokio::spawn(async move { cancel.cancelled().await }))
+            }
+        };
+        let held = fm.acquire_demuxer("in-a", spawn_fn(spawned.clone())).expect("first acquire");
+
+        // The input restarts; a sender of its old run is still alive.
+        let (tx2, _rx2) = broadcast::channel::<RtpPacket>(8);
+        fm.register_input_publisher("in-a", tx2);
+        assert!(held.stopped().is_cancelled(), "its holder is told it has ended");
+        let fresh = fm.acquire_demuxer("in-a", spawn_fn(spawned.clone())).expect("acquire");
+        assert_eq!(spawned.load(Ordering::Relaxed), 2, "a demuxer of the new publisher");
+        assert!(!Arc::ptr_eq(&fresh.slot, &held.slot));
+        assert!(!fresh.stopped().is_cancelled(), "not ended by the registration before it");
+        drop(old_sender);
+
+        // Registered again, even with nothing stopped between, it is ended
+        // in its turn.
+        let (tx3, _rx3) = broadcast::channel::<RtpPacket>(8);
+        fm.register_input_publisher("in-a", tx3);
+        assert!(fresh.stopped().is_cancelled());
+        let newest = fm.acquire_demuxer("in-a", spawn_fn(spawned.clone())).expect("acquire");
+        assert!(!newest.stopped().is_cancelled());
+        assert_eq!(spawned.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
