@@ -5193,6 +5193,13 @@ fn spawn_input_forwarder(
 /// a turn of its loop, so a wait this long is a stall, not load; the swap
 /// holds the flow's merger lock for it, and every later swap of the flow
 /// waits behind.
+///
+/// A Take on an assembled flow waits on it too ([`take_on_assembler`]), for
+/// room and for the assembler's word before the flow's active input moves,
+/// and is refused, nothing switched, without it. REST `activate-input` and
+/// WS `activate_input` hold the node's config write lock while it waits, so
+/// every other config write on the node waits behind a stalled assembler's
+/// Take for up to this long.
 const ASSEMBLER_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Room for one command in the assembler's queue (`plan_tx`), waited for at
