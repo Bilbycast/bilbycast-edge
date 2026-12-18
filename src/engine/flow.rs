@@ -3357,11 +3357,13 @@ impl FlowRuntime {
     /// it started. The input's demuxer publishes onto that same channel,
     /// and its receive hold reaches a seq-aware merger through the
     /// [`crate::engine::ts_es_hitless::LegHoldRegistry`]. A backup leg's
-    /// input joins with nothing on air changed. A primary's takes the slot
-    /// back from its backup at its first packet, as on any primary
-    /// recovery: a cut on a `primary_preference` slot (mid-PES, at no
-    /// random-access point), seamless only on a `seq_aware` slot whose
-    /// legs carry the same stream. Up to
+    /// input joins with nothing on air changed. On a `primary_preference`
+    /// slot a primary's takes the slot back from its backup at its first
+    /// packet, as on any primary recovery: a cut, mid-PES, at no
+    /// random-access point. A `seq_aware` slot prefers neither leg,
+    /// forwarding whichever leg's copy of each datagram's run comes first,
+    /// so a primary's joins the merge as a backup's does, with nothing on
+    /// air changed where the legs carry the same stream. Up to
     /// 0.119.0 such an add was refused `hitless_leg_change_requires_restart`,
     /// and a saved member the running plan read as a leg (the rollback of a
     /// failed bind leaves one) stayed stopped until the flow restarted
