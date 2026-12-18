@@ -8351,6 +8351,58 @@ mod refused_add_tests {
         })
         .await;
     }
+
+    /// [`config`] as an MPTS with b read by a program of its own, so the
+    /// engine will not remove b from the running flow while its plan reads
+    /// it (`pid_bus_input_in_use`): an edit that drops b escalates to a
+    /// restart.
+    fn config_reading_b(port: u16) -> AppConfig {
+        let mut config = config(port);
+        let mut assembly = serde_json::to_value(config.flows[0].assembly.take()).expect("assembly");
+        assembly["kind"] = serde_json::json!("mpts");
+        assembly["programs"].as_array_mut().expect("programs").push(serde_json::json!({
+            "program_number": 2, "pmt_pid": 4097,
+            "pcr_source": { "input_id": "b", "pid": 256 },
+            "streams": [{ "source": { "type": "pid", "input_id": "b", "source_pid": 256 },
+                          "out_pid": 768, "stream_type": 27 }]
+        }));
+        config.flows[0].assembly = Some(serde_json::from_value(assembly).expect("assembly fixture"));
+        config
+    }
+
+    /// The edit that swaps b for c, the engine keeping b (its plan reads it)
+    /// and refusing c, restarts the flow to drop b: without c, or the
+    /// restart's own clock check refuses the whole flow, which was already
+    /// stopped, and it stays off air. The flow runs a alone after it, as it
+    /// is saved, and the command fails with c's code.
+    async fn swap_b_for_c_restarts_without_c(action_type: &str, port: u16) {
+        with_flow(config_reading_b(port), {
+            let action_type = action_type.to_string();
+            |fm, cfg| async move {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let mut pushed = cfg.read().await.clone();
+                pushed.flows[0].input_ids = vec!["a".into(), "c".into()];
+                let body = match action_type.as_str() {
+                    "update_flow" => serde_json::json!({ "flow_id": "f1", "flow": pushed.flows[0] }),
+                    _ => serde_json::json!({ "config": pushed }),
+                };
+                refused(run(&fm, &cfg, dir.path(), &action_type, body).await);
+                assert_eq!(members(&fm).await, ["a"], "restarted without b, and without c");
+                assert_eq!(cfg.read().await.flows[0].input_ids, ["a"], "saved as it runs");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn update_flow_restarts_a_flow_without_the_input_the_engine_refused() {
+        swap_b_for_c_restarts_without_c("update_flow", 29957).await;
+    }
+
+    #[tokio::test]
+    async fn update_config_restarts_a_flow_without_the_input_the_engine_refused() {
+        swap_b_for_c_restarts_without_c("update_config", 29960).await;
+    }
 }
 
 #[cfg(test)]
