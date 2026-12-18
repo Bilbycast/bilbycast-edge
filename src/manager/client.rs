@@ -3777,13 +3777,20 @@ async fn execute_command(
             // Drive the runtime switch BEFORE flipping the config's active
             // flags — a failed switch must not persist a config that claims
             // the new input is active (and the error must reach the ack
-            // instead of being swallowed into a tracing::warn).
+            // instead of being swallowed into a tracing::warn). A Take the
+            // assembler refused, nothing switched, answers with its code
+            // (`pid_bus_take_stream_type_mismatch`,
+            // `pid_bus_assembler_unresponsive`).
             if flow_manager.is_running(&flow_id) {
                 flow_manager
                     .switch_active_input(&flow_id, &input_id, splice_mode_override)
                     .await
                     .map_err(|e| {
-                        CommandError::new(format!("activate_input failed: {e}"))
+                        let message = format!("activate_input failed: {e}");
+                        match e.downcast_ref::<crate::engine::ts_assembler::TakeRefused>() {
+                            Some(refused) => CommandError::with_code(message, refused.code),
+                            None => CommandError::new(message),
+                        }
                     })?;
             } else if cfg.flows[flow_idx].enabled {
                 // Enabled but not in the registry: the flow is mid-restart —
@@ -12743,5 +12750,125 @@ mod bond_rist_leg_tests {
             serde_json::to_value((&held.inputs, &held.outputs)).expect("serialise"),
             "the held bonds as they were"
         );
+    }
+}
+
+#[cfg(test)]
+mod take_refusal_tests {
+    //! `activate_input` on an assembled flow whose assembler refuses the
+    //! Take: the ack carries the refusal's code, and the active flags are
+    //! neither changed nor written.
+    use super::*;
+    use crate::engine::ts_assembler::TakeRefused;
+
+    /// Seed `catalogue` as if the input's PMT listed PID 256 as H.264 and PID
+    /// 257 as `second`.
+    fn seed(catalogue: &crate::engine::ts_psi_catalog::PsiCatalogStore, second: u8) {
+        use crate::engine::ts_psi_catalog::*;
+        let stream = |pid: u16, stream_type: u8| CatalogStream {
+            pid,
+            stream_type,
+            codec: "test".to_string(),
+            kind: CatalogStreamKind::Video,
+            descriptors_hex: String::new(),
+        };
+        let program = CatalogProgram {
+            program_number: 1,
+            pmt_pid: 4096,
+            pcr_pid: Some(256),
+            streams: vec![stream(256, 27), stream(257, second)],
+        };
+        PsiCatalogStore::seed_for_test(catalogue, PsiCatalog { programs: vec![program], last_updated_us: 1 });
+    }
+
+    /// Flow `f1` over UDP inputs a and b on `port` and the one after it,
+    /// `a` active, one program of two Switch slots with a leg on each,
+    /// declared H.264.
+    fn switched(port: u16) -> AppConfig {
+        let legs = |pid: u16| {
+            serde_json::json!({
+                "type": "switch", "initial_input_id": "a",
+                "legs": [
+                    { "type": "pid", "input_id": "a", "source_pid": pid },
+                    { "type": "pid", "input_id": "b", "source_pid": pid }
+                ]
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "server": {"listen_addr": "127.0.0.1", "listen_port": 8080},
+            "inputs": [
+                { "id": "a", "name": "a", "active": true, "type": "udp",
+                  "bind_addr": format!("127.0.0.1:{port}") },
+                { "id": "b", "name": "b", "active": false, "type": "udp",
+                  "bind_addr": format!("127.0.0.1:{}", port + 1) }
+            ],
+            "outputs": [],
+            "flows": [{
+                "id": "f1", "name": "f1", "input_ids": ["a", "b"], "output_ids": [],
+                "assembly": {
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "a", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                        { "source": legs(256), "out_pid": 512, "stream_type": 27 },
+                        { "source": legs(257), "out_pid": 513, "stream_type": 27 }
+                    ] }]
+                }
+            }]
+        }))
+        .expect("config fixture")
+    }
+
+    #[tokio::test]
+    async fn a_refused_take_acks_its_code_and_records_nothing() {
+        let fm = super::output_diff_live_flow_tests::fm();
+        let cfg = switched(42170);
+        let runtime = fm.create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve")).await.expect("f1");
+        let tm = Arc::new(TunnelManager::new(fm.event_sender().clone()));
+        let cfg = Arc::new(RwLock::new(cfg));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                for _ in 0..300 {
+                    if runtime.stats.on_air.contains("a") {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let b = runtime.stats.per_input_counters.get("b").expect("b's counters").psi_catalog.clone();
+                seed(&b, 0x24);
+                let take = async || {
+                    let action = serde_json::json!({ "flow_id": "f1", "input_id": "b" });
+                    execute_command(
+                        "activate_input",
+                        &action,
+                        &fm,
+                        &tm,
+                        &cfg,
+                        &dir.path().join("config.json"),
+                        &dir.path().join("secrets.json"),
+                        &WebrtcRegistry::default(),
+                    )
+                    .await
+                };
+                let err = take().await.expect_err("refused");
+                assert_eq!(err.code.as_deref(), Some(TakeRefused::STREAM_TYPE_MISMATCH), "{}", err.message);
+                let active = |cfg: &AppConfig| -> Vec<bool> { cfg.inputs.iter().map(|i| i.active).collect() };
+                assert_eq!(active(&*cfg.read().await), [true, false], "the flags as they were");
+                assert!(!dir.path().join("config.json").exists(), "nothing written");
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "a");
+
+                seed(&b, 27);
+                take().await.expect("the same Take, matched");
+                assert_eq!(active(&*cfg.read().await), [false, true]);
+                assert!(dir.path().join("config.json").exists());
+            }
+        });
+        let outcome = checks.await;
+        let _ = fm.destroy_flow("f1").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
     }
 }

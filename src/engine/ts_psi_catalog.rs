@@ -139,7 +139,9 @@ fn classify_stream_type(stream_type: u8) -> (&'static str, CatalogStreamKind) {
 /// (switcher Take → bus_route, matrix Swap) skips the audio slot.
 /// Text services are checked FIRST so a teletext/subtitle ES can never
 /// classify as audio (mirrors the pid_overrides binder discipline).
-fn classify_stream(stream_type: u8, descriptors: &[u8]) -> (String, CatalogStreamKind) {
+/// The PID-bus assembler names a Switch slot's codec by it when it refuses
+/// a Take (`pid_bus_take_stream_type_mismatch`).
+pub(crate) fn classify_stream(stream_type: u8, descriptors: &[u8]) -> (String, CatalogStreamKind) {
     use crate::engine::ts_parse::{
         descriptor_audio_kind, descriptors_indicate_text_service, PrivateEsAudioKind,
     };

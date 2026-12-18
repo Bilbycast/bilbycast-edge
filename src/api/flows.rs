@@ -992,13 +992,24 @@ pub async fn reload_config(
 /// Atomically marks the target input `active = true` in the config, sets every
 /// other input on the same flow to `active = false`, and tells the running
 /// `FlowRuntime` to switch its active input. The actual switch is a single
-/// watch channel update — no task restart, no reconnect gap. Persists the
-/// updated config to disk.
+/// watch channel update — no task restart, no reconnect gap. The flags are
+/// set and the config persisted only once the running flow has switched, so a
+/// refused Take leaves both as they were.
 ///
 /// # Errors
 ///
 /// - `NotFound` if the flow does not exist.
 /// - `BadRequest` if `input_id` is not a member of the flow.
+/// - `Conflict` if the flow's PID-bus assembler refused the Take, nothing
+///   switched: a Switch slot it would move has a leg on the input that
+///   carries another codec than the slot's PMT names
+///   (`pid_bus_take_stream_type_mismatch`, with a Warning event of that code).
+/// - `Internal` if the running flow failed the switch otherwise, an assembler
+///   that gave no answer within 3 s included (nothing switched, a Warning
+///   `pid_bus_assembler_unresponsive`).
+///
+/// The error body has no field for a code, so a refused Take's text ends with
+/// it in brackets ([`TakeRefused`](crate::engine::ts_assembler::TakeRefused)).
 pub async fn activate_input(
     _admin: RequireAdmin,
     State(state): State<AppState>,
@@ -1018,30 +1029,42 @@ pub async fn activate_input(
             req.input_id, flow_id
         )));
     }
-    // Flip active flags in config.inputs for the members of this flow.
+    // Flip active flags in a copy of config.inputs for the members of this
+    // flow, validated before the runtime is touched so a validation failure
+    // leaves the state unchanged.
     let member_ids: Vec<String> = config.flows[flow_idx].input_ids.clone();
-    for def in config.inputs.iter_mut() {
+    let mut updated = config.clone();
+    for def in updated.inputs.iter_mut() {
         if member_ids.contains(&def.id) {
             def.active = def.id == req.input_id;
         }
     }
-    let flow_snapshot = config.flows[flow_idx].clone();
-    // Validate and persist before touching the runtime so a validation
-    // failure leaves the state unchanged.
-    validate_config(&config).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    save_config_split_async(state.config_path.clone(), state.secrets_path.clone(), config.clone())
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    drop(config);
-    // Apply the switch to the running flow. If the flow is not running we
-    // silently skip (the new active flag will take effect on next start).
+    validate_config(&updated).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    // Apply the switch to the running flow before the flags land: a Take
+    // the running flow refuses must not be recorded as made. If the flow is
+    // not running we silently skip (the new active flag will take effect on
+    // next start).
     if state.flow_manager.is_running(&flow_id) {
         state
             .flow_manager
             .switch_active_input(&flow_id, &req.input_id, req.splice_mode_override)
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+            .map_err(|e| {
+                let refused = e.downcast_ref::<crate::engine::ts_assembler::TakeRefused>();
+                match refused.map(|refused| refused.code) {
+                    Some(crate::engine::ts_assembler::TakeRefused::STREAM_TYPE_MISMATCH) => {
+                        ApiError::Conflict(e.to_string())
+                    }
+                    _ => ApiError::Internal(e.to_string()),
+                }
+            })?;
     }
+    let flow_snapshot = updated.flows[flow_idx].clone();
+    *config = updated;
+    save_config_split_async(state.config_path.clone(), state.secrets_path.clone(), config.clone())
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    drop(config);
     Ok(Json(ApiResponse::ok(flow_snapshot)))
 }
 
@@ -2312,5 +2335,122 @@ mod bond_rist_leg_tests {
             serde_json::to_value((held.inputs, held.outputs)).expect("serialise"),
             "the held bonds as they were"
         );
+    }
+}
+
+#[cfg(test)]
+mod take_refusal_tests {
+    //! `POST /api/v1/flows/{id}/activate-input` on an assembled flow whose
+    //! assembler refuses the Take.
+    use super::*;
+
+    use super::whole_config_tests::state;
+
+    /// Seed `catalogue` as if the input's PMT listed PID 256 as H.264 and PID
+    /// 257 as `second`.
+    fn seed(catalogue: &crate::engine::ts_psi_catalog::PsiCatalogStore, second: u8) {
+        use crate::engine::ts_psi_catalog::*;
+        let stream = |pid: u16, stream_type: u8| CatalogStream {
+            pid,
+            stream_type,
+            codec: "test".to_string(),
+            kind: CatalogStreamKind::Video,
+            descriptors_hex: String::new(),
+        };
+        let program = CatalogProgram {
+            program_number: 1,
+            pmt_pid: 4096,
+            pcr_pid: Some(256),
+            streams: vec![stream(256, 27), stream(257, second)],
+        };
+        PsiCatalogStore::seed_for_test(catalogue, PsiCatalog { programs: vec![program], last_updated_us: 1 });
+    }
+
+    /// A refused Take is a `409` whose text names its code, the REST error
+    /// body having no field for it, and the active flags are neither changed
+    /// nor saved: they were set and saved before the flow was asked, so a
+    /// refusal left `config.json` naming an input that was not on air.
+    #[tokio::test]
+    async fn a_refused_take_is_a_conflict_and_saves_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _events) = state(dir.path());
+        let legs = |pid: u16| {
+            serde_json::json!({
+                "type": "switch", "initial_input_id": "a",
+                "legs": [
+                    { "type": "pid", "input_id": "a", "source_pid": pid },
+                    { "type": "pid", "input_id": "b", "source_pid": pid }
+                ]
+            })
+        };
+        let resolved = {
+            let mut config = state.config.write().await;
+            config.inputs = serde_json::from_value(serde_json::json!([
+                { "id": "a", "name": "a", "active": true, "type": "udp", "bind_addr": "127.0.0.1:29962" },
+                { "id": "b", "name": "b", "active": false, "type": "udp", "bind_addr": "127.0.0.1:29963" }
+            ]))
+            .expect("inputs fixture");
+            config.flows = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "f1", "name": "f1", "input_ids": ["a", "b"], "output_ids": [],
+                    "assembly": {
+                        "kind": "spts",
+                        "pcr_source": { "input_id": "a", "pid": 256 },
+                        "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                            { "source": legs(256), "out_pid": 512, "stream_type": 27 },
+                            { "source": legs(257), "out_pid": 513, "stream_type": 27 }
+                        ] }]
+                    }
+                }))
+                .expect("flow fixture"),
+            ];
+            config.resolve_flow(&config.flows[0]).expect("resolve")
+        };
+        let runtime = state.flow_manager.create_flow(resolved).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let state = state.clone();
+            async move {
+                for _ in 0..300 {
+                    if runtime.stats.on_air.contains("a") {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let b = runtime.stats.per_input_counters.get("b").expect("b's counters").psi_catalog.clone();
+                seed(&b, 0x24);
+                let take = || {
+                    let request = ActivateInputRequest { input_id: "b".into(), splice_mode_override: None };
+                    activate_input(RequireAdmin, State(state.clone()), Path("f1".to_string()), Json(request))
+                };
+                let active = async || -> Vec<bool> {
+                    state.config.read().await.inputs.iter().map(|i| i.active).collect()
+                };
+                match take().await {
+                    Err(ApiError::Conflict(message)) => {
+                        assert!(message.contains("refused, nothing switched"), "{message}");
+                        let code = crate::engine::ts_assembler::TakeRefused::STREAM_TYPE_MISMATCH;
+                        assert!(message.contains(&format!("({code})")), "the code, for want of a field: {message}");
+                    }
+                    other => {
+                        use axum::response::IntoResponse;
+                        let answered = other.map(|_| ()).map_err(|e| e.into_response().status());
+                        panic!("a refused Take answered {answered:?}")
+                    }
+                }
+                assert_eq!(active().await, [true, false], "the flags as they were");
+                assert!(!state.config_path.exists(), "nothing saved");
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "a");
+
+                seed(&b, 27);
+                assert!(take().await.is_ok(), "the same Take, matched");
+                assert_eq!(active().await, [false, true]);
+                assert!(state.config_path.exists());
+            }
+        });
+        let outcome = checks.await;
+        let _ = state.flow_manager.destroy_flow("f1").await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
     }
 }

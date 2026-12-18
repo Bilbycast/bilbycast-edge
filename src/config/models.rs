@@ -1344,12 +1344,20 @@ pub enum SlotSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_differential_ms: Option<u32>,
     },
-    /// Operator-driven N-input switch. The slot subscribes to every
-    /// leg concurrently (warm) but only forwards bytes from the leg
-    /// whose `input_id` equals the flow's current `active_input_id`.
+    /// Operator-driven N-input switch. The slot subscribes to the first
+    /// leg on each input concurrently (warm) but only forwards bytes from
+    /// the one whose `input_id` equals the flow's current active input.
+    /// A Take names an input, not a leg, so a later leg on an input that
+    /// already has one never forwards: such a slot is not refused, and
+    /// raises a Warning `pid_bus_switch_legs_share_input` at flow start
+    /// and at a plan swap that brings or changes it.
     /// On `ActivateInput`, the assembler flips the active leg, bumps
     /// the owning PMT version, and arms DI=1 on the next PCR for the
-    /// slot's `out_pid` so receivers stay locked without re-tuning.
+    /// slot's `out_pid` so receivers stay locked without re-tuning. It
+    /// refuses the whole Take, moving no slot, where a slot's leg on the
+    /// input carries, by that input's PMT, another codec than the slot's
+    /// PMT names (`pid_bus_take_stream_type_mismatch`); a leg whose input's
+    /// PMT has not been read is not judged.
     Switch {
         /// 1..=64 legs. Each leg names an input + a source descriptor.
         /// Nested `Switch` / `Hitless` is rejected at the type level
