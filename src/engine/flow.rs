@@ -3344,13 +3344,23 @@ impl FlowRuntime {
     ///   contains an entry for `input_def.id`. Idempotent no-op from
     ///   the runtime's perspective; surfaced as a Warning so the
     ///   operator sees that nothing happened.
-    /// - `hitless_leg_change_requires_restart`: the input id appears in
-    ///   any running hitless slot's leg list. The merger is not
-    ///   designed to grow legs mid-flight; operator must restart the
-    ///   flow to land this change.
     /// - `pid_bus_master_clock_mismatch`: the running assembly has a Switch
     ///   leg on the input, and a Take to it would mix two clocks in one
     ///   program.
+    ///
+    /// An input the running plan reads as a Hitless slot's leg is started
+    /// like any other, and the slot takes it with nothing off air: the
+    /// leg list is the plan's, not the flow's members, so it does not
+    /// change, and the slot's merger has been subscribed to the leg's bus
+    /// key ([`crate::engine::ts_es_bus::NodeEsBus::subscribe`], which
+    /// makes an input's channel before its first packet and never removes
+    /// it) since it started. The input's demuxer publishes onto that same
+    /// channel, and its receive hold reaches a seq-aware merger through
+    /// the [`crate::engine::ts_es_hitless::LegHoldRegistry`]. Up to
+    /// 0.119.0 such an add was refused `hitless_leg_change_requires_restart`,
+    /// and a saved member the running plan read as a leg (the rollback of a
+    /// failed bind leaves one) stayed stopped until the flow restarted
+    /// (edge#247). [`Self::remove_input`] still refuses to take a leg out.
     ///
     /// Bind failures (SRT-listener / RIST / RTSP / WHIP-server on a busy
     /// port) surface asynchronously through the event channel. The
@@ -3380,15 +3390,8 @@ impl FlowRuntime {
             }
         }
 
-        // Hitless-leg refusal: if the current assembly already lists
-        // this input id as a hitless primary or backup leg, we can't
-        // grow it in flight. Operator must restart.
-        let hitless = self.assembly_hitless_inputs().await;
-        if hitless.contains(&input_id) {
-            return Err(anyhow::Error::new(
-                InputMembershipError::hitless_leg_change(&input_id),
-            ));
-        }
+        // An input the plan reads as a Hitless leg is not refused: its
+        // slot's merger reads the input's bus key already (see above).
 
         // An assembly may name an input its flow does not have yet. Once it
         // has it, a Take can put it on air beside a slot on another clock.
@@ -3908,12 +3911,13 @@ impl FlowRuntime {
     /// [`crate::config::models::SlotSource::Hitless`] slot's primary or
     /// backup leg in this flow's current assembly plan.
     ///
-    /// Used by the future hot-swap `add_input` / `remove_input` paths to
-    /// detect changes that would alter a running hitless ES merger's leg
-    /// list. The merger isn't designed to grow/shrink mid-flight, so
-    /// such edits fall back to a full flow restart via
-    /// `hitless_leg_change_requires_restart` on `command_ack.error_code`.
-    #[allow(dead_code)] // Phase 1 will wire callers via remove_input / add_input.
+    /// Read by [`Self::remove_input`], which will not take a leg's input out
+    /// of a running flow (`hitless_leg_change_requires_restart`), and,
+    /// through [`crate::engine::manager::FlowManager::flow_hitless_inputs`],
+    /// by the `update_flow` / `update_config` roster diff, which restarts a
+    /// flow whose saved roster gains or loses a leg's input. An input the
+    /// plan reads as a leg is hot-added like any other
+    /// ([`Self::add_input`]).
     pub async fn assembly_hitless_inputs(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         let guard = self.current_assembly.lock().await;

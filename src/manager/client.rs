@@ -2854,12 +2854,16 @@ async fn execute_command(
                         );
                     }
 
-                    // Phase 2 hot-swap upgrade: an input-set change that
-                    // touches a Hitless slot's leg list must fall back to
-                    // a full restart because the hitless ES merger is not
-                    // designed to grow / shrink legs in flight. For every
-                    // other input-set delta the surgical add_input /
-                    // remove_input paths apply without dropping outputs.
+                    // A saved-roster change that adds or removes an input a
+                    // Hitless slot reads falls back to a full restart: the
+                    // engine will not take a running leg out
+                    // (`remove_input`). An added leg the engine would start
+                    // in place (`add_input`), but this restarts it as it
+                    // always has. A leg already in the saved roster but not
+                    // running is not seen here and is started by
+                    // `diff_inputs` below. For every other input-set delta
+                    // the surgical add_input / remove_input paths apply
+                    // without dropping outputs.
                     let input_touches_hitless = if input_changed {
                         input_delta_touches_hitless(
                             flow_manager,
@@ -4410,11 +4414,12 @@ async fn execute_command(
                                 );
                             }
 
-                            // Phase 2 hot-swap upgrade: an input-set change
-                            // that touches a Hitless slot's leg list must
-                            // fall back to a full restart; every other
-                            // input-set change uses the surgical add/remove
-                            // path so outputs keep running.
+                            // A saved-roster change that adds or removes an
+                            // input a Hitless slot reads falls back to a full
+                            // restart, as on the `update_flow` route; every
+                            // other input-set change uses the surgical
+                            // add/remove path so outputs keep running, a
+                            // saved leg that is not running included.
                             let input_touches_hitless = if input_changed {
                                 input_delta_touches_hitless(
                                     flow_manager,
@@ -7071,10 +7076,11 @@ async fn diff_outputs(
 /// added side. For `update_flow` this is the manager's current `cfg.inputs`;
 /// for `update_config` it's `new_config.inputs`.
 ///
-/// **Hitless-leg constraint**: the caller must have already checked that no
-/// added or removed id appears in `FlowManager::flow_hitless_inputs(flow_id)`
-/// and routed to a full restart in that case. This helper assumes the
-/// hitless-safe path.
+/// **Hitless legs**: the caller routes an edit whose saved roster gains or
+/// loses an id in `FlowManager::flow_hitless_inputs(flow_id)` to a full
+/// restart (`input_delta_touches_hitless`). An id the saved roster already
+/// lists that is not running is added here even when the running plan reads
+/// it as a Hitless leg: the engine starts it and the slot takes it in place.
 ///
 /// Bind failures on hot-added listener inputs (SRT-listener / RIST / RTSP /
 /// WHIP server) are detected via [`wait_for_first_bind_failure`]; on
@@ -8427,16 +8433,20 @@ mod refused_add_tests {
         swap_b_for_c_restarts_without_c("update_config", 29960).await;
     }
 
-    /// An add the engine refuses only because the running plan reads the
-    /// input as a Hitless leg (`hitless_leg_change_requires_restart`) is not
-    /// refused as a restart would refuse it: the input stays in the saved
-    /// flow, with a Warning, for its next start to bring, and the rest of the
-    /// edit is acked. Here c, a member of f1 by its saved configuration that
-    /// is not running, as the rollback of a failed bind leaves one, comes
-    /// back on an edit that drops b.
+    /// An input the running plan reads as a Hitless leg, a member of the
+    /// saved flow that is not running (the rollback of a failed bind leaves
+    /// one), comes back on the next edit of the flow's roster and the slot
+    /// takes it, with no restart (edge#247). Here c, the backup of f1's
+    /// Hitless slot, comes back on an edit that drops b: the command is acked,
+    /// c runs in the flow it ran in, saved and written, and the slot's merger
+    /// forwards c's datagrams while its primary, a, sends nothing. Up to
+    /// 0.119.0 the engine refused c (`hitless_leg_change_requires_restart`),
+    /// the edit was acked with a Warning, and the slot had no backup until
+    /// the flow restarted.
     #[tokio::test]
-    async fn an_add_only_a_restart_would_take_is_kept_in_the_saved_flow() {
+    async fn a_saved_hitless_leg_not_running_joins_its_slot_on_an_edit() {
         let mut config = config(29963);
+        let c_port = 29963 + 2;
         let leg = |input: &str| serde_json::json!({ "type": "pid", "input_id": input, "source_pid": 256 });
         config.flows[0].assembly = Some(
             serde_json::from_value(serde_json::json!({
@@ -8451,15 +8461,41 @@ mod refused_add_tests {
             }))
             .expect("assembly fixture"),
         );
-        with_flow(config, |fm, cfg| async move {
+        with_flow(config, move |fm, cfg| async move {
             let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = fm.get_runtime("f1").expect("f1 runs");
+            let (merged, merged_pid) = runtime.hitless_bus_key(512);
+            let mut merged_rx = fm.node_es_bus().subscribe(&merged, merged_pid);
             cfg.write().await.flows[0].input_ids = vec!["a".into(), "b".into(), "c".into()];
             let mut edited = cfg.read().await.flows[0].clone();
             edited.input_ids = vec!["a".into(), "c".into()];
             let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
             run(&fm, &cfg, dir.path(), "update_flow", body).await.expect("acked");
-            assert_eq!(members(&fm).await, ["a"], "b removed, c not added in place");
-            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "c"], "c kept for the next start");
+            assert_eq!(members(&fm).await, ["a", "c"], "b removed, c added in place");
+            assert!(Arc::ptr_eq(&runtime, &fm.get_runtime("f1").expect("f1 runs")), "not restarted");
+            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "c"], "saved");
+            let written: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join("config.json")).expect("config.json written"),
+            )
+            .expect("config.json");
+            assert_eq!(written["flows"][0]["input_ids"], serde_json::json!(["a", "c"]), "and written");
+
+            // The slot has its backup: c's datagrams reach the merger's output
+            // while a, its primary, sends nothing.
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+            let mut packet = [0xFFu8; 188];
+            packet[..5].copy_from_slice(&[0x47, 0x41, 0x00, 0x10, 0xC5]);
+            let mut forwarded = false;
+            for _ in 0..60 {
+                let _ = sock.send_to(&packet, ("127.0.0.1", c_port));
+                let wait = std::time::Duration::from_millis(50);
+                if let Ok(Ok(es)) = tokio::time::timeout(wait, merged_rx.recv()).await {
+                    assert_eq!((es.source_pid, es.payload[4]), (256, 0xC5), "c's packet");
+                    forwarded = true;
+                    break;
+                }
+            }
+            assert!(forwarded, "the slot forwards its backup, c");
         })
         .await;
     }
@@ -10903,10 +10939,13 @@ fn apply_forced_active(cfg: &mut AppConfig, flow_id: &str, survivor: &str) {
 /// saves, and of any restart, and fails the command with the engine's code
 /// once the rest of the edit is applied and saved; [`refused_adds_error`].
 /// They used to be saved as members and the command acked: the flow ran
-/// without them and was refused at its next start. A refusal a restart would
-/// not repeat — `hitless_leg_change_requires_restart`, for an input the
-/// running plan reads as a Hitless leg — keeps the Warning every add failure
-/// had, the input left in the saved flow for its next start to bring.
+/// without them and was refused at its next start. Any other failure keeps
+/// the Warning every add failure had, the input left in the saved flow for
+/// its next start to bring. An input the running plan reads as a Hitless leg
+/// is no longer refused at all: the engine starts it and the slot takes it
+/// in place. Up to 0.119.0 it was refused `hitless_leg_change_requires_restart`
+/// and came here as such a failure, so a saved member the plan read as a leg
+/// stayed stopped, the slot unprotected, until the flow restarted (edge#247).
 #[derive(Debug, Default)]
 struct InputDiffOutcome {
     unreconciled: Vec<String>,
@@ -11408,10 +11447,13 @@ async fn replace_edited_inputs(
     needs_restart
 }
 
-/// Detect whether the delta between `old_ids` and `new_ids` would touch the
-/// hitless leg list of a running flow. Used to gate the surgical input diff
-/// — when any added/removed id appears in the current hitless inputs the
-/// caller must fall back to a full flow restart instead.
+/// Detect whether the delta between the saved rosters `old_ids` and
+/// `new_ids` adds or removes an input a Hitless slot of the running flow
+/// reads. Used to gate the surgical input diff — when any added/removed id
+/// appears in the current hitless inputs the caller falls back to a full
+/// flow restart instead. It compares saved rosters, not what runs, so an
+/// input both rosters list that is not running is left to [`diff_inputs`], whose
+/// `add_input` starts it and whose slot takes it in place (edge#247).
 async fn input_delta_touches_hitless(
     flow_manager: &FlowManager,
     flow_id: &str,

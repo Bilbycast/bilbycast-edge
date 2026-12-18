@@ -1073,11 +1073,14 @@ impl FlowManager {
     /// (primary or backup) of the flow's current assembly plan, or
     /// `None` if the flow is not running.
     ///
-    /// Used by the Phase 2 `update_flow` / `update_config` diff to decide
-    /// whether an input-set change would alter a running hitless ES
-    /// merger's leg list. The merger isn't designed to grow/shrink legs
-    /// mid-flight, so such edits trigger a full flow restart instead of
-    /// going through the surgical `add_input` / `remove_input` paths.
+    /// Used by the `update_flow` / `update_config` diff to decide whether
+    /// a change to the flow's saved roster adds or removes an input a
+    /// Hitless slot reads, which restarts the flow instead of going through
+    /// the surgical `add_input` / `remove_input` paths. `remove_input`
+    /// refuses to take a leg out; `add_input` starts one, and the slot takes
+    /// it in place, so an input saved as a member that is not running (the
+    /// rollback of a failed bind leaves one) comes back with no restart on
+    /// the next edit that changes the roster in another way.
     pub async fn flow_hitless_inputs(
         &self,
         flow_id: &str,
@@ -1099,8 +1102,11 @@ impl FlowManager {
     ///
     /// - `Flow '...' is not running` if the flow id is unknown.
     /// - The runtime's `InputMembershipError` variants
-    ///   (`input_already_member`, `hitless_leg_change_requires_restart`,
-    ///   `pid_bus_master_clock_mismatch`) propagated verbatim.
+    ///   (`input_already_member`, `pid_bus_master_clock_mismatch`)
+    ///   propagated verbatim, and `input_resource_critical` while flow
+    ///   starts are gated. An input the running plan reads as a Hitless
+    ///   leg is not refused (it was `hitless_leg_change_requires_restart`
+    ///   up to 0.119.0): see [`FlowRuntime::add_input`].
     /// - Asynchronous bind failures (`port_conflict`, `bind_failed`) do
     ///   NOT surface here; the WS handler uses
     ///   `wait_for_first_bind_failure` to detect them within
@@ -2881,6 +2887,128 @@ mod tests {
                 }
                 assert_eq!(feeds(), 1, "c's PCR feed, with no Take to c");
                 assert_eq!(runtime.active_input_tx.borrow().as_str(), "a");
+            }
+        };
+        then_stop(&fm, checks).await;
+    }
+
+    /// A Hitless slot whose backup is on an input that is not running when
+    /// the slot starts — a saved member a failed bind rolled back, or an
+    /// input a plan swap named — takes that input when it is hot-added under
+    /// it (edge#247): the add is not refused, the plan and the slot's merger
+    /// are the ones it had, nothing goes off air, and the slot fails over to
+    /// the new leg and back. End to end: datagrams into each input's UDP
+    /// socket, through its demuxer and the bus to the merger, and on through
+    /// the assembler out of the flow. Up to 0.119.0 the add was refused
+    /// `hitless_leg_change_requires_restart`, and the slot ran on its primary
+    /// alone until the flow restarted.
+    #[tokio::test]
+    async fn a_hitless_slot_takes_a_leg_hot_added_under_it() {
+        use crate::engine::ts_es_bus::EsPacket;
+        use crate::engine::ts_parse::extract_pes_pts;
+        use std::time::Duration;
+        let (fm, mut events) = make_fm_with_events();
+        let port = 42210;
+        let (b_port, c_port) = (port + 1, port + 2);
+        let hitless = serde_json::json!({
+            "type": "hitless", "stall_ms": 100,
+            "primary": pid_source("b", 257), "backup": pid_source("c", 257)
+        });
+        let assembly = assembly_of("a", &[pid_source("a", 256), hitless]);
+        let runtime = fm
+            .create_flow(assembled_flow(port, &["a", "b"], "a", &assembly))
+            .await
+            .expect("a Hitless slot whose backup's input is not running");
+        let checks = {
+            let (fm, runtime) = (fm.clone(), runtime.clone());
+            async move {
+                let bus = fm.node_es_bus();
+                // Taken before the add: what the slot forwards after it comes
+                // out of the channel it had, so out of the merger it had.
+                let (merged, merged_pid) = runtime.hitless_bus_key(513);
+                let mut merged_rx = bus.subscribe(&merged, merged_pid);
+                let mut out = runtime.broadcast_tx.subscribe();
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                // One round: a's PCR and ES on 256, and PID 257 from each
+                // input whose port is in `legs`, b's stamped from 900 000 000
+                // and c's from 1 800 000 000, so a packet out of the merger
+                // says which leg it came from.
+                let round = |i: u64, legs: &[u16]| {
+                    let stamp = 3_600 * i;
+                    for pcr in [true, false] {
+                        let _ = sock.send_to(&es_packet(256, 900_000_000 + stamp, pcr).payload, ("127.0.0.1", port));
+                    }
+                    for &leg in legs {
+                        let base = if leg == b_port { 900_000_000 } else { 1_800_000_000 };
+                        let _ = sock.send_to(&es_packet(257, base + stamp, false).payload, ("127.0.0.1", leg));
+                    }
+                };
+                // The legs the merger forwarded within `wait`, by stamp.
+                async fn forwarded(rx: &mut broadcast::Receiver<EsPacket>, wait: Duration) -> Vec<char> {
+                    let end = tokio::time::Instant::now() + wait;
+                    let mut legs = Vec::new();
+                    while let Ok(Ok(es)) = tokio::time::timeout_at(end, rx.recv()).await {
+                        match extract_pes_pts(&es.payload) {
+                            Some(pts) if pts >= 1_800_000_000 => legs.push('c'),
+                            Some(_) => legs.push('b'),
+                            None => {}
+                        }
+                    }
+                    legs
+                }
+                // Send rounds on `legs` until the merger forwards `leg`;
+                // whether it did within about 3 s.
+                let i = std::sync::atomic::AtomicU64::new(0);
+                let next = || i.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut until_forwarded = async |legs: &[u16], leg: char| {
+                    for _ in 0..60 {
+                        round(next(), legs);
+                        if forwarded(&mut merged_rx, Duration::from_millis(50)).await.contains(&leg) {
+                            return true;
+                        }
+                    }
+                    false
+                };
+
+                assert!(until_forwarded(&[b_port], 'b').await, "the primary, b, forwarded");
+                plays(&runtime, &["a", "b"]).await;
+
+                let c = input(serde_json::json!({
+                    "id": "c", "name": "c", "type": "udp", "bind_addr": format!("127.0.0.1:{c_port}")
+                }));
+                fm.add_input("f1", c).await.expect("c joins: the slot reads it as its backup");
+                let mut members = fm.running_input_ids("f1").await.expect("running");
+                members.sort();
+                assert_eq!(members, ["a", "b", "c"]);
+
+                // b stops: the slot fails over to c, which it reads through
+                // the merger it had.
+                assert!(until_forwarded(&[c_port], 'c').await, "the slot fails over to c");
+                plays(&runtime, &["a", "c"]).await;
+                // And c goes out of the flow on the slot's out_pid: once what
+                // b sent has gone, nothing but c sends PID 257.
+                let _ = es_out(&mut out, &[513], Duration::from_millis(300)).await;
+                let mut seen = Vec::new();
+                for _ in 0..20 {
+                    round(next(), &[c_port]);
+                    seen.extend(es_out(&mut out, &[513], Duration::from_millis(50)).await);
+                    if seen.iter().any(|s| s.2.is_some()) {
+                        break;
+                    }
+                }
+                assert!(seen.iter().any(|s| s.2.is_some()), "c's ES out of the flow: {seen:?}");
+
+                // b comes back: the slot returns to its primary.
+                assert!(until_forwarded(&[b_port, c_port], 'b').await, "the slot returns to b");
+                plays(&runtime, &["a", "b"]).await;
+
+                assert_eq!(runtime.current_assembly.lock().await.as_ref(), Some(&assembly), "the plan it had");
+                assert!(bus.keys().contains(&(merged, merged_pid)), "and its merger's channel");
+                let said: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                    .filter(|e| e.severity != EventSeverity::Info)
+                    .map(|e| e.message)
+                    .collect();
+                assert!(!said.iter().any(|m| m.contains("'c'")), "nothing refused of c: {said:?}");
             }
         };
         then_stop(&fm, checks).await;
