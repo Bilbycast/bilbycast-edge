@@ -4313,8 +4313,16 @@ async fn execute_command(
             // same borrow.
             let mut refused_adds: Vec<RefusedAdd> = Vec::new();
 
-            // Added or changed flows
-            for (&id, &new_flow) in &new_flow_map {
+            // Added or changed flows, those that run in the order a boot
+            // starts them (a flow owning an input another flow's assembly
+            // reads ahead of that flow), the disabled after them.
+            let in_start_order: Vec<&FlowConfig> = new_config
+                .flows_in_start_order()
+                .into_iter()
+                .chain(new_config.flows.iter().filter(|f| !f.enabled))
+                .collect();
+            for new_flow in in_start_order {
+                let id = new_flow.id.as_str();
                 let was_running = flow_manager.is_running(id);
                 match old_flow_map.get(id) {
                     None => {
@@ -9494,6 +9502,93 @@ mod update_config_hitless_repair_tests {
                 })
         });
         assert!(reported, "the repair is reported");
+    }
+}
+
+#[cfg(test)]
+mod update_config_start_order_tests {
+    //! A whole-config push starts its flows in the order a boot does.
+    use super::*;
+    use crate::stats::collector::StatsCollector;
+
+    /// A push adding flows `reader-0` to `reader-7`, each assembled from
+    /// input `h` with its PCR there, listed ahead of flow `host`, which owns
+    /// `h`, starts `host` first, as a boot does: an Essence slot on the input
+    /// resolves against its catalogue at its flow's start, and a PCR source
+    /// there is sampled from the input only if it runs then. The push started
+    /// them in the order of a map's keys, `host` first one time in nine.
+    #[tokio::test]
+    async fn update_config_starts_a_flow_owning_an_input_another_reads_first() {
+        let (event_sender, mut events) = crate::manager::events::event_channel();
+        let fm = Arc::new(FlowManager::new(
+            Arc::new(StatsCollector::new()),
+            false,
+            event_sender.clone(),
+            Arc::new(SystemResourceState::new()),
+            None,
+            None,
+            #[cfg(all(feature = "display", target_os = "linux"))]
+            crate::display::claim_registry::DisplayClaimRegistry::new(),
+            #[cfg(feature = "webrtc")]
+            None,
+        ));
+        let tm = Arc::new(TunnelManager::new(event_sender));
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut push = serde_json::to_value(AppConfig::default()).expect("serialise");
+        push["inputs"] = serde_json::json!([
+            { "id": "h", "name": "h", "type": "udp", "bind_addr": "127.0.0.1:29972" }
+        ]);
+        let reader = |i: usize| {
+            serde_json::json!({
+                "id": format!("reader-{i}"), "name": "reader", "enabled": true,
+                "input_ids": [], "output_ids": [],
+                "assembly": {
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "h", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [{
+                        "out_pid": 256, "stream_type": 27,
+                        "source": { "type": "pid", "input_id": "h", "source_pid": 256 }
+                    }]}]
+                }
+            })
+        };
+        let host = serde_json::json!({
+            "id": "host", "name": "host", "enabled": true, "input_ids": ["h"], "output_ids": []
+        });
+        push["flows"] = (0..8).map(reader).chain([host]).collect();
+        let checks = {
+            let fm = fm.clone();
+            async move {
+                execute_command(
+                    "update_config",
+                    &serde_json::json!({ "config": push }),
+                    &fm,
+                    &tm,
+                    &cfg,
+                    &dir.path().join("config.json"),
+                    &dir.path().join("secrets.json"),
+                    &WebrtcRegistry::default(),
+                )
+                .await
+                .expect("the push");
+                let started: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+                    .filter_map(|e| {
+                        Some(e.message.strip_prefix("Flow '")?.strip_suffix("' started")?.to_string())
+                    })
+                    .collect();
+                let readers: Vec<String> = (0..8).map(|i| format!("reader-{i}")).collect();
+                assert_eq!(started[0], "host", "{started:?}");
+                assert_eq!(started[1..], readers, "the rest in their order");
+            }
+        };
+        // Stopped whether they pass or not: a running input's thread would
+        // hold the test runtime's shutdown for ever.
+        let outcome = tokio::spawn(checks).await;
+        fm.stop_all().await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
     }
 }
 

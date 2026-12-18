@@ -775,7 +775,8 @@ pub async fn get_config(
 ///
 /// Accepts a full [`AppConfig`] JSON body, validates it, stops all currently running
 /// flows, replaces the in-memory config, persists it to disk, and starts all flows
-/// that have `enabled: true` in the new config. This is an atomic swap of the entire
+/// that have `enabled: true` in the new config, in the order a boot starts them
+/// ([`AppConfig::flows_in_start_order`]). This is an atomic swap of the entire
 /// configuration. A Hitless slot an earlier release accepted and validation now
 /// refuses is repaired first, as at load
 /// ([`crate::config::validation::repair_hitless_slots`]), and reported; so is
@@ -893,23 +894,22 @@ pub async fn replace_config(
     *config = new_config.clone();
     save_config_split_async(state.config_path.clone(), state.secrets_path.clone(), config.clone()).await.map_err(|e| ApiError::Internal(e.to_string()))?;
 
-    // Start all enabled flows from new config
-    for flow in &config.flows {
-        if flow.enabled {
-            match config.resolve_flow(flow) {
-                Ok(resolved) => {
-                    match state.flow_manager.create_flow(resolved).await {
-                        Ok(_runtime) => {
-                            #[cfg(feature = "webrtc")]
-                            register_whip_if_needed(&state, &_runtime);
-                            #[cfg(feature = "webrtc")]
-                            register_whep_if_needed(&state, &_runtime);
-                        }
-                        Err(e) => tracing::error!("Failed to start flow '{}' after config replace: {e}", flow.id),
+    // Start all enabled flows from new config, in the order a boot starts
+    // them: a flow owning an input another flow's assembly reads first.
+    for flow in config.flows_in_start_order() {
+        match config.resolve_flow(flow) {
+            Ok(resolved) => {
+                match state.flow_manager.create_flow(resolved).await {
+                    Ok(_runtime) => {
+                        #[cfg(feature = "webrtc")]
+                        register_whip_if_needed(&state, &_runtime);
+                        #[cfg(feature = "webrtc")]
+                        register_whep_if_needed(&state, &_runtime);
                     }
+                    Err(e) => tracing::error!("Failed to start flow '{}' after config replace: {e}", flow.id),
                 }
-                Err(e) => tracing::error!("Failed to resolve flow '{}' after config replace: {e}", flow.id),
             }
+            Err(e) => tracing::error!("Failed to resolve flow '{}' after config replace: {e}", flow.id),
         }
     }
 
@@ -924,7 +924,8 @@ pub async fn replace_config(
 ///
 /// Reads the config file from [`AppState::config_path`], validates it, stops all
 /// currently running flows, replaces the in-memory config with the disk version,
-/// and starts all flows that have `enabled: true`. This is useful after manual
+/// and starts all flows that have `enabled: true`, in the order a boot starts
+/// them ([`AppConfig::flows_in_start_order`]). This is useful after manual
 /// edits to the config file or after deploying a new config via external tooling.
 /// Its Hitless slots, AAC channel counts and RTSP timeouts are repaired as at
 /// load ([`crate::config::validation::repair_hitless_slots`],
@@ -975,23 +976,22 @@ pub async fn reload_config(
     let mut config = state.config.write().await;
     *config = new_config.clone();
 
-    // Start all enabled flows from reloaded config
-    for flow in &config.flows {
-        if flow.enabled {
-            match config.resolve_flow(flow) {
-                Ok(resolved) => {
-                    match state.flow_manager.create_flow(resolved).await {
-                        Ok(_runtime) => {
-                            #[cfg(feature = "webrtc")]
-                            register_whip_if_needed(&state, &_runtime);
-                            #[cfg(feature = "webrtc")]
-                            register_whep_if_needed(&state, &_runtime);
-                        }
-                        Err(e) => tracing::error!("Failed to start flow '{}' after config reload: {e}", flow.id),
+    // Start all enabled flows from reloaded config, in the order a boot
+    // starts them: a flow owning an input another flow's assembly reads first.
+    for flow in config.flows_in_start_order() {
+        match config.resolve_flow(flow) {
+            Ok(resolved) => {
+                match state.flow_manager.create_flow(resolved).await {
+                    Ok(_runtime) => {
+                        #[cfg(feature = "webrtc")]
+                        register_whip_if_needed(&state, &_runtime);
+                        #[cfg(feature = "webrtc")]
+                        register_whep_if_needed(&state, &_runtime);
                     }
+                    Err(e) => tracing::error!("Failed to start flow '{}' after config reload: {e}", flow.id),
                 }
-                Err(e) => tracing::error!("Failed to resolve flow '{}' after config reload: {e}", flow.id),
             }
+            Err(e) => tracing::error!("Failed to resolve flow '{}' after config reload: {e}", flow.id),
         }
     }
 
@@ -1682,6 +1682,67 @@ mod whole_config_tests {
         let replaced = replace_config(RequireAdmin, State(state.clone()), Json(body)).await;
         assert!(replaced.is_ok(), "a whole config is repaired, not refused: {}", refusal(replaced));
         assert_rtsp_repaired(&state, &mut events).await;
+    }
+
+    /// Flow `reader`, assembled from input `h` and with its PCR there, listed
+    /// ahead of flow `host`, which owns `h` (UDP on `port`).
+    fn reader_ahead_of_host(port: u16) -> AppConfig {
+        let mut config = serde_json::to_value(AppConfig::default()).expect("serialise");
+        config["inputs"] = serde_json::json!([
+            { "id": "h", "name": "h", "type": "udp", "bind_addr": format!("127.0.0.1:{port}") }
+        ]);
+        config["flows"] = serde_json::json!([{
+            "id": "reader", "name": "reader", "enabled": true, "input_ids": [], "output_ids": [],
+            "assembly": {
+                "kind": "spts",
+                "pcr_source": { "input_id": "h", "pid": 256 },
+                "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [{
+                    "out_pid": 256, "stream_type": 27,
+                    "source": { "type": "pid", "input_id": "h", "source_pid": 256 }
+                }]}]
+            }
+        }, {
+            "id": "host", "name": "host", "enabled": true, "input_ids": ["h"], "output_ids": []
+        }]);
+        serde_json::from_value(config).expect("config fixture")
+    }
+
+    /// The flows the "started" events since the last look name, in order.
+    fn started(events: &mut mpsc::Receiver<Event>) -> Vec<String> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| Some(e.message.strip_prefix("Flow '")?.strip_suffix("' started")?.to_string()))
+            .collect()
+    }
+
+    /// `PUT /api/v1/config` and `POST /api/v1/config/reload` start a flow
+    /// owning an input another flow's assembly reads ahead of that flow, as a
+    /// boot does, whatever their order in `flows`: an Essence slot on the
+    /// input resolves against its catalogue at its flow's start, and a PCR
+    /// source there is sampled from the input only if it runs then. They
+    /// started the flows in `flows` order.
+    #[tokio::test]
+    async fn a_whole_config_starts_a_flow_owning_an_input_another_reads_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, mut events) = state(dir.path());
+        let checks = {
+            let state = state.clone();
+            async move {
+                let body = serde_json::to_value(reader_ahead_of_host(29970)).expect("serialise");
+                let replaced = replace_config(RequireAdmin, State(state.clone()), Json(body)).await;
+                assert!(replaced.is_ok(), "{}", refusal(replaced));
+                assert_eq!(started(&mut events), ["host", "reader"], "PUT");
+                let reloaded = reload_config(RequireAdmin, State(state)).await;
+                assert!(reloaded.is_ok(), "{}", refusal(reloaded));
+                assert_eq!(started(&mut events), ["host", "reader"], "reload");
+            }
+        };
+        // Stopped whether they pass or not: a running input's thread would
+        // hold the test runtime's shutdown for ever.
+        let outcome = tokio::spawn(checks).await;
+        state.flow_manager.stop_all().await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
     }
 
     // ── Infrastructure secrets ─────────────────────────────────────
