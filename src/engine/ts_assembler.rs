@@ -1221,7 +1221,8 @@ enum PcrHold {
     /// none, or its PMT has not been read to say on which PID it does,
     /// [`pcr_feeds_wanted`]), would leave the others off air for good: the hold
     /// ends [`PCR_HOLD_ALARM`] after the first packet it withheld, and there is
-    /// none where the input's PMT names no PCR PID ([`PcrCarriage::Nowhere`]).
+    /// none where the input's PMT names no PCR PID ([`PcrCarriage::Nowhere`]);
+    /// read to name none after the swap, the next PSI tick ends it.
     Swap { goes_on: HashSet<u16>, withheld: Option<Instant> },
 }
 
@@ -2924,14 +2925,26 @@ async fn run_assembler(
                     &mut slot_cancels,
                     &mut slot_tasks,
                 );
-                // A Take's wait for a PCR its input's PMT, read since, says is
-                // not to come ends, as a Take to an input whose PMT said so
-                // then holds nothing: the PMT had not been read at the Take,
-                // or no longer names a PCR PID for the leg.
+                // A wait for a PCR its input's PMT, read since, says is not to
+                // come ends, as a Take or a swap to an input whose PMT said so
+                // then holds nothing: the PMT had not been read at the Take or
+                // swap (an input of another flow not running then, whose
+                // catalogue came when it started), or no longer names a PCR
+                // PID for the leg. A swap's says so, as one that found it
+                // so at the swap does.
                 awaiting_pcr.retain(|program_number, hold| {
-                    !matches!(hold, PcrHold::Take { .. })
-                        || pcr_leg_of(*program_number, &plan, &pcr_out_pid_by_program, &active_leg_input)
-                            .is_none_or(|leg| pcr_carriage(&catalogs, &leg.source) != PcrCarriage::Nowhere)
+                    let leg =
+                        pcr_leg_of(*program_number, &plan, &pcr_out_pid_by_program, &active_leg_input);
+                    let Some(leg) = leg.filter(|leg| {
+                        pcr_carriage(&catalogs, &leg.source) == PcrCarriage::Nowhere
+                    }) else {
+                        return true;
+                    };
+                    if matches!(hold, PcrHold::Swap { .. }) {
+                        let why = "has none by the input's PMT";
+                        emit_swap_no_pcr(&event_sender, &flow_id, *program_number, &leg, why);
+                    }
+                    false
                 });
                 push_psi(
                     &mut buf,
@@ -8628,8 +8641,8 @@ mod tests {
 
     /// A swap to an input whose PMT names no PCR PID does not wait for one: no
     /// packet of the program is lost, and the event comes at once, once, and
-    /// for a swap within the input too. It ends another swap's hold for the
-    /// same leg, whose PMT has come since. A Take's, for a PCR that is to come,
+    /// for a swap within the input too. A swap's hold for a leg whose PMT has
+    /// come since ends at the next PSI tick. A Take's, for a PCR that is to come,
     /// goes on through a swap that leaves it on its leg. One whose PMT has the
     /// PCR on another PID has it carried ([`a_pcr_on_a_pid_of_its_own_goes_out`]).
     #[tokio::test]
@@ -8697,16 +8710,21 @@ mod tests {
         assert!(rig.raised(code).is_empty());
         assert_eq!(feed(&mut rig, "a", 93_600, 2).await, [0x200, 0x201]);
 
-        // One whose PMT comes during the hold: the next swap ends it.
+        // One whose PMT comes during the hold, as an input of another flow
+        // that starts after the swap has its catalogue come: the next PSI tick
+        // ends it, and says why, as the swap would have. It was held the 2 s,
+        // as for a PCR that does not come.
         rig.replace(pinned_beside("late")).await;
         assert_eq!(feed(&mut rig, "late", 90_000, 0).await, [0u16; 0], "not known yet");
         seed_programs(&late, &[(None, es)]);
-        assert!(rig.raised(code).is_empty());
+        tokio::time::sleep(PSI_INTERVAL * 3).await;
+        assert_eq!(rig.raised(code), said("late", 0x200, 0x100), "at the PSI tick");
+        assert_eq!(feed(&mut rig, "late", 93_600, 2).await, [0x200, 0x201]);
         let mut more = pinned_beside("late");
         more.programs[0].slots.push(slot("late", 0x102, 0x202, 0x0F));
         rig.replace(more).await;
-        assert_eq!(rig.raised(code), said("late", 0x200, 0x100));
-        assert_eq!(feed(&mut rig, "late", 93_600, 2).await, [0x200, 0x201]);
+        assert!(rig.raised(code).is_empty(), "nor again by the next swap");
+        assert_eq!(feed(&mut rig, "late", 97_200, 2).await, [0x200, 0x201]);
         tokio::time::sleep(Duration::from_millis(2_500)).await;
         assert!(rig.raised(code).is_empty(), "for the hold that ended");
 
