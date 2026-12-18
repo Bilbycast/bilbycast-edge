@@ -3841,32 +3841,49 @@ fn catalog_entry(catalog: &crate::engine::ts_psi_catalog::PsiCatalogStore, pid: 
 
 /// Whether an ES whose PMT entry is `leg`, a `(stream_type, ES descriptors)`,
 /// carries the codec the PMT entry `slot` names, as a Take judges it
-/// ([`take_codec_mismatches`]): its stream_type, save that
+/// ([`take_codec_mismatches`]): its stream_type, byte for byte (MPEG-1 and
+/// MPEG-2 audio, `0x03` and `0x04`, are two), save that
 ///
-/// - of two DVB private ES (`0x06`) the codec is the one their descriptors
-///   name ([`crate::engine::ts_parse::descriptor_audio_kind`]: AC-3, E-AC-3,
-///   DTS, AAC, and the registration forms), and two whose descriptors name
-///   different codecs differ. One whose descriptors name none (teletext,
-///   subtitles, or descriptors not read yet) is not told apart from the other;
+/// - a DVB private ES (`0x06`) names its codec by its descriptors, read as
+///   [`classify_stream`](crate::engine::ts_psi_catalog::classify_stream)
+///   reads them: a text service (teletext or subtitling) first, else the audio
+///   codec ([`crate::engine::ts_parse::descriptor_audio_kind`]: AC-3, E-AC-3,
+///   DTS, AAC, and the registration forms). One whose descriptors name
+///   neither (none read yet, or none the assembled PMT copies through) is not
+///   known, and is told apart from nothing, a private ES or another
+///   stream_type alike;
 /// - DVB AC-3, E-AC-3 and AAC-LATM carriage under `0x06` is the codec ATSC and
-///   MPEG carry under `0x81`, `0x87` and `0x11`.
+///   MPEG carry under `0x81`, `0x87` and `0x11`. What else a private ES names
+///   (a text service, DTS, Opus, ...) no other stream_type is taken to carry.
 fn carries_codec_of(slot: (u8, &[u8]), leg: (u8, &[u8])) -> bool {
-    use crate::engine::ts_parse::{descriptor_audio_kind, PrivateEsAudioKind};
-    let carried_as = |descriptors: &[u8]| match descriptor_audio_kind(descriptors)? {
-        PrivateEsAudioKind::Ac3 => Some(0x81),
-        PrivateEsAudioKind::Eac3 => Some(0x87),
-        PrivateEsAudioKind::AacLatm => Some(0x11),
+    use crate::engine::ts_parse::{
+        descriptor_audio_kind, descriptors_indicate_text_service, PrivateEsAudioKind,
+    };
+    #[derive(PartialEq)]
+    enum Named {
+        Text,
+        Audio(PrivateEsAudioKind),
+    }
+    let named = |descriptors: &[u8]| {
+        if descriptors_indicate_text_service(descriptors) {
+            Some(Named::Text)
+        } else {
+            descriptor_audio_kind(descriptors).map(Named::Audio)
+        }
+    };
+    let carried_as = |named: Named| match named {
+        Named::Audio(PrivateEsAudioKind::Ac3) => Some(0x81),
+        Named::Audio(PrivateEsAudioKind::Eac3) => Some(0x87),
+        Named::Audio(PrivateEsAudioKind::AacLatm) => Some(0x11),
         _ => None,
     };
     match (slot, leg) {
-        ((0x06, slot), (0x06, leg)) => {
-            match (descriptor_audio_kind(slot), descriptor_audio_kind(leg)) {
-                (Some(slot), Some(leg)) => slot == leg,
-                _ => true,
-            }
-        }
+        ((0x06, slot), (0x06, leg)) => match (named(slot), named(leg)) {
+            (Some(slot), Some(leg)) => slot == leg,
+            _ => true,
+        },
         ((0x06, private), (other, _)) | ((other, _), (0x06, private)) => {
-            carried_as(private) == Some(other)
+            named(private).is_none_or(|named| carried_as(named) == Some(other))
         }
         ((slot, _), (leg, _)) => slot == leg,
     }
@@ -9962,14 +9979,17 @@ mod tests {
         PsiCatalogStore::seed_for_test(store, PsiCatalog { programs: vec![program], last_updated_us: 1 });
     }
 
-    /// The codec a Take compares: the stream_type, and of two DVB private
-    /// ES the codec their descriptors name, where both name one; DVB AC-3,
-    /// E-AC-3 and AAC carriage is the ATSC / MPEG carriage of that codec.
+    /// The codec a Take compares: the stream_type, and of a DVB private ES
+    /// what its descriptors name, a text service or an audio codec; DVB AC-3,
+    /// E-AC-3 and AAC carriage is the ATSC / MPEG carriage of that codec. A
+    /// private ES whose descriptors name nothing is told apart from nothing,
+    /// whatever it is set against.
     #[test]
     fn a_take_compares_the_codec_the_pmt_names() {
         let (ac3, eac3, aac, dts) = (&[0x6A, 0x00][..], &[0x7A, 0x00][..], &[0x7C, 0x00][..], &[0x7B, 0x00][..]);
         let reg_ac3 = &[0x05, 0x04, b'A', b'C', b'-', b'3'][..];
-        let teletext = &[0x56, 0x00][..];
+        let (teletext, subtitles) = (&[0x56, 0x00][..], &[0x59, 0x00][..]);
+        let language = &[0x0A, 0x04, b'e', b'n', b'g', 0x00][..];
         for (slot, leg, same) in [
             ((0x1B, &[][..]), (0x1B, &[][..]), true),
             ((0x1B, &[][..]), (0x24, &[][..]), false),
@@ -9978,16 +9998,24 @@ mod tests {
             ((0x06, ac3), (0x06, reg_ac3), true),
             ((0x06, ac3), (0x06, eac3), false),
             ((0x06, ac3), (0x06, dts), false),
-            ((0x06, ac3), (0x06, teletext), true),
+            ((0x06, ac3), (0x06, teletext), false),
+            ((0x06, teletext), (0x06, subtitles), true),
             ((0x06, &[][..]), (0x06, eac3), true),
+            ((0x06, language), (0x06, eac3), true),
+            ((0x06, teletext), (0x06, &[][..]), true),
             ((0x81, &[][..]), (0x06, ac3), true),
             ((0x06, ac3), (0x81, &[][..]), true),
             ((0x87, &[][..]), (0x06, eac3), true),
             ((0x11, &[][..]), (0x06, aac), true),
             ((0x87, &[][..]), (0x06, ac3), false),
             ((0x06, dts), (0x82, &[][..]), false),
-            ((0x06, &[][..]), (0x81, &[][..]), false),
+            ((0x06, &[][..]), (0x81, &[][..]), true),
+            ((0x06, language), (0x87, &[][..]), true),
+            ((0x0F, &[][..]), (0x06, &[][..]), true),
+            ((0x06, teletext), (0x81, &[][..]), false),
+            ((0x0F, &[][..]), (0x06, subtitles), false),
             ((0x0F, &[][..]), (0x06, aac), false),
+            ((0x03, &[][..]), (0x04, &[][..]), false),
         ] {
             assert_eq!(carries_codec_of(slot, leg), same, "{slot:02X?} against {leg:02X?}");
         }
