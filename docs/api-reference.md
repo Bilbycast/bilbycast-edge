@@ -464,7 +464,7 @@ Returns the created flow configuration in the standard envelope.
 
 | Status | Condition |
 |--------|-----------|
-| 400 | Validation failure (invalid addresses, empty ID/name, bad FEC params), or an `assembly` past what one TS packet of PAT or PMT holds — 42 programs, 33 streams a program — with `pid_bus_psi_too_large` in the message |
+| 400 | Validation failure (invalid addresses, empty ID/name, bad FEC params), or an `assembly` the engine cannot play, the code in brackets at the end of the message: past what one TS packet of PAT or PMT holds — 42 programs, 33 streams a program (`pid_bus_psi_too_large`); a Hitless slot with an `essence` leg (`pid_bus_hitless_leg_not_pid`); a Switch slot with two legs on one input (`pid_bus_switch_legs_share_input`); a program whose `pcr_source` input only a Hitless leg reads (`pid_bus_pcr_source_unresolved`) |
 | 409 | A flow with the same ID already exists |
 | 500 | Failed to persist config to disk |
 
@@ -509,7 +509,7 @@ Returns the updated flow configuration.
 
 | Status | Condition |
 |--------|-----------|
-| 400 | Validation failure, or an `assembly` past 42 programs or 33 streams a program that the update brings or changes (`pid_bus_psi_too_large` in the message). One the flow already holds, left as it is, is taken, so such a flow can be renamed or disabled without being fixed first; it is refused at its start |
+| 400 | Validation failure, or an `assembly` that the update brings or changes and the engine cannot play — the four shapes `POST /api/v1/flows` refuses, a Switch slot with two legs on one input excepted where the flow already holds that slot with those legs. One the flow already holds, left as it is, is taken, so such a flow can be renamed or disabled without being fixed first; it is refused at its start (a Switch slot with two legs on one input starts, its first leg on the input alone going out) |
 | 404 | Flow not found |
 | 500 | Failed to persist config to disk |
 
@@ -685,7 +685,9 @@ curl -X POST http://localhost:8080/api/v1/flows/main-feed/restart \
 
 ### POST /api/v1/flows/{flow_id}/activate-input
 
-Switch the active input on a multi-input flow. Atomically marks the target input as active and all other inputs on the flow as passive. If the flow is running, the switch is applied immediately via the engine's watch channel — no task restart, no reconnect gap.
+Switch the active input on a multi-input flow. Marks the target input as active and all other inputs on the flow as passive. If the flow is running, the switch is applied to it first — via the engine's watch channel, no task restart, no reconnect gap — and the flags are saved only once it has switched, so a switch the running flow refuses saves nothing.
+
+**Assembled flows (PID bus).** The switch is a Take: it moves every Switch slot with a leg on the input. The flow's assembler judges it first, and the request waits up to 3 s for its answer, holding the node's config lock meanwhile. It refuses the Take whole, nothing switched, where a slot the Take would move has a leg whose input's PMT gives it another codec than the slot's PMT names — `stream_type` byte for byte, so `0x03` and `0x04` MPEG audio count as two (`pid_bus_take_stream_type_mismatch`, 409); and with no answer in 3 s the Take is not made (`pid_bus_assembler_unresponsive`, 500; restart the flow). Each raises a Warning event of that code; the error text ends with the code in brackets. Up to 0.119.0 the flags were saved before the switch, the Take was queued without waiting, and a full queue dropped it with the flags saved.
 
 A built-in **TS continuity fixer** ensures clean switching for downstream receivers: the new input's CCs pass through (a clean-break CC jump at the cut that receivers handle via packet-loss recovery; the fixer never rewrites a CC, so later loss stays visible), and the new input's cached PAT/PMT is injected immediately with a `version_number` drawn from a per-fixer monotonic counter that advances on every switch (not `cached_version + 1`). The monotonic stamp is what keeps receivers re-parsing the table every time — a naive `+1` scheme produced identical `version = 1` phantoms for inputs whose natural version was 0, and receivers (notably ffplay) then treated the second phantom as "already seen" and kept their audio decoder on the previous input's format. All packets (video, audio, data) are forwarded immediately. When the target input has `video_encode` (ingress transcoding), its libx264 / libx265 / NVENC encoder is asked to emit an IDR on the first post-switch frame so the receiver can decode immediately instead of waiting up to a full GOP for the next natural keyframe. If the operator switches to an input that has no source currently feeding it, the forwarder emits 250 ms-interval NULL-PID (0x1FFF) TS padding so downstream sockets and decoder state don't time out during the dead period (an SRT output, which keeps each packet's framing, carries it only once its media has gone out raw TS). **Fully format-agnostic — inputs can use different codecs, containers, and transports** (e.g., H.264 on one input, H.265 on another, JPEG XS on a third, uncompressed ST 2110 on a fourth). Works for any video, audio, or data format. For non-TS transports (raw ST 2110 RTP, `rtp_audio`, MXL audio) the fixer leaves the payload unchanged except for one bit: while a DI is pending (on any PID after a switch, on that PID after a source discontinuity), a 188-byte stride of the payload that happens to start 0x47 and parse as a PCR has its discontinuity-indicator bit set. Visible switch latency at the receiver is one to two frames for both passthrough and ingress-transcoded inputs.
 
@@ -726,7 +728,8 @@ Returns the updated `FlowConfig`.
 |--------|-----------|
 | 400 | Input is not a member of the flow |
 | 404 | Flow not found |
-| 500 | Failed to persist config to disk |
+| 409 | The assembler refused the Take, nothing switched: a Switch slot it would move has a leg of another codec on the input (`pid_bus_take_stream_type_mismatch`) |
+| 500 | The running flow failed the switch otherwise — on an assembled flow, an assembler that did not answer within 3 s (`pid_bus_assembler_unresponsive`), nothing switched — or the config could not be saved |
 
 **curl example:**
 
@@ -741,7 +744,7 @@ curl -X POST http://localhost:8080/api/v1/flows/main-feed/activate-input \
 
 ### PUT /api/v1/flows/{flow_id}/assembly
 
-Hot-swap a flow's PID-bus assembly plan in place. **Auth:** `admin`. The body is a `FlowAssembly` JSON object (the same shape as `FlowConfig.assembly`). No-op if the incoming assembly is byte-equal to the current one; otherwise the assembly is validated, the Essence references resolved, each Hitless slot's merger kept (slot unchanged), replaced (slot changed) or stopped (slot dropped), the new plan pushed to the assembler, and the change persisted to `config.json`. Transitions across the passthrough ⇄ assembled boundary are rejected. Returns 404 if the flow is not found, 400 on validation failure (an assembly past 42 programs or 33 streams a program — the PAT and each PMT go out in one TS packet — carries `pid_bus_psi_too_large` in the message, and is refused before the running plan is touched), 500 when the flow's assembler does not take the plan, or put it on air, within 3 s (Warning `pid_bus_assembler_unresponsive`): a plan it did not take is not saved (`command_ack.error_code` `pid_bus_assembler_unresponsive` on the WS command), and re-sending it is a swap again, while one it took and did not put on air is saved (`pid_bus_assembly_unconfirmed`) — it goes on air when the assembler resumes, and re-sending the previous plan is a swap back; and 409 when the flow was restarted or stopped while the swap ran (`pid_bus_assembly_swap_superseded`): the swap is not saved, so `config.json` keeps the plan the flow runs. A client that closes the connection does not stop the swap: it runs to its end, with no answer to read.
+Hot-swap a flow's PID-bus assembly plan in place. **Auth:** `admin`. The body is a `FlowAssembly` JSON object (the same shape as `FlowConfig.assembly`). No-op if the incoming assembly is byte-equal to the current one; otherwise the assembly is validated, the Essence references resolved, each Hitless slot's merger kept (slot unchanged), replaced (slot changed) or stopped (slot dropped), the new plan pushed to the assembler, and the change persisted to `config.json`. Transitions across the passthrough ⇄ assembled boundary are rejected. Returns 404 if the flow is not found, 400 on validation failure (an assembly past 42 programs or 33 streams a program — the PAT and each PMT go out in one TS packet — carries `pid_bus_psi_too_large` in the message, and is refused before the running plan is touched; so are a Hitless slot with an `essence` leg, `pid_bus_hitless_leg_not_pid`, a Switch slot with two legs on one input the flow does not already hold so, `pid_bus_switch_legs_share_input`, and a `pcr_source` read only as a Hitless leg, `pid_bus_pcr_source_unresolved`), 500 when the flow's assembler does not take the plan, or put it on air, within 3 s (Warning `pid_bus_assembler_unresponsive`): a plan it did not take is not saved (`command_ack.error_code` `pid_bus_assembler_unresponsive` on the WS command), and re-sending it is a swap again, while one it took and did not put on air is saved (`pid_bus_assembly_unconfirmed`) — it goes on air when the assembler resumes, and re-sending the previous plan is a swap back; and 409 when the flow was restarted or stopped while the swap ran (`pid_bus_assembly_swap_superseded`): the swap is not saved, so `config.json` keeps the plan the flow runs. A client that closes the connection does not stop the swap: it runs to its end, with no answer to read.
 
 This is the REST mirror of the manager's `update_flow_assembly` WS command.
 
@@ -1216,7 +1219,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/v1/config
 
 ### PUT /api/v1/config
 
-Replace the entire application configuration atomically. Stops all running flows, replaces the in-memory config, persists to disk (flow configs including user parameters to `config.json`, infrastructure secrets to `secrets.json`), and starts all flows with `enabled: true`.
+Replace the entire application configuration atomically. Stops all running flows, replaces the in-memory config, persists to disk (flow configs including user parameters to `config.json`, infrastructure secrets to `secrets.json`), and starts all flows with `enabled: true` — in `config.json` order, save that a flow owning an input another enabled flow's `assembly` reads starts ahead of that flow, as at boot (up to 0.119.0 in file order).
 
 **Auth:** Requires `admin` role.
 
@@ -1254,7 +1257,7 @@ A Hitless slot that validation refuses but an earlier release accepted is repair
 
 | Status | Condition |
 |--------|-----------|
-| 400 | The body is not a config, config validation failure (duplicate flow IDs, invalid addresses, etc.), a tunnel it adds or changes is invalid (a relay tunnel without its `tunnel_encryption_key`, a direct tunnel without its `tunnel_psk`), a flow `assembly` it adds or changes is past 42 programs or 33 streams a program (`pid_bus_psi_too_large` in the message; one held unchanged is taken, and refused at its start), or the body names `setup_token` |
+| 400 | The body is not a config, config validation failure (duplicate flow IDs, invalid addresses, etc.), a tunnel it adds or changes is invalid (a relay tunnel without its `tunnel_encryption_key`, a direct tunnel without its `tunnel_psk`), a flow `assembly` it adds or changes is one the engine cannot play — the four shapes `POST /api/v1/flows` refuses, with its code in the message (one held unchanged is taken, and refused at its start, save a Switch slot with two legs on one input, which starts), or the body names `setup_token` |
 | 500 | Failed to persist config or individual flows failed to start |
 
 **curl example:**
@@ -1270,7 +1273,7 @@ curl -X PUT http://localhost:8080/api/v1/config \
 
 ### POST /api/v1/config/reload
 
-Reload configuration from disk (`config.json` + `secrets.json`). Stops all running flows, reads and validates both files, merges secrets into the config, replaces the in-memory state, and starts all enabled flows. Useful after manual edits to the config files.
+Reload configuration from disk (`config.json` + `secrets.json`). Stops all running flows, reads and validates both files, merges secrets into the config, replaces the in-memory state, and starts all enabled flows, hosts first as `PUT /api/v1/config` does. Useful after manual edits to the config files. It refuses none of the assembly shapes the write routes refuse: a flow holding one is refused at its own start, as at boot.
 
 **Auth:** Requires `admin` role.
 
