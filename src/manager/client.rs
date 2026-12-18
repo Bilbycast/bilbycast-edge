@@ -3548,9 +3548,9 @@ async fn execute_command(
             // Listener inputs (SRT-listener, RIST, RTSP, WHIP server) bind
             // asynchronously. Watch the event channel briefly for a bind
             // failure scoped to this flow; if one fires, roll back via
-            // `remove_input` and surface a structured `port_conflict` /
-            // `bind_failed` on the ack so the manager UI can highlight the
-            // offending field.
+            // `roll_back_added_input` and surface a structured
+            // `port_conflict` / `bind_failed` on the ack so the manager UI
+            // can highlight the offending field.
             if let Some(err) = wait_for_first_bind_failure(
                 flow_manager.event_sender(),
                 &flow_id,
@@ -3558,7 +3558,12 @@ async fn execute_command(
             )
             .await
             {
-                let _ = flow_manager.remove_input(&flow_id, &input_id).await;
+                if let Err(rollback) = flow_manager.roll_back_added_input(&flow_id, &input_id).await {
+                    tracing::warn!(
+                        "Failed to roll back input '{input_id}' on flow '{flow_id}' after it \
+                         failed to bind: {rollback}"
+                    );
+                }
                 return Err(err);
             }
 
@@ -3589,7 +3594,7 @@ async fn execute_command(
             // edits from both persisting a conflicting config.
             if let Err(e) = refusal(&cfg) {
                 drop(cfg);
-                if let Err(rollback) = flow_manager.remove_input(&flow_id, &input_id).await {
+                if let Err(rollback) = flow_manager.roll_back_added_input(&flow_id, &input_id).await {
                     tracing::warn!(
                         "Failed to roll back input '{input_id}' after losing a race \
                          to a conflicting edit on flow '{flow_id}': {rollback}"
@@ -7084,7 +7089,10 @@ async fn diff_outputs(
 ///
 /// Bind failures on hot-added listener inputs (SRT-listener / RIST / RTSP /
 /// WHIP server) are detected via [`wait_for_first_bind_failure`]; on
-/// failure the just-added input is rolled back via `remove_input`. The
+/// failure the just-added input is rolled back via
+/// `FlowManager::roll_back_added_input`, which takes out a Hitless leg's
+/// input too (edge#247: `remove_input` refused it, leaving a member with no
+/// task that every retry met as `input_already_member`). The
 /// helper continues processing the remaining deltas rather than aborting
 /// the whole reconcile — a `port_conflict` on one input shouldn't block
 /// applying changes to another.
@@ -8433,20 +8441,10 @@ mod refused_add_tests {
         swap_b_for_c_restarts_without_c("update_config", 29960).await;
     }
 
-    /// An input the running plan reads as a Hitless leg, a member of the
-    /// saved flow that is not running (the rollback of a failed bind leaves
-    /// one), comes back on the next edit of the flow's roster and the slot
-    /// takes it, with no restart (edge#247). Here c, the backup of f1's
-    /// Hitless slot, comes back on an edit that drops b: the command is acked,
-    /// c runs in the flow it ran in, saved and written, and the slot's merger
-    /// forwards c's datagrams while its primary, a, sends nothing. Up to
-    /// 0.119.0 the engine refused c (`hitless_leg_change_requires_restart`),
-    /// the edit was acked with a Warning, and the slot had no backup until
-    /// the flow restarted.
-    #[tokio::test]
-    async fn a_saved_hitless_leg_not_running_joins_its_slot_on_an_edit() {
-        let mut config = config(29963);
-        let c_port = 29963 + 2;
+    /// `config(port)` with f1's assembly a Hitless slot on PID 256 of a, its
+    /// primary, and c, its backup, beside a PID slot fixed to a.
+    fn hitless_config(port: u16) -> AppConfig {
+        let mut config = config(port);
         let leg = |input: &str| serde_json::json!({ "type": "pid", "input_id": input, "source_pid": 256 });
         config.flows[0].assembly = Some(
             serde_json::from_value(serde_json::json!({
@@ -8461,7 +8459,23 @@ mod refused_add_tests {
             }))
             .expect("assembly fixture"),
         );
-        with_flow(config, move |fm, cfg| async move {
+        config
+    }
+
+    /// An input the running plan reads as a Hitless leg, a member of the
+    /// saved flow that is not running (the rollback of a failed bind leaves
+    /// one), comes back on the next edit of the flow's roster and the slot
+    /// takes it, with no restart (edge#247). Here c, the backup of f1's
+    /// Hitless slot, comes back on an edit that drops b: the command is acked,
+    /// c runs in the flow it ran in, saved and written, and the slot's merger
+    /// forwards c's datagrams while its primary, a, sends nothing. Up to
+    /// 0.119.0 the engine refused c (`hitless_leg_change_requires_restart`),
+    /// the edit was acked with a Warning, and the slot had no backup until
+    /// the flow restarted.
+    #[tokio::test]
+    async fn a_saved_hitless_leg_not_running_joins_its_slot_on_an_edit() {
+        let c_port = 29963 + 2;
+        with_flow(hitless_config(29963), move |fm, cfg| async move {
             let dir = tempfile::tempdir().expect("tempdir");
             let runtime = fm.get_runtime("f1").expect("f1 runs");
             let (merged, merged_pid) = runtime.hitless_bus_key(512);
@@ -8496,6 +8510,77 @@ mod refused_add_tests {
                 }
             }
             assert!(forwarded, "the slot forwards its backup, c");
+        })
+        .await;
+    }
+
+    /// An `add_input` of a Hitless leg's input that cannot bind, its port
+    /// held by another socket, is taken back out (edge#247): the command
+    /// fails with the bind's code and c is neither running nor saved. Once
+    /// the port is free the same add starts c, and an edit that then drops b
+    /// is applied in place. Rolled back through `remove_input`, which
+    /// refuses an input the plan reads, c stayed a member with no task: the
+    /// second add was refused `input_already_member`, and the edit could not
+    /// remove c and restarted the flow.
+    #[tokio::test]
+    async fn a_hitless_leg_that_cannot_bind_on_add_input_is_rolled_back() {
+        let port = 29980;
+        with_flow(hitless_config(port), move |fm, cfg| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = fm.get_runtime("f1").expect("f1 runs");
+            let c = cfg.read().await.inputs.iter().find(|i| i.id == "c").cloned().expect("c");
+            let body = serde_json::json!({ "flow_id": "f1", "input": c });
+            let held = std::net::UdpSocket::bind(("127.0.0.1", port + 2)).expect("hold c's port");
+            let err = run(&fm, &cfg, dir.path(), "add_input", body.clone()).await.expect_err("c cannot bind");
+            assert!(matches!(err.code.as_deref(), Some("bind_failed" | "port_conflict")), "{err:?}");
+            assert_eq!(members(&fm).await, ["a", "b"], "c rolled back");
+            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "b"], "and not saved");
+
+            drop(held);
+            run(&fm, &cfg, dir.path(), "add_input", body).await.expect("c joins once its port is free");
+            assert_eq!(members(&fm).await, ["a", "b", "c"]);
+            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "b", "c"]);
+
+            let mut edited = cfg.read().await.flows[0].clone();
+            edited.input_ids = vec!["a".into(), "c".into()];
+            let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
+            run(&fm, &cfg, dir.path(), "update_flow", body).await.expect("acked");
+            assert_eq!(members(&fm).await, ["a", "c"], "b removed in place");
+            assert!(Arc::ptr_eq(&runtime, &fm.get_runtime("f1").expect("f1 runs")), "not restarted");
+        })
+        .await;
+    }
+
+    /// The same on an edit (edge#247): c, a saved member of f1 that is not
+    /// running, comes back on an edit that drops b while another socket
+    /// holds its port. The edit is acked and c, tried and rolled back each
+    /// time, is left out of the running flow, as any input that cannot bind
+    /// is; the next edit of the roster, the port free, starts it in place.
+    /// Rolled back through `remove_input`, c stayed a member with no task,
+    /// was reported dropped though the flow listed it as running, and was
+    /// never tried again.
+    #[tokio::test]
+    async fn a_saved_hitless_leg_that_cannot_bind_on_an_edit_is_tried_on_the_next() {
+        let port = 29984;
+        with_flow(hitless_config(port), move |fm, cfg| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = fm.get_runtime("f1").expect("f1 runs");
+            cfg.write().await.flows[0].input_ids = vec!["a".into(), "b".into(), "c".into()];
+            let held = std::net::UdpSocket::bind(("127.0.0.1", port + 2)).expect("hold c's port");
+            let mut edited = cfg.read().await.flows[0].clone();
+            edited.input_ids = vec!["a".into(), "c".into()];
+            let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
+            run(&fm, &cfg, dir.path(), "update_flow", body).await.expect("acked");
+            assert_eq!(members(&fm).await, ["a"], "b removed, c rolled back");
+            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "c"], "c kept in the saved flow");
+
+            drop(held);
+            let mut edited = cfg.read().await.flows[0].clone();
+            edited.input_ids = vec!["a".into(), "c".into(), "b".into()];
+            let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
+            run(&fm, &cfg, dir.path(), "update_flow", body).await.expect("acked");
+            assert_eq!(members(&fm).await, ["a", "b", "c"], "c and b added in place");
+            assert!(Arc::ptr_eq(&runtime, &fm.get_runtime("f1").expect("f1 runs")), "not restarted");
         })
         .await;
     }
@@ -11140,7 +11225,12 @@ async fn diff_inputs(
                 "Input '{id}' bind failure on flow '{flow_id}': {} — rolling back",
                 err.message,
             );
-            let _ = flow_manager.remove_input(flow_id, id).await;
+            if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await {
+                tracing::warn!(
+                    "Failed to roll back input '{id}' on flow '{flow_id}' after it failed to \
+                     bind: {rollback}"
+                );
+            }
             // Defer rather than give up. Additions run before removals (#84: a
             // 1->1 replacement is unsatisfiable the other way round, because the
             // outgoing input is still the flow's only member and therefore still
@@ -11296,8 +11386,19 @@ async fn diff_inputs(
                     break;
                 }
                 // Roll the failed attempt back before trying again, or the next
-                // add is refused as an existing member rather than retried.
-                let _ = flow_manager.remove_input(flow_id, id).await;
+                // add is refused as an existing member rather than retried. An
+                // add the engine refused left nothing to roll back.
+                if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await
+                    && !rollback
+                        .downcast_ref::<crate::engine::flow::InputMembershipError>()
+                        .is_some_and(|m| m.code == "input_not_member")
+                {
+                    tracing::warn!(
+                        "Failed to roll back input '{id}' on flow '{flow_id}' after attempt {} \
+                         failed: {rollback}",
+                        attempt + 1
+                    );
+                }
             }
             match retry_err {
                 None => {

@@ -3349,24 +3349,30 @@ impl FlowRuntime {
     ///   program.
     ///
     /// An input the running plan reads as a Hitless slot's leg is started
-    /// like any other, and the slot takes it with nothing off air: the
-    /// leg list is the plan's, not the flow's members, so it does not
-    /// change, and the slot's merger has been subscribed to the leg's bus
-    /// key ([`crate::engine::ts_es_bus::NodeEsBus::subscribe`], which
-    /// makes an input's channel before its first packet and never removes
-    /// it) since it started. The input's demuxer publishes onto that same
-    /// channel, and its receive hold reaches a seq-aware merger through
-    /// the [`crate::engine::ts_es_hitless::LegHoldRegistry`]. Up to
+    /// like any other, and the slot takes it in place: the leg list is the
+    /// plan's, not the flow's members, so it does not change, and the
+    /// slot's merger has been subscribed to the leg's bus key
+    /// ([`crate::engine::ts_es_bus::NodeEsBus::subscribe`], which makes an
+    /// input's channel before its first packet and never removes it) since
+    /// it started. The input's demuxer publishes onto that same channel,
+    /// and its receive hold reaches a seq-aware merger through the
+    /// [`crate::engine::ts_es_hitless::LegHoldRegistry`]. A backup leg's
+    /// input joins with nothing on air changed. A primary's takes the slot
+    /// back from its backup at its first packet, as on any primary
+    /// recovery: a cut on a `primary_preference` slot (mid-PES, at no
+    /// random-access point), seamless only on a `seq_aware` slot whose
+    /// legs carry the same stream. Up to
     /// 0.119.0 such an add was refused `hitless_leg_change_requires_restart`,
     /// and a saved member the running plan read as a leg (the rollback of a
     /// failed bind leaves one) stayed stopped until the flow restarted
-    /// (edge#247). [`Self::remove_input`] still refuses to take a leg out.
+    /// (edge#247). [`Self::remove_input`] still refuses to take a leg out;
+    /// [`Self::roll_back_added_input`] takes back one that failed to start.
     ///
     /// Bind failures (SRT-listener / RIST / RTSP / WHIP-server on a busy
     /// port) surface asynchronously through the event channel. The
     /// caller (WS handler) uses `wait_for_first_bind_failure` to detect
-    /// them within a short window and call [`Self::remove_input`] to
-    /// roll back.
+    /// them within a short window and call [`Self::roll_back_added_input`]
+    /// to roll back.
     ///
     /// WHIP-server inputs hot-added at runtime spawn their input task
     /// but **do not** register a WebrtcSessionRegistry entry — same
@@ -3550,6 +3556,37 @@ impl FlowRuntime {
     /// against because retiring an old input shouldn't have to
     /// detour through a master-clock config edit.
     pub async fn remove_input(&self, input_id: &str) -> Result<()> {
+        self.take_out_input(input_id, false).await
+    }
+
+    /// Take back an input the caller has just hot-added ([`Self::add_input`])
+    /// because it failed to start (a bind failure) or lost a race to a
+    /// conflicting edit, so the flow is left with the members it had.
+    ///
+    /// Refuses as [`Self::remove_input`] does, but for an input the running
+    /// plan reads as a Hitless slot's leg, which it takes out past the plan's
+    /// references (refusals 3 and 4 there, `pid_bus_input_in_use` and
+    /// `hitless_leg_change_requires_restart`). The slot's merger reads the
+    /// leg's bus key, which is kept whether the input runs or not
+    /// ([`crate::engine::ts_es_bus::NodeEsBus`]), so the slot is left as it
+    /// was before the add, its plan and merger unchanged. Up to 0.119.0
+    /// `add_input` refused such an input, so no rollback met those
+    /// refusals; once it started one (edge#247), a rollback through
+    /// `remove_input` was refused and left the input a member with no task
+    /// that the saved config did not list: its retry was refused
+    /// `input_already_member`, and the next roster edit could not remove it
+    /// and restarted the flow. An input the plan reads only otherwise (a
+    /// `pid` or `essence` source, a Switch leg, a PCR source) is refused as
+    /// `remove_input` refuses it, as it always was.
+    pub async fn roll_back_added_input(&self, input_id: &str) -> Result<()> {
+        let hitless_leg = self.assembly_hitless_inputs().await.contains(input_id);
+        self.take_out_input(input_id, hitless_leg).await
+    }
+
+    /// [`Self::remove_input`]'s body: its refusals, then the teardown.
+    /// `past_the_plan` skips refusals 3 and 4, for
+    /// [`Self::roll_back_added_input`] alone.
+    async fn take_out_input(&self, input_id: &str, past_the_plan: bool) -> Result<()> {
         // (1) Not a member?
         {
             let handles = self.input_handles.read().await;
@@ -3565,18 +3602,20 @@ impl FlowRuntime {
                 InputMembershipError::active_in_use(input_id),
             ));
         }
-        // (3) Referenced by the running assembly?
-        if self.input_used_by_assembly(input_id).await {
-            return Err(anyhow::Error::new(
-                InputMembershipError::pid_bus_in_use(input_id),
-            ));
-        }
-        // (4) In a hitless slot's leg list?
-        let hitless = self.assembly_hitless_inputs().await;
-        if hitless.contains(input_id) {
-            return Err(anyhow::Error::new(
-                InputMembershipError::hitless_leg_change(input_id),
-            ));
+        if !past_the_plan {
+            // (3) Referenced by the running assembly?
+            if self.input_used_by_assembly(input_id).await {
+                return Err(anyhow::Error::new(
+                    InputMembershipError::pid_bus_in_use(input_id),
+                ));
+            }
+            // (4) In a hitless slot's leg list?
+            let hitless = self.assembly_hitless_inputs().await;
+            if hitless.contains(input_id) {
+                return Err(anyhow::Error::new(
+                    InputMembershipError::hitless_leg_change(input_id),
+                ));
+            }
         }
 
         // R5: master-clock source warning. Emit BEFORE teardown so the

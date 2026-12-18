@@ -1110,7 +1110,8 @@ impl FlowManager {
     /// - Asynchronous bind failures (`port_conflict`, `bind_failed`) do
     ///   NOT surface here; the WS handler uses
     ///   `wait_for_first_bind_failure` to detect them within
-    ///   `FIRST_BIND_WAIT` and call [`Self::remove_input`] for rollback.
+    ///   `FIRST_BIND_WAIT` and call [`Self::roll_back_added_input`] for
+    ///   rollback.
     pub async fn add_input(
         self: &Arc<Self>,
         flow_id: &str,
@@ -1190,6 +1191,28 @@ impl FlowManager {
             .get(flow_id)
             .ok_or_else(|| anyhow::anyhow!("Flow '{}' is not running", flow_id))?;
         runtime.remove_input(input_id).await?;
+        self.event_sender.emit_flow(
+            EventSeverity::Info,
+            category::FLOW,
+            format!("Input '{input_id}' removed from flow '{flow_id}'"),
+            flow_id,
+        );
+        Ok(())
+    }
+
+    /// Take back an input [`Self::add_input`] has just added to `flow_id`
+    /// because it failed to start or lost a race to a conflicting edit.
+    ///
+    /// Thin wrapper over [`FlowRuntime::roll_back_added_input`], which
+    /// refuses as [`Self::remove_input`] does but takes out an input the
+    /// running plan reads as a Hitless leg (edge#247). Emits the same Info
+    /// event on success.
+    pub async fn roll_back_added_input(&self, flow_id: &str, input_id: &str) -> Result<()> {
+        let runtime = self
+            .flows
+            .get(flow_id)
+            .ok_or_else(|| anyhow::anyhow!("Flow '{}' is not running", flow_id))?;
+        runtime.roll_back_added_input(input_id).await?;
         self.event_sender.emit_flow(
             EventSeverity::Info,
             category::FLOW,
@@ -3009,6 +3032,58 @@ mod tests {
                     .map(|e| e.message)
                     .collect();
                 assert!(!said.iter().any(|m| m.contains("'c'")), "nothing refused of c: {said:?}");
+            }
+        };
+        then_stop(&fm, checks).await;
+    }
+
+    /// A Hitless leg's input hot-added under its slot is taken back out by
+    /// the rollback of a failed add (edge#247), which `remove_input` still
+    /// refuses: the members are the ones the flow had, the plan and the
+    /// merger's channel are kept, and the input can be added again.
+    #[tokio::test]
+    async fn a_hitless_leg_hot_added_under_its_slot_is_rolled_back() {
+        let (fm, _events) = make_fm_with_events();
+        let port = 42220;
+        let hitless = serde_json::json!({
+            "type": "hitless", "primary": pid_source("b", 257), "backup": pid_source("c", 257)
+        });
+        let assembly = assembly_of("a", &[pid_source("a", 256), hitless]);
+        let runtime = fm
+            .create_flow(assembled_flow(port, &["a", "b"], "a", &assembly))
+            .await
+            .expect("a Hitless slot whose backup's input is not running");
+        let checks = {
+            let (fm, runtime) = (fm.clone(), runtime.clone());
+            async move {
+                let members = async || {
+                    let mut members = fm.running_input_ids("f1").await.expect("running");
+                    members.sort();
+                    members
+                };
+                let c = || {
+                    input(serde_json::json!({
+                        "id": "c", "name": "c", "type": "udp", "bind_addr": format!("127.0.0.1:{}", port + 2)
+                    }))
+                };
+                let merged = runtime.hitless_bus_key(513);
+                fm.add_input("f1", c()).await.expect("c joins");
+                let code = |e: anyhow::Error| {
+                    e.downcast_ref::<crate::engine::flow::InputMembershipError>().map(|m| m.code)
+                };
+                let refused = fm.remove_input("f1", "c").await.expect_err("a leg is not removed");
+                assert_eq!(code(refused), Some("pid_bus_input_in_use"));
+                assert_eq!(members().await, ["a", "b", "c"]);
+
+                fm.roll_back_added_input("f1", "c").await.expect("rolled back");
+                assert_eq!(members().await, ["a", "b"]);
+                assert_eq!(runtime.current_assembly.lock().await.as_ref(), Some(&assembly), "the plan it had");
+                assert!(fm.node_es_bus().keys().contains(&merged), "and its merger's channel");
+                let gone = fm.roll_back_added_input("f1", "c").await.expect_err("nothing to roll back");
+                assert_eq!(code(gone), Some("input_not_member"));
+
+                fm.add_input("f1", c()).await.expect("c joins again");
+                assert_eq!(members().await, ["a", "b", "c"]);
             }
         };
         then_stop(&fm, checks).await;
