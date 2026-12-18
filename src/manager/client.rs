@@ -8584,6 +8584,29 @@ mod refused_add_tests {
         })
         .await;
     }
+
+    /// A retry of a deferred add that the engine refuses takes nothing out.
+    /// Here c, the backup of f1's Hitless slot, is running already when an
+    /// edit's retry of it is under way, as a concurrent `add_input` of c
+    /// leaves it (WS commands run at once): the retry is refused
+    /// `input_already_member` and c runs on. The retry used to roll back
+    /// after every failed attempt, the engine's refusals included, and
+    /// `roll_back_added_input` takes a leg's input out (edge#247), so it
+    /// took out the input the other command had added and saved.
+    #[tokio::test]
+    async fn a_refused_retry_of_a_deferred_add_takes_nothing_out() {
+        with_flow(hitless_config(29946), |fm, cfg| async move {
+            let c = cfg.read().await.inputs.iter().find(|i| i.id == "c").cloned().expect("c");
+            fm.add_input("f1", c.clone()).await.expect("c joins");
+            let refused = retry_deferred_add(&fm, "f1", &c).await.expect_err("the retry is refused");
+            assert!(
+                matches!(refused, RetryFailure::Refused { code: Some("input_already_member"), .. }),
+                "{refused:?}"
+            );
+            assert_eq!(members(&fm).await, ["a", "b", "c"], "c runs on");
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -11371,33 +11394,11 @@ async fn diff_inputs(
                 if attempt > 0 {
                     tokio::time::sleep(RETRY_INTERVAL).await;
                 }
-                let spawn_started_at = std::time::Instant::now();
-                retry_err = match flow_manager.add_input(flow_id, input_def.clone()).await {
-                    Ok(_info) => wait_for_first_bind_failure(
-                        flow_manager.event_sender(),
-                        flow_id,
-                        spawn_started_at,
-                    )
-                    .await
-                    .map(|e| e.message),
-                    Err(e) => Some(e.to_string()),
-                };
-                if retry_err.is_none() {
+                retry_err = retry_deferred_add(flow_manager, flow_id, input_def).await.err();
+                // Only a bind failure is the race the retry waits out: the
+                // engine refuses the next attempt as it refused this one.
+                if !matches!(retry_err, Some(RetryFailure::BindFailed(_))) {
                     break;
-                }
-                // Roll the failed attempt back before trying again, or the next
-                // add is refused as an existing member rather than retried. An
-                // add the engine refused left nothing to roll back.
-                if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await
-                    && !rollback
-                        .downcast_ref::<crate::engine::flow::InputMembershipError>()
-                        .is_some_and(|m| m.code == "input_not_member")
-                {
-                    tracing::warn!(
-                        "Failed to roll back input '{id}' on flow '{flow_id}' after attempt {} \
-                         failed: {rollback}",
-                        attempt + 1
-                    );
                 }
             }
             match retry_err {
@@ -11407,8 +11408,18 @@ async fn diff_inputs(
                          add-before-remove ordering, not the configuration"
                     );
                 }
-                Some(message) => {
-                    // Already rolled back inside the retry loop.
+                // Nothing was added, so nothing was dropped: the input is a
+                // member already (another command added it, or the engine
+                // refused an earlier attempt's rollback, which is logged),
+                // and `FlowManager::add_input` has raised its Warning.
+                Some(RetryFailure::Refused { code: Some("input_already_member"), message }) => {
+                    tracing::warn!(
+                        "Config diff: input '{id}' was not retried on flow '{flow_id}': {message}"
+                    );
+                }
+                Some(failure) => {
+                    // A bind failure was rolled back inside the retry loop; a
+                    // refusal added nothing.
                     // Same loudness as before the retry existed: the flow keeps
                     // running without this input while the config on disk lists
                     // it, so silence would leave the operator's own edit looking
@@ -11419,7 +11430,8 @@ async fn diff_inputs(
                         format!(
                             "Input '{id}' could not start and has been dropped from the running \
                              flow '{flow_id}', which the saved configuration still lists it in: \
-                             {message}"
+                             {}",
+                            failure.message()
                         ),
                         id,
                     );
@@ -11435,6 +11447,64 @@ async fn diff_inputs(
         forced_active,
         refused_adds,
     }
+}
+
+/// Why [`retry_deferred_add`] did not start an input.
+#[derive(Debug)]
+enum RetryFailure {
+    /// The engine refused the add, which added nothing: its
+    /// `InputMembershipError` code where it has one, and its message.
+    Refused { code: Option<&'static str>, message: String },
+    /// The input was added and failed to bind, and was taken back out.
+    BindFailed(String),
+}
+
+impl RetryFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Refused { message, .. } | Self::BindFailed(message) => message,
+        }
+    }
+}
+
+/// One attempt of [`diff_inputs`]' retry of an add deferred for a bind
+/// failure: add `input_def` to `flow_id` and wait out its bind.
+///
+/// Takes back only an input this attempt added that then failed to bind,
+/// so the next attempt is not refused as an existing member. An add the
+/// engine refused added nothing, and the member it may have met is not this
+/// attempt's: `input_already_member` is how it meets a concurrent
+/// `add_input` of the same input (WS commands run at once), which a rollback
+/// would take out, a Hitless leg's input included since
+/// `roll_back_added_input` takes one out (edge#247), the other command
+/// having saved it.
+async fn retry_deferred_add(
+    flow_manager: &Arc<FlowManager>,
+    flow_id: &str,
+    input_def: &InputDefinition,
+) -> Result<(), RetryFailure> {
+    let id = input_def.id.as_str();
+    let spawn_started_at = std::time::Instant::now();
+    if let Err(refused) = flow_manager.add_input(flow_id, input_def.clone()).await {
+        return Err(RetryFailure::Refused {
+            code: refused
+                .downcast_ref::<crate::engine::flow::InputMembershipError>()
+                .map(|m| m.code),
+            message: refused.to_string(),
+        });
+    }
+    let Some(failed) =
+        wait_for_first_bind_failure(flow_manager.event_sender(), flow_id, spawn_started_at).await
+    else {
+        return Ok(());
+    };
+    if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await {
+        tracing::warn!(
+            "Failed to roll back input '{id}' on flow '{flow_id}' after it failed to bind on a \
+             retry: {rollback}"
+        );
+    }
+    Err(RetryFailure::BindFailed(failed.message))
 }
 
 /// Apply edited input **definitions** to a running flow in place, and report
