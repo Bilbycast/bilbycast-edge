@@ -10141,6 +10141,44 @@ mod tests {
         }
     }
 
+    /// A DVB private Switch slot goes out with the descriptors its initial
+    /// leg's PMT has, and a Take is judged by the codec they name: a leg whose
+    /// PMT names E-AC-3 under a slot that goes out as DVB AC-3 is refused; one
+    /// naming AC-3, by its descriptor or as ATSC `0x81`, is taken, and so is
+    /// the Take back.
+    #[tokio::test]
+    async fn a_take_judges_a_private_slot_by_the_codec_its_descriptors_name() {
+        let code = TakeRefused::STREAM_TYPE_MISMATCH;
+        let plan = one_clock(one_program(vec![
+            switch_slot(&["a", "b"], 0x100, 0x200, 0x1B),
+            switch_slot(&["a", "b"], 0x101, 0x201, 0x06),
+        ]));
+        let a = codec_catalogue(&[(0x100, 0x1B, ""), (0x101, 0x06, "6a00")]);
+        let b = codec_catalogue(&[(0x100, 0x1B, ""), (0x101, 0x06, "7a00")]);
+        let catalogs = HashMap::from([("a".to_string(), a), ("b".to_string(), b.clone())]);
+        let mut rig = Rig::start_with(plan, None, catalogs).await;
+
+        let refused = rig.take_answered("b", None).await.expect_err("E-AC-3 under AC-3");
+        assert_eq!(refused.code, code);
+        let said = rig.raised(code);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            (&said[0]["out_pid"], &said[0]["slot_codec"], &said[0]["leg_codec"]),
+            (&0x201.into(), &"AC-3 (DVB)".into(), &"E-AC-3 (DVB)".into())
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(rig.plays(&["a"]), "nothing moved");
+
+        for (stream_type, descriptors) in [(0x06, "6a00"), (0x81, "")] {
+            seed_codecs(&b, &[(0x100, 0x1B, ""), (0x101, stream_type, descriptors)]);
+            assert_eq!(rig.take_answered("b", None).await, Ok(()), "AC-3 as 0x{stream_type:02X}");
+            until("the cut", || rig.plays(&["b"])).await;
+            assert_eq!(rig.take_answered("a", None).await, Ok(()), "back to the slot's own");
+            until("the cut back", || rig.plays(&["a"])).await;
+        }
+        assert!(rig.raised(code).is_empty());
+    }
+
     /// A Take whose caller has stopped waiting is not made: the caller
     /// reports it as not made.
     #[tokio::test]
