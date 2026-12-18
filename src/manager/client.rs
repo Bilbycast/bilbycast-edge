@@ -1376,6 +1376,12 @@ pub fn edge_capabilities() -> Vec<&'static str> {
         // sent such a program with no PCR, and a Take to it held the program
         // off air: the manager's warning of that is for them alone.
         "pid_bus_pcr_feed",
+        // `add_input`, and a roster edit bringing back a saved member that
+        // is not running, start an input the running assembly reads as a
+        // Hitless leg, and the slot takes it in place (edge#247). Older
+        // edges refused it `hitless_leg_change_requires_restart`: a manager
+        // refusing such an add ahead of the edge refuses it for them alone.
+        "hitless_leg_hot_add",
         // PES Switch redesign Phase 3: the elementary-stream bus is
         // node-wide (Phase 1) and accepts cross-flow assembly slot
         // references (Phase 2.1+); foreign-input Essence slots resolve
@@ -12287,6 +12293,15 @@ mod multiviewer_capability_gate {
     fn pcr_feeds_are_advertised() {
         let caps = super::edge_capabilities();
         assert!(caps.contains(&"pid_bus_pcr_feed"), "caps = {caps:?}");
+    }
+
+    /// A manager judging an `add_input` of a Hitless leg's input ahead of
+    /// the edge can refuse it for an edge that does not say this alone, on
+    /// every build.
+    #[test]
+    fn hitless_leg_hot_add_is_advertised() {
+        let caps = super::edge_capabilities();
+        assert!(caps.contains(&"hitless_leg_hot_add"), "caps = {caps:?}");
     }
 
     #[cfg(feature = "multiviewer")]

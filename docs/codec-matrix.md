@@ -188,6 +188,7 @@ tooltip.
 | `replay` | `replay` (default on) | Recording + clip playback |
 | `pid_bus_switch_clocks` | always (after 0.117.0) | The legs of a flow-assembly Switch slot may be on different clocks, as long as the whole program follows every Take. An older edge refuses such a plan (`pid_bus_master_clock_mismatch`) |
 | `pid_bus_pcr_feed` | always (after 0.118.0) | An assembled program carries the PCR its input sends on a PID of its own, which no slot reads, on its `PCR_PID`, and a Take or a plan swap to such an input waits for that PCR. An older edge sends such a program with no PCR, and a Take to it holds the program off air (`pid_bus_take_no_pcr`) |
+| `hitless_leg_hot_add` | always (after 0.119.0) | `add_input` of an input the running flow assembly reads as a Hitless slot's leg starts it, and the slot takes it in place, its leg list unchanged. An older edge refuses it (`hitless_leg_change_requires_restart`) |
 
 The `resource_budget.hw_encoder_chroma` block on the same payload
 carries the per-(codec, chroma, bit-depth) matrix with one boolean per
