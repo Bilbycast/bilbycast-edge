@@ -4313,13 +4313,20 @@ async fn execute_command(
             // same borrow.
             let mut refused_adds: Vec<RefusedAdd> = Vec::new();
 
-            // Added or changed flows, those that run in the order a boot
-            // starts them (a flow owning an input another flow's assembly
-            // reads ahead of that flow), the disabled after them.
+            // Added or changed flows: the disabled first, then those that run
+            // in the order a boot starts them (a flow owning an input another
+            // flow's assembly reads ahead of that flow). A disabled flow is
+            // only ever stopped here, and validation holds inputs and outputs
+            // unique among the enabled flows alone, so a push that turns one
+            // flow off and another on over the same input or output stops the
+            // first before the second binds it. Stopped after, the first held
+            // the port the second's start needed, and its stop then took the
+            // second's input publisher out of the registry.
             let in_start_order: Vec<&FlowConfig> = new_config
-                .flows_in_start_order()
-                .into_iter()
-                .chain(new_config.flows.iter().filter(|f| !f.enabled))
+                .flows
+                .iter()
+                .filter(|f| !f.enabled)
+                .chain(new_config.flows_in_start_order())
                 .collect();
             for new_flow in in_start_order {
                 let id = new_flow.id.as_str();
@@ -9580,6 +9587,96 @@ mod update_config_start_order_tests {
                 let readers: Vec<String> = (0..8).map(|i| format!("reader-{i}")).collect();
                 assert_eq!(started[0], "host", "{started:?}");
                 assert_eq!(started[1..], readers, "the rest in their order");
+            }
+        };
+        // Stopped whether they pass or not: a running input's thread would
+        // hold the test runtime's shutdown for ever.
+        let outcome = tokio::spawn(checks).await;
+        fm.stop_all().await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
+    }
+
+    /// A push that turns flow `a` off and flow `b` on, both wired to UDP
+    /// input `x` (validation holds an input to one *enabled* flow, so the
+    /// two may share it), stops `a` before it starts `b`: `b`'s input binds
+    /// the port `a` let go and stays registered as the node's publisher of
+    /// `x`. Started first, `b` met `a` still bound there (`port_conflict`,
+    /// and its input ended for good), and `a`'s stop then took `b`'s
+    /// publisher of `x` out of the registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_config_stops_a_flow_it_disables_before_it_starts_one_on_its_input() {
+        let (event_sender, mut events) = crate::manager::events::event_channel();
+        let fm = Arc::new(FlowManager::new(
+            Arc::new(StatsCollector::new()),
+            false,
+            event_sender.clone(),
+            Arc::new(SystemResourceState::new()),
+            None,
+            None,
+            #[cfg(all(feature = "display", target_os = "linux"))]
+            crate::display::claim_registry::DisplayClaimRegistry::new(),
+            #[cfg(feature = "webrtc")]
+            None,
+        ));
+        let tm = Arc::new(TunnelManager::new(event_sender));
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let push_with = |a_on: bool| {
+            let mut push = serde_json::to_value(AppConfig::default()).expect("serialise");
+            push["inputs"] = serde_json::json!([
+                { "id": "x", "name": "x", "type": "udp", "bind_addr": "127.0.0.1:29974" }
+            ]);
+            push["flows"] = serde_json::json!([
+                { "id": "a", "name": "a", "enabled": a_on, "input_ids": ["x"], "output_ids": [] },
+                { "id": "b", "name": "b", "enabled": !a_on, "input_ids": ["x"], "output_ids": [] }
+            ]);
+            serde_json::json!({ "config": push })
+        };
+        let checks = {
+            let fm = fm.clone();
+            async move {
+                for a_on in [true, false] {
+                    execute_command(
+                        "update_config",
+                        &push_with(a_on),
+                        &fm,
+                        &tm,
+                        &cfg,
+                        &dir.path().join("config.json"),
+                        &dir.path().join("secrets.json"),
+                        &WebrtcRegistry::default(),
+                    )
+                    .await
+                    .expect("the push");
+                    assert_eq!(fm.is_running("a"), a_on);
+                    assert_eq!(fm.is_running("b"), !a_on);
+                }
+                assert!(
+                    fm.psi_catalog_for_input("x").is_some(),
+                    "b's input is still the node's publisher of x"
+                );
+                // `b`'s input reports its bind, or its port conflict.
+                let mut bind_of_b = || {
+                    let mut seen = Vec::new();
+                    while let Ok(e) = events.try_recv() {
+                        if e.flow_id.as_deref() == Some("b")
+                            && (e.category == crate::manager::events::category::PORT_CONFLICT
+                                || e.message.starts_with("UDP input listening"))
+                        {
+                            seen.push(e.category);
+                        }
+                    }
+                    seen
+                };
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut seen = Vec::new();
+                while seen.is_empty() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    seen = bind_of_b();
+                }
+                assert_eq!(seen, [crate::manager::events::category::UDP], "b's input binds x");
             }
         };
         // Stopped whether they pass or not: a running input's thread would
