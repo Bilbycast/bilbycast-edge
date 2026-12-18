@@ -369,6 +369,22 @@ fn publish_on_air(
     }
 }
 
+/// The text of the `pid_bus_slot_stalled` event for `s`. What brings the
+/// slot back is its source sending again, which for an input of another flow
+/// takes that flow running it: a stopped one's start, not a restart of one
+/// that runs, whose input is up and whose source is silent for its own
+/// reasons (a caller that never connected, a PID that matches nothing, a
+/// Switch leg gone dead).
+fn slot_stalled_text(flow_id: &str, s: &crate::stats::models::StalledSlotStats) -> String {
+    format!(
+        "Flow '{flow_id}': assembly slot stalled — no ES data from input '{}' source_pid \
+         0x{:04X} for {} s (program {} out_pid 0x{:04X}). Outputs carry PSI-only for this \
+         slot until the source resumes (if the input is another flow's and that flow has \
+         stopped, once it starts again)",
+        s.input_id, s.source_pid, s.seconds_since_data, s.program_number, s.out_pid,
+    )
+}
+
 /// 1 Hz stall scan. Advances `last_data` for slots whose forward counter
 /// moved since the previous scan, latches newly-stalled slots, and
 /// builds the [`AssemblyHealth`] wire snapshot. Returns the snapshot
@@ -731,6 +747,17 @@ pub enum PlanCommand {
     /// The flow's clocks, [`AssemblyPlan::clocks`], after an input joined it:
     /// the running plan may have a Switch leg on that input.
     InputClocks(HashMap<String, ClockIdentity>),
+    /// The PSI catalogue of `input_id`, an input of another flow the running
+    /// plan reads, whose flow has started it since the plan came — after
+    /// the assembled flow's start, or again: what the plan was handed then
+    /// is no catalogue, or the run before's, which nothing writes to any
+    /// more. Read from the next PSI tick on, as one a plan swap hands over
+    /// is: where the input has its PCR ([`pcr_carriage`]), its ES
+    /// descriptors, its stream types.
+    Catalog {
+        input_id: String,
+        catalog: Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>,
+    },
     /// Tests: hold the assembler, as a host too starved to run it would,
     /// until `release` is sent or dropped.
     #[cfg(test)]
@@ -2057,6 +2084,9 @@ async fn run_assembler(
                         }
                     }
                     PlanCommand::InputClocks(clocks) => plan.clocks = clocks,
+                    PlanCommand::Catalog { input_id, catalog } => {
+                        catalogs.insert(input_id, catalog);
+                    }
                     #[cfg(test)]
                     PlanCommand::Stall { release } => {
                         let _ = release.await;
@@ -2081,12 +2111,18 @@ async fn run_assembler(
                         flat[slot_idx] = None;
                         continue;
                     }
-                    // Upstream publisher dropped — the input task that
-                    // owns this `(input_id, source_pid)` channel exited.
-                    // Most commonly the owning flow was stopped while
-                    // sibling flows still reference its inputs via
-                    // assembly slots (the "input-host flow" pattern). The
-                    // operator needs to see why output went silent.
+                    // The slot's bus channel closed under its fan-in. Not
+                    // an input's: the bus keeps those for the life of the
+                    // node, so an input that stops — its flow stopped, an
+                    // input-host flow's included — stalls its slots
+                    // (`pid_bus_slot_stalled`) and they resume when it runs
+                    // again. What can close is a Hitless slot's merger
+                    // output, released once its merger has gone for good,
+                    // which a restart of this flow alone starts again. The
+                    // fan-in is not replaced here; a plan swap that keeps
+                    // the slot subscribes it again, which for a released
+                    // merger output is closed once more. The operator needs
+                    // to see why output went silent.
                     if let Some(es_) = &event_sender {
                         es_.emit_flow_with_details(
                             crate::manager::events::EventSeverity::Warning,
@@ -2094,7 +2130,7 @@ async fn run_assembler(
                             format!(
                                 "Flow '{flow_id}': assembly slot source disappeared — \
                                  input '{}' source_pid 0x{:04X} (program {} out_pid 0x{:04X}). \
-                                 Most likely the owning flow stopped; restart it to recover.",
+                                 Restart this flow to recover the slot.",
                                 slot.source.0,
                                 slot.source.1,
                                 slot_program_number,
@@ -3100,17 +3136,7 @@ async fn run_assembler(
                         es_.emit_flow_with_details(
                             crate::manager::events::EventSeverity::Warning,
                             crate::manager::events::category::FLOW,
-                            format!(
-                                "Flow '{flow_id}': assembly slot stalled — no ES data from \
-                                 input '{}' source_pid 0x{:04X} for {} s (program {} \
-                                 out_pid 0x{:04X}). Outputs carry PSI-only for this slot \
-                                 until the source resumes",
-                                s.input_id,
-                                s.source_pid,
-                                s.seconds_since_data,
-                                s.program_number,
-                                s.out_pid,
-                            ),
+                            slot_stalled_text(&flow_id, s),
                             &flow_id,
                             serde_json::json!({
                                 "error_code": "pid_bus_slot_stalled",
@@ -6547,6 +6573,36 @@ mod tests {
         assert!(newly2.is_empty(), "stall events are latched per slot");
     }
 
+    /// A stall's text gives the start of an input's flow as the remedy only
+    /// for a flow that has stopped: a running host's input is up, its
+    /// source silent for reasons of its own, and restarting the host brings
+    /// none of it back.
+    #[test]
+    fn a_stall_names_a_hosts_start_only_where_the_host_has_stopped() {
+        let stalled = crate::stats::models::StalledSlotStats {
+            program_number: 1,
+            out_pid: 0x200,
+            input_id: "in-a".into(),
+            source_pid: 0x100,
+            seconds_since_data: 11,
+        };
+        let text = slot_stalled_text("f1", &stalled);
+        assert!(
+            text.starts_with(
+                "Flow 'f1': assembly slot stalled — no ES data from input 'in-a' source_pid \
+                 0x0100 for 11 s (program 1 out_pid 0x0200). "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "until the source resumes (if the input is another flow's and that flow has \
+                 stopped, once it starts again)"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn stall_scan_measures_from_last_data_not_start() {
         let plan = make_plan();
@@ -7339,9 +7395,14 @@ mod tests {
         }
 
         fn raised(&mut self, code: &str) -> Vec<serde_json::Value> {
+            self.said(code).into_iter().map(|(details, _)| details).collect()
+        }
+
+        /// [`Self::raised`], with each event's text.
+        fn said(&mut self, code: &str) -> Vec<(serde_json::Value, String)> {
             std::iter::from_fn(|| self.events.try_recv().ok())
-                .filter_map(|e| e.details)
-                .filter(|d| d["error_code"] == code)
+                .filter_map(|e| Some((e.details?, e.message)))
+                .filter(|(d, _)| d["error_code"] == code)
                 .collect()
         }
     }
@@ -9951,14 +10012,15 @@ mod tests {
         drop(sender);
         let mut closed = Vec::new();
         for _ in 0..100 {
-            closed = rig.raised("pid_bus_slot_source_closed");
+            closed = rig.said("pid_bus_slot_source_closed");
             if !closed.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let (details, text): (Vec<_>, Vec<_>) = closed.into_iter().unzip();
         assert_eq!(
-            closed,
+            details,
             [serde_json::json!({
                 "error_code": "pid_bus_slot_source_closed",
                 "program_number": 9,
@@ -9967,6 +10029,9 @@ mod tests {
                 "source_pid": 0x100,
             })]
         );
+        // What brings the slot back: not a restart of the input's flow, which
+        // a closed channel is not of.
+        assert!(text[0].ends_with("Restart this flow to recover the slot."), "{text:?}");
         // The next swap reads it again.
         plan.programs.reverse();
         rig.replace(plan).await;

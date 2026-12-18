@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
@@ -114,6 +114,8 @@ pub struct FlowManager {
     /// that mirrors the operator-facing "this input is offline"
     /// state, not a panic.
     input_publishers: DashMap<String, Arc<NodeInputPublisher>>,
+    /// The last [`NodeInputPublisher::generation`] handed out, node-wide.
+    publisher_generation: AtomicU64,
     /// Refcounted per-input `TsEsDemuxer` registry (PES Switch
     /// Phase 2.1). When a flow's assembly references `input_id`, it
     /// calls [`Self::acquire_demuxer`] which returns a
@@ -146,6 +148,10 @@ pub struct NodeInputPublisher {
     /// and read the same snapshot. Non-TS inputs spawn no observer
     /// (gated on `InputConfig::is_ts_carrier`); the store stays empty.
     pub psi_catalog: Arc<PsiCatalogStore>,
+    /// Which registration this is: every [`FlowManager::register_input_publisher`]
+    /// takes a new one, larger than any before it on the node. A demuxer
+    /// records the one it subscribed to ([`DemuxerSlot::generation`]).
+    pub generation: u64,
 }
 
 /// One node-wide refcounted `TsEsDemuxer` task. The owning
@@ -173,6 +179,9 @@ pub struct DemuxerSlot {
     /// Input ID this demuxer is fed by. Persisted on the slot for
     /// the cleanup path on `release_demuxer`.
     input_id: String,
+    /// The [`NodeInputPublisher::generation`] of the publisher the task
+    /// subscribed to: the only one it ever reads.
+    generation: u64,
 }
 
 /// RAII handle returned by [`FlowManager::acquire_demuxer`]. Dropping
@@ -186,8 +195,9 @@ pub struct DemuxerHandle {
 
 impl DemuxerHandle {
     /// A token cancelled once this demuxer has stopped: its last holder let
-    /// it go, or its input's publisher went away (an owning flow that
-    /// stopped or restarted), which ends the task for good.
+    /// it go, its input's publisher went away (an owning flow that stopped
+    /// or restarted), which ends the task for good, or another publisher of
+    /// its input registered ([`FlowManager::register_input_publisher`]).
     pub fn stopped(&self) -> CancellationToken {
         self.slot.cancel.clone()
     }
@@ -274,6 +284,7 @@ impl FlowManager {
             webrtc_sessions,
             node_es_bus: Arc::new(NodeEsBus::new()),
             input_publishers: DashMap::new(),
+            publisher_generation: AtomicU64::new(0),
             demuxers: DashMap::new(),
             leg_holds: Default::default(),
         }
@@ -324,6 +335,14 @@ impl FlowManager {
     /// Idempotent on the publisher slot: re-registering an `input_id`
     /// replaces the previous broadcast `Sender` so cross-flow
     /// consumers attaching afterwards see the new owner's bytes.
+    ///
+    /// The input's demuxer, if one runs on an earlier publisher, is ended
+    /// here ([`DemuxerHandle::stopped`]): it reads that publisher alone and
+    /// can never follow, and its own task may not see the old channel close
+    /// for a while yet — not until the last of the old run's senders goes,
+    /// which a slow input task can hold past its flow's stop. Left running
+    /// until then, it would be taken for live by the next consumer of the
+    /// input and by every holder judging whether to take it again.
     #[allow(dead_code)]
     pub fn register_input_publisher(
         &self,
@@ -331,24 +350,82 @@ impl FlowManager {
         sender: broadcast::Sender<RtpPacket>,
     ) -> Arc<PsiCatalogStore> {
         // `entry` keeps it atomic against concurrent register calls for
-        // the same input id (e.g. a flow stop+restart racing).
-        let entry = self
-            .input_publishers
-            .entry(input_id.to_string())
-            .and_modify(|existing| {
-                let psi = Arc::clone(&existing.psi_catalog);
-                *existing = Arc::new(NodeInputPublisher {
-                    sender: sender.clone(),
-                    psi_catalog: psi,
-                });
-            })
-            .or_insert_with(|| {
-                Arc::new(NodeInputPublisher {
-                    sender: sender.clone(),
-                    psi_catalog: Arc::new(PsiCatalogStore::new()),
+        // the same input id (e.g. a flow stop+restart racing), and the
+        // generation taken under it orders them.
+        let (psi_catalog, generation) = {
+            let entry = self
+                .input_publishers
+                .entry(input_id.to_string())
+                .and_modify(|existing| {
+                    let psi = Arc::clone(&existing.psi_catalog);
+                    *existing = Arc::new(NodeInputPublisher {
+                        sender: sender.clone(),
+                        psi_catalog: psi,
+                        generation: self.publisher_generation.fetch_add(1, Ordering::AcqRel) + 1,
+                    });
                 })
-            });
-        Arc::clone(&entry.value().psi_catalog)
+                .or_insert_with(|| {
+                    Arc::new(NodeInputPublisher {
+                        sender: sender.clone(),
+                        psi_catalog: Arc::new(PsiCatalogStore::new()),
+                        generation: self.publisher_generation.fetch_add(1, Ordering::AcqRel) + 1,
+                    })
+                });
+            (Arc::clone(&entry.value().psi_catalog), entry.value().generation)
+        };
+        // Taken once the publisher entry is let go: `acquire_demuxer` holds
+        // a demuxer entry while it reads the publishers, so holding both
+        // here the other way round could deadlock. A demuxer built from
+        // this publisher meanwhile has its generation, and is left alone.
+        let stale = self
+            .demuxers
+            .get(input_id)
+            .map(|slot| Arc::clone(slot.value()))
+            .filter(|slot| slot.generation < generation);
+        if let Some(slot) = stale {
+            slot.cancel.cancel();
+        }
+        psi_catalog
+    }
+
+    /// An input's publisher has come up — its flow started it, started it
+    /// again, or swapped it in — and the owner's own demuxer of it, if the
+    /// owner runs one, is attached: every running assembled flow whose plan
+    /// reads the input and holds no live demuxer of it takes one
+    /// ([`FlowRuntime::take_foreign_demuxers`]). Without this an assembled
+    /// flow started before its input-host flow, or one whose host restarted
+    /// (which ends the demuxer it held: [`Self::register_input_publisher`]),
+    /// kept its slots on the input dark until its next plan swap.
+    ///
+    /// On a task of its own, off the input's start, which takes no lock and
+    /// may run inside one. A flow starting at the same time, not yet among
+    /// the running flows, takes what it missed once it is
+    /// ([`Self::create_flow`]).
+    ///
+    /// `owner`, the flow that started the input, is passed over: what its
+    /// plan reads of its own inputs it reads through its own demuxer. Asked,
+    /// it could not yet tell the input for its own, since a hot add records
+    /// it among the flow's inputs only once it has started, and would take a
+    /// second hold of its demuxer as another flow's.
+    pub fn input_publisher_started(self: &Arc<Self>, input_id: &str, owner: &str) {
+        let manager = Arc::downgrade(self);
+        let input_id = input_id.to_string();
+        let owner = owner.to_string();
+        tokio::spawn(async move {
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            let running: Vec<Arc<FlowRuntime>> = manager
+                .flows
+                .iter()
+                .filter(|flow| *flow.key() != owner)
+                .map(|flow| Arc::clone(flow.value()))
+                .collect();
+            drop(manager);
+            for flow in running {
+                flow.take_foreign_demuxers(Some(&input_id)).await;
+            }
+        });
     }
 
     /// Unregister an input's publisher when the owning flow stops.
@@ -409,7 +486,9 @@ impl FlowManager {
         // *replaces* that sender when an input restarts — an already
         // attached demuxer can never follow. The task therefore cancels
         // its own token on every exit path (see the demuxer consumer in
-        // `flow.rs`), and a cancelled slot is treated as absent here so
+        // `flow.rs`), `register_input_publisher` cancels it as soon as a
+        // newer publisher replaces its own, and a cancelled slot is
+        // treated as absent here so
         // the entry is rebuilt against the live publisher. Without this,
         // a slot whose task has exited stays mapped forever and every
         // later consumer of that input adopts the corpse and goes silent.
@@ -450,7 +529,10 @@ impl FlowManager {
     where
         F: FnOnce(broadcast::Receiver<RtpPacket>, CancellationToken) -> Option<JoinHandle<()>>,
     {
-        let rx = self.subscribe_input(input_id)?;
+        let (rx, generation) = self
+            .input_publishers
+            .get(input_id)
+            .map(|e| (e.value().sender.subscribe(), e.value().generation))?;
         let cancel = CancellationToken::new();
         let join = spawn_fn(rx, cancel.clone())?;
         Some(Arc::new(DemuxerSlot {
@@ -458,6 +540,7 @@ impl FlowManager {
             cancel,
             refcount: AtomicUsize::new(0),
             input_id: input_id.to_string(),
+            generation,
         }))
     }
 
@@ -658,6 +741,12 @@ impl FlowManager {
             Ok(runtime) => {
                 let runtime = Arc::new(runtime);
                 self.flows.insert(flow_id.clone(), runtime.clone());
+                // An input of another flow its plan reads may have started
+                // while this one started, too early to be held at its start
+                // and too late for its publisher's coming up to find this
+                // flow among the running ones
+                // ([`Self::input_publisher_started`]).
+                runtime.take_foreign_demuxers(None).await;
                 self.event_sender.emit_flow(
                     EventSeverity::Info,
                     category::FLOW,
@@ -1818,6 +1907,48 @@ mod tests {
             fm.demuxers.contains_key("in-a"),
             "dropping a stale handle must not remove the live successor"
         );
+    }
+
+    /// A demuxer whose input's publisher a restart replaced is ended at the
+    /// new publisher's registration, though the old channel has not closed:
+    /// the next consumer gets a demuxer of the new publisher, and a holder of
+    /// the old one is told. A demuxer of the new publisher is left alone by a
+    /// registration that comes after it. Before, the old one ran on until the
+    /// last sender of the old run went — past its flow's stop when an input
+    /// task was slow to end — and was adopted meanwhile, silent for good.
+    #[tokio::test]
+    async fn a_new_publisher_ends_the_demuxer_of_the_one_before() {
+        let fm = make_fm();
+        let (tx, _rx) = broadcast::channel::<RtpPacket>(8);
+        let old_sender = tx.clone();
+        fm.register_input_publisher("in-a", tx);
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let spawn_fn = |spawned: Arc<AtomicUsize>| {
+            move |_rx: broadcast::Receiver<RtpPacket>, cancel: CancellationToken| -> Option<JoinHandle<()>> {
+                spawned.fetch_add(1, Ordering::Relaxed);
+                Some(tokio::spawn(async move { cancel.cancelled().await }))
+            }
+        };
+        let held = fm.acquire_demuxer("in-a", spawn_fn(spawned.clone())).expect("first acquire");
+
+        // The input restarts; a sender of its old run is still alive.
+        let (tx2, _rx2) = broadcast::channel::<RtpPacket>(8);
+        fm.register_input_publisher("in-a", tx2);
+        assert!(held.stopped().is_cancelled(), "its holder is told it has ended");
+        let fresh = fm.acquire_demuxer("in-a", spawn_fn(spawned.clone())).expect("acquire");
+        assert_eq!(spawned.load(Ordering::Relaxed), 2, "a demuxer of the new publisher");
+        assert!(!Arc::ptr_eq(&fresh.slot, &held.slot));
+        assert!(!fresh.stopped().is_cancelled(), "not ended by the registration before it");
+        drop(old_sender);
+
+        // Registered again, even with nothing stopped between, it is ended
+        // in its turn.
+        let (tx3, _rx3) = broadcast::channel::<RtpPacket>(8);
+        fm.register_input_publisher("in-a", tx3);
+        assert!(fresh.stopped().is_cancelled());
+        let newest = fm.acquire_demuxer("in-a", spawn_fn(spawned.clone())).expect("acquire");
+        assert!(!newest.stopped().is_cancelled());
+        assert_eq!(spawned.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -2992,6 +3123,9 @@ mod tests {
     /// takes the plan off the input, and at its stop (edge#232: a swap held
     /// none, and its slots on the input stayed dark). A Hitless slot's hosted
     /// legs are held alike: the slot's own source is its merger's bus key.
+    /// What a swap puts on air is what the flow takes when an input's flow
+    /// starts it: an input it swapped onto whose flow was not running, and
+    /// no longer one it swapped off.
     #[tokio::test]
     async fn a_plan_on_a_hosted_input_holds_its_demuxer() {
         use std::time::Duration;
@@ -3022,6 +3156,7 @@ mod tests {
                 udp("b", port + 1),
                 udp("h", host_port),
                 udp("h2", host_port + 1),
+                udp("h3", host_port + 2),
             ],
             flows: vec![
                 serde_json::from_value(serde_json::json!({
@@ -3033,10 +3168,16 @@ mod tests {
                     "id": "host", "name": "host", "input_ids": ["h"], "output_ids": []
                 }))
                 .expect("host fixture"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "host3", "name": "host3", "input_ids": ["h3"], "output_ids": []
+                }))
+                .expect("host fixture"),
             ],
             ..Default::default()
         };
-        fm.create_flow(cfg.resolve_flow(&cfg.flows[1]).expect("resolve")).await.expect("host");
+        let host = cfg.resolve_flow(&cfg.flows[1]).expect("resolve");
+        let host3 = cfg.resolve_flow(&cfg.flows[2]).expect("resolve");
+        fm.create_flow(host.clone()).await.expect("host");
         let runtime = fm.create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve")).await;
         let checks = tokio::spawn({
             let fm = fm.clone();
@@ -3074,35 +3215,53 @@ mod tests {
                 // A swap that keeps reading it keeps the one it holds.
                 runtime.replace_assembly(on("h"), None).await.expect("a no-op swap");
                 assert_eq!(holders("h"), Some(1));
+
+                // A swap onto an input no plan before read, whose flow is not
+                // running, holds none, and takes its demuxer when that flow
+                // starts it: its slots go on air with no other swap.
+                runtime.replace_assembly(on("h3"), None).await.expect("swap onto h3");
+                assert_eq!(holders("h"), None, "let go once no plan reads it");
+                assert_eq!(holders("h3"), None, "h3's flow not running, none to hold");
+                fm.create_flow(host3).await.expect("h3's flow starts");
+                let mut out = runtime.broadcast_tx.subscribe();
+                let mut stamp = 900_000_000;
+                assert!(hosted_plays(&mut out, host_port + 2, 257, &mut stamp).await, "h3's ES");
+                assert_eq!(holders("h3"), Some(1), "held once h3's flow started it");
+
+                // An input swapped off is not taken when its flow starts it
+                // again: here as its coming up would take it, which runs too.
+                fm.destroy_flow("host").await.expect("the host stops");
+                fm.create_flow(host).await.expect("the host starts again");
+                runtime.take_foreign_demuxers(None).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(holders("h"), None, "no plan reads it");
+                assert_eq!(holders("h3"), Some(1));
             }
         });
         let outcome = checks.await;
         let _ = fm.destroy_flow("f1").await;
-        let released = fm.demuxers.contains_key("h");
+        let held = ["h", "h3"].iter().any(|id| fm.demuxers.contains_key(*id));
         let _ = fm.destroy_flow("host").await;
+        let _ = fm.destroy_flow("host3").await;
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed.into_panic());
         }
-        assert!(!released, "the stop lets it go");
+        assert!(!held, "the stop lets them go");
     }
 
-    /// The demuxer an assembled flow holds for an input-host flow's input ends
-    /// when the host restarts: its input's publisher is a new one. A swap that
-    /// still reads the input takes the input's demuxer again, and its slots
-    /// come back. Up to 0.118.0 it went on holding the one that had ended, and
-    /// the slots stayed dark until a swap off the input and back, or a restart.
-    #[tokio::test]
-    async fn a_swap_takes_again_a_demuxer_a_host_restart_ended() {
-        use std::time::Duration;
-        let fm = make_fm();
-        let (port, host_port) = (42150, 42152);
+    /// An assembled flow on an input-host flow's input, and the host: the
+    /// assembled flow `f1` (own inputs a and b on `port`, the host's h on
+    /// `host_port`), its plan `on_h(257)`, and the host flow.
+    fn on_a_hosted_input(
+        port: u16,
+        host_port: u16,
+    ) -> (crate::config::models::ResolvedFlow, crate::config::models::ResolvedFlow) {
         let udp = |id: &str, port: u16| {
             input(serde_json::json!({
                 "id": id, "name": id, "active": id != "b", "type": "udp",
                 "passthrough_clock": true, "bind_addr": format!("127.0.0.1:{port}")
             }))
         };
-        let on_h = |pid: u16| assembly_of("h", &[pid_source("h", 256), pid_source("h", pid)]);
         let cfg = crate::config::models::AppConfig {
             inputs: vec![udp("a", port), udp("b", port + 1), udp("h", host_port)],
             flows: vec![
@@ -3118,58 +3277,294 @@ mod tests {
             ],
             ..Default::default()
         };
-        let host = cfg.resolve_flow(&cfg.flows[1]).expect("resolve");
-        fm.create_flow(host.clone()).await.expect("host");
-        let runtime = fm.create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve")).await;
-        let checks = tokio::spawn({
-            let fm = fm.clone();
-            async move {
-                let runtime = runtime.expect("create_flow");
-                let mut out = runtime.broadcast_tx.subscribe();
-                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
-                // The host's ES, until one of PID `pid` goes out on 513.
-                let mut stamp = 900_000_000;
-                let mut plays = async |pid: u16| {
-                    let mut seen = Vec::new();
-                    for _ in 0..30 {
-                        stamp += 3_600;
-                        for (pid, pcr) in [(256, true), (256, false), (pid, false)] {
-                            let _ = sock.send_to(&es_packet(pid, stamp, pcr).payload, ("127.0.0.1", host_port));
-                        }
-                        seen.extend(es_out(&mut out, &[513], Duration::from_millis(50)).await);
-                        if seen.iter().any(|s| s.2.is_some()) {
-                            return true;
-                        }
-                    }
-                    false
-                };
-                assert!(plays(257).await, "the host's ES, through the demuxer held at the start");
+        let assembled = cfg.resolve_flow(&cfg.flows[0]).expect("resolve");
+        (assembled, cfg.resolve_flow(&cfg.flows[1]).expect("resolve"))
+    }
 
-                fm.destroy_flow("host").await.expect("the host stops");
-                fm.create_flow(host).await.expect("the host starts again");
-                let ended = || fm.demuxers.get("h").is_some_and(|slot| slot.cancel.is_cancelled());
-                for _ in 0..300 {
-                    if ended() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                assert!(ended(), "the held demuxer ended with the host's publisher");
+    /// A plan on the host's input h: its PCR on PID 256, its second slot
+    /// (out_pid 513) on PID `pid`.
+    fn on_h(pid: u16) -> crate::config::models::FlowAssembly {
+        assembly_of("h", &[pid_source("h", 256), pid_source("h", pid)])
+    }
 
-                runtime.replace_assembly(on_h(258), None).await.expect("a swap still on the host");
-                assert!(!ended(), "a live demuxer held for the swap's plan");
-                assert_eq!(fm.demuxers.get("h").map(|slot| slot.refcount.load(Ordering::Acquire)), Some(1));
-                assert!(plays(258).await, "the host's ES again");
+    /// Send the host's ES to `host_port` until a PES of PID `pid` goes out of
+    /// `out` on 513; whether one did within about 1.5 s.
+    async fn hosted_plays(
+        out: &mut broadcast::Receiver<RtpPacket>,
+        host_port: u16,
+        pid: u16,
+        stamp: &mut u64,
+    ) -> bool {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            *stamp += 3_600;
+            for (pid, pcr) in [(256, true), (256, false), (pid, false)] {
+                let _ = sock.send_to(&es_packet(pid, *stamp, pcr).payload, ("127.0.0.1", host_port));
             }
-        });
+            seen.extend(es_out(out, &[513], std::time::Duration::from_millis(50)).await);
+            if seen.iter().any(|s| s.2.is_some()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The holders of input `id`'s demuxer, and whether it is live.
+    fn demuxer_of(fm: &FlowManager, id: &str) -> Option<(usize, bool)> {
+        fm.demuxers
+            .get(id)
+            .map(|slot| (slot.refcount.load(Ordering::Acquire), !slot.cancel.is_cancelled()))
+    }
+
+    /// Stop `f1`, then the host, whether `checks` passed or not, and say
+    /// whether `f1`'s stop let go of the host's demuxer.
+    async fn then_stop_both(fm: &Arc<FlowManager>, checks: tokio::task::JoinHandle<()>) {
         let outcome = checks.await;
         let _ = fm.destroy_flow("f1").await;
-        let released = fm.demuxers.contains_key("h");
+        let released = !fm.demuxers.contains_key("h");
         let _ = fm.destroy_flow("host").await;
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed.into_panic());
         }
-        assert!(!released, "the stop lets it go");
+        assert!(released, "the stop lets it go");
+    }
+
+    /// An assembled flow started before the input-host flow whose input its
+    /// plan reads — a boot that starts the flows in `config.json` order, with
+    /// the host listed after it — takes the input's demuxer when the host
+    /// starts, and its slots on the input go on air with no plan swap. Up to
+    /// 0.119.0 they stayed dark until its next swap or its restart.
+    #[tokio::test]
+    async fn an_assembled_flow_started_before_its_host_plays_it_once_the_host_starts() {
+        let fm = make_fm();
+        let host_port = 42162;
+        let (assembled, host) = on_a_hosted_input(42160, host_port);
+        let runtime = fm.create_flow(assembled).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let mut out = runtime.broadcast_tx.subscribe();
+                let mut stamp = 900_000_000;
+                assert_eq!(demuxer_of(&fm, "h"), None, "no host, nothing to hold");
+                assert!(!hosted_plays(&mut out, host_port, 257, &mut stamp).await, "nothing yet");
+
+                fm.create_flow(host).await.expect("the host starts");
+                assert!(hosted_plays(&mut out, host_port, 257, &mut stamp).await, "the host's ES");
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "held once");
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
+    /// An assembled flow started before its input-host flow is handed the
+    /// host input's PSI catalogue when the host starts it, as a plan swap
+    /// would hand it over: a source whose PMT names a PCR PID of its own
+    /// goes out with its PCR on the program's PCR_PID (out_pid 512). Without
+    /// it the assembler, its plan handed no catalogue for the input, took the
+    /// PCR to be on the slot's own PID, which carries none, and the program
+    /// went out with no PCR.
+    #[tokio::test]
+    async fn an_assembled_flow_started_before_its_host_reads_the_hosts_pmt() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
+        use std::time::Duration;
+        let fm = make_fm();
+        let host_port = 42166;
+        let (assembled, host) = on_a_hosted_input(42164, host_port);
+        let runtime = fm.create_flow(assembled).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let mut out = runtime.broadcast_tx.subscribe();
+                fm.create_flow(host).await.expect("the host starts");
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                let pat = pat_section(&[(1, 0x1000)], 0);
+                let pmt = pmt_section(1, 0, 0x1FE, &[], &[(0x1B, 256, &[]), (0x1B, 257, &[])]);
+                let psi = packetize_sections(0, &[&pat], 0).into_iter().chain(packetize_sections(0x1000, &[&pmt], 0));
+                let psi: Vec<u8> = psi.flatten().collect();
+                let mut seen = Vec::new();
+                for i in 0..100u64 {
+                    let stamp = 900_000_000 + 3_600 * i;
+                    let mut datagram = psi.clone();
+                    for (pid, pcr) in [(0x1FE, true), (256, false), (257, false)] {
+                        datagram.extend_from_slice(&es_packet(pid, stamp, pcr).payload);
+                    }
+                    let _ = sock.send_to(&datagram, ("127.0.0.1", host_port));
+                    seen.extend(es_out(&mut out, &[512, 513], Duration::from_millis(40)).await);
+                    if seen.iter().filter(|s| s.0 == 512 && s.1.is_some()).count() >= 5 {
+                        break;
+                    }
+                }
+                assert!(seen.iter().any(|s| s.0 == 513 && s.2.is_some()), "the host's ES: {seen:?}");
+                let pcrs = seen.iter().filter(|s| s.0 == 512 && s.1.is_some()).count();
+                assert!(pcrs >= 5, "the host's PCR on the PCR_PID: {seen:?}");
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
+    /// The demuxer an assembled flow holds for an input-host flow's input ends
+    /// when the host restarts: its input's publisher is a new one. The
+    /// assembled flow takes the input's demuxer again as the host starts it,
+    /// and its slots come back with no plan swap; a swap that still reads the
+    /// input then keeps the one it holds. Up to 0.118.0 the slots stayed dark
+    /// until a swap off the input and back, or a restart; up to 0.119.0 until
+    /// a swap still on it.
+    #[tokio::test]
+    async fn a_host_restart_brings_the_slots_on_its_input_back_with_no_swap() {
+        let fm = make_fm();
+        let host_port = 42152;
+        let (assembled, host) = on_a_hosted_input(42150, host_port);
+        fm.create_flow(host.clone()).await.expect("host");
+        let runtime = fm.create_flow(assembled).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let mut out = runtime.broadcast_tx.subscribe();
+                let mut stamp = 900_000_000;
+                assert!(
+                    hosted_plays(&mut out, host_port, 257, &mut stamp).await,
+                    "the host's ES, through the demuxer held at the start"
+                );
+
+                fm.destroy_flow("host").await.expect("the host stops");
+                fm.create_flow(host.clone()).await.expect("the host starts again");
+                assert!(hosted_plays(&mut out, host_port, 257, &mut stamp).await, "the host's ES again");
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "held once");
+
+                // And again: a second restart is no different from the first.
+                fm.destroy_flow("host").await.expect("the host stops");
+                fm.create_flow(host).await.expect("the host starts again");
+                assert!(hosted_plays(&mut out, host_port, 257, &mut stamp).await, "and again");
+
+                runtime.replace_assembly(on_h(258), None).await.expect("a swap still on the host");
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "the one it holds");
+                assert!(hosted_plays(&mut out, host_port, 258, &mut stamp).await, "the swap's plan");
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
+    /// An input's coming up passes over the flow that started it: a hot add
+    /// of an input the flow's plan already names records it among the flow's
+    /// inputs only after it has started, so asked in between, the flow took
+    /// it for another flow's and held its demuxer a second time. Here the
+    /// input `h` is up as `f1`'s hot add has it then, not yet among `f1`'s.
+    #[tokio::test]
+    async fn an_input_coming_up_is_not_taken_by_its_own_flow_as_another_flows() {
+        use std::time::Duration;
+        let fm = make_fm();
+        let (assembled, _) = on_a_hosted_input(42180, 42182);
+        let runtime = fm.create_flow(assembled).await.expect("create_flow");
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                let (h, _) = broadcast::channel(16);
+                fm.register_input_publisher("h", h);
+                fm.input_publisher_started("h", "f1");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(demuxer_of(&fm, "h"), None, "f1 takes none of its own input");
+                // As it takes one of another flow's.
+                fm.input_publisher_started("h", "host");
+                for _ in 0..100 {
+                    if demuxer_of(&fm, "h").is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "held for another flow's");
+                drop(runtime);
+            }
+        });
+        then_stop_both(&fm, checks).await;
+    }
+
+    /// An input of another flow that comes up while an assembled flow starts,
+    /// after the start has held what was up and before the flow is among the
+    /// running flows, which its coming up asks, is taken as the flow joins
+    /// them. Here `f1` waits on the Essence slot of its own input `a` while
+    /// the host starts `h`; `a`'s PMT then lets it finish starting.
+    #[tokio::test]
+    async fn an_input_coming_up_while_an_assembled_flow_starts_is_taken_once_it_runs() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
+        use std::time::Duration;
+        let fm = make_fm();
+        let (port, host_port) = (42190, 42192);
+        let udp = |id: &str, port: u16| {
+            input(serde_json::json!({
+                "id": id, "name": id, "active": true, "type": "udp",
+                "passthrough_clock": true, "bind_addr": format!("127.0.0.1:{port}")
+            }))
+        };
+        let cfg = crate::config::models::AppConfig {
+            inputs: vec![udp("a", port), udp("h", host_port)],
+            flows: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "f1", "name": "f1", "input_ids": ["a"], "output_ids": [],
+                    "assembly": {
+                        "kind": "spts",
+                        "pcr_source": { "input_id": "h", "pid": 256 },
+                        "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                            { "source": pid_source("h", 256), "out_pid": 512, "stream_type": 27 },
+                            { "source": pid_source("h", 257), "out_pid": 513, "stream_type": 27 },
+                            { "source": { "type": "essence", "input_id": "a", "kind": "video" },
+                              "out_pid": 514, "stream_type": 27 }
+                        ]}]
+                    }
+                }))
+                .expect("flow fixture"),
+                serde_json::from_value(serde_json::json!({
+                    "id": "host", "name": "host", "input_ids": ["h"], "output_ids": []
+                }))
+                .expect("host fixture"),
+            ],
+            ..Default::default()
+        };
+        let assembled = cfg.resolve_flow(&cfg.flows[0]).expect("resolve");
+        let host = cfg.resolve_flow(&cfg.flows[1]).expect("resolve");
+        let start = tokio::spawn({
+            let fm = fm.clone();
+            async move { fm.create_flow(assembled).await }
+        });
+        let checks = tokio::spawn({
+            let fm = fm.clone();
+            async move {
+                // `a` up: the start has passed its hold of other flows' inputs,
+                // which takes nothing of `h`, and waits on the Essence slot.
+                for _ in 0..200 {
+                    if fm.input_publishers.contains_key("a") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(fm.input_publishers.contains_key("a"), "f1's inputs start");
+                assert!(!start.is_finished(), "still resolving the Essence slot");
+                fm.create_flow(host).await.expect("the host starts");
+                // Its coming up has asked the running flows, f1 not among them.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!fm.flows.contains_key("f1"), "f1 still starting");
+                assert_eq!(demuxer_of(&fm, "h"), None, "held by none yet");
+
+                let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+                let pat = pat_section(&[(1, 0x1000)], 0);
+                let pmt = pmt_section(1, 0, 256, &[], &[(0x1B, 256, &[])]);
+                let psi = packetize_sections(0, &[&pat], 0).into_iter().chain(packetize_sections(0x1000, &[&pmt], 0));
+                let psi: Vec<u8> = psi.flatten().collect();
+                for _ in 0..100 {
+                    if start.is_finished() {
+                        break;
+                    }
+                    let _ = sock.send_to(&psi, ("127.0.0.1", port));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let runtime = start.await.expect("join").expect("f1 starts");
+                assert_eq!(demuxer_of(&fm, "h"), Some((1, true)), "taken as f1 joins the running flows");
+                let mut out = runtime.broadcast_tx.subscribe();
+                let mut stamp = 900_000_000;
+                assert!(hosted_plays(&mut out, host_port, 257, &mut stamp).await, "the host's ES");
+            }
+        });
+        then_stop_both(&fm, checks).await;
     }
 
     /// What a Take put a program on it stays on when a swap moves the program
@@ -3918,7 +4313,7 @@ mod tests {
             .create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve"))
             .await
             .expect("create_flow");
-        runtime.foreign_demuxers.lock().await.insert(
+        runtime.foreign_demuxers.lock().await.held.insert(
             "slow".to_string(),
             crate::engine::flow::ForeignDemuxer {
                 release: CancellationToken::new(),

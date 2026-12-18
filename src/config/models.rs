@@ -511,6 +511,62 @@ impl AppConfig {
         })
     }
 
+    /// The enabled flows in the order a node starts them at boot: the order
+    /// of `flows`, except that a flow owning an input another enabled
+    /// flow's assembly reads starts ahead of that flow. An assembled flow
+    /// started first holds nothing of the input until its flow starts it
+    /// (then it takes it, with no plan swap), but its start reads the input
+    /// as it is: an `Essence` slot on it is resolved against its PSI
+    /// catalogue, which fails the start when the input is not running, and
+    /// where it is the `pcr_source`, the flow's PCR sampler subscribes to it
+    /// at the start alone, to the flow's own output when it is not running.
+    /// Where flows read each other's inputs in a cycle, one of the cycle
+    /// starts first, and the flows reading theirs after it.
+    pub fn flows_in_start_order(&self) -> Vec<&FlowConfig> {
+        let enabled: Vec<&FlowConfig> = self.flows.iter().filter(|f| f.enabled).collect();
+        let owner: std::collections::HashMap<&str, usize> = enabled
+            .iter()
+            .enumerate()
+            .flat_map(|(i, f)| f.input_ids.iter().map(move |id| (id.as_str(), i)))
+            .collect();
+        // For each flow, the other flows owning an input its assembly reads.
+        let needs: Vec<Vec<usize>> = enabled
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let ids = f.assembly.as_ref().map(FlowAssembly::input_ids).unwrap_or_default();
+                let mut needs: Vec<usize> =
+                    ids.iter().filter_map(|id| owner.get(id).copied()).filter(|&o| o != i).collect();
+                needs.sort_unstable();
+                needs.dedup();
+                needs
+            })
+            .collect();
+        let mut started = vec![false; enabled.len()];
+        let mut order = Vec::with_capacity(enabled.len());
+        while order.len() < enabled.len() {
+            // The first flow whose owners have all started. With none, the
+            // flows left wait on a cycle: from the first of them, follow an
+            // owner not started until one comes round again, which is in it.
+            let unmet = |i: usize| needs[i].iter().copied().find(|&o| !started[o]);
+            let next = match (0..enabled.len()).find(|&i| !started[i] && unmet(i).is_none()) {
+                Some(ready) => ready,
+                None => {
+                    let mut seen = vec![false; enabled.len()];
+                    let mut i = started.iter().position(|s| !s).expect("a flow is left");
+                    while !seen[i] {
+                        seen[i] = true;
+                        i = unmet(i).expect("a flow not ready waits on another");
+                    }
+                    i
+                }
+            };
+            started[next] = true;
+            order.push(enabled[next]);
+        }
+        order
+    }
+
     /// Find the flow (if any) that references the given input ID.
     pub fn flow_using_input(&self, input_id: &str) -> Option<&FlowConfig> {
         self.flows
@@ -1222,6 +1278,28 @@ pub struct FlowAssembly {
     pub programs: Vec<AssembledProgram>,
 }
 
+impl FlowAssembly {
+    /// Every input the assembly reads: each slot's source (a Hitless slot's
+    /// two legs, a Switch slot's every leg) and each PCR source, the
+    /// flow-level one included. An input read more than once is named more
+    /// than once.
+    pub fn input_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = Vec::new();
+        if let Some(pcr) = &self.pcr_source {
+            ids.push(pcr.input_id.as_str());
+        }
+        for prog in &self.programs {
+            if let Some(pcr) = &prog.pcr_source {
+                ids.push(pcr.input_id.as_str());
+            }
+            for stream in &prog.streams {
+                stream.source.push_input_ids(&mut ids);
+            }
+        }
+        ids
+    }
+}
+
 /// Egress TS shape selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1395,6 +1473,22 @@ pub enum SlotSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         splice_budget_ms: Option<u32>,
     },
+}
+
+impl SlotSource {
+    /// Push the input of each source this slot reads onto `out`.
+    fn push_input_ids<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            SlotSource::Pid { input_id, .. } | SlotSource::Essence { input_id, .. } => {
+                out.push(input_id.as_str())
+            }
+            SlotSource::Hitless { primary, backup, .. } => {
+                primary.push_input_ids(out);
+                backup.push_input_ids(out);
+            }
+            SlotSource::Switch { legs, .. } => out.extend(legs.iter().map(SwitchLeg::input_id)),
+        }
+    }
 }
 
 /// PES Switch Phase 4. Splice strategy for `SlotSource::Switch` slots
@@ -8127,6 +8221,62 @@ mod tests {
         // TS-carrying — analyzer must spawn for these.
         assert!(parse(r#"{"type":"udp","bind_addr":"127.0.0.1:5000"}"#).is_ts_carrier());
         assert!(parse(r#"{"type":"rtp","bind_addr":"127.0.0.1:5000"}"#).is_ts_carrier());
+    }
+
+    /// At boot a flow owning an input another flow's assembly reads, by a
+    /// slot or as its PCR source, starts ahead of that flow, a chain of them
+    /// in turn; the rest keep their order, and a disabled flow does not
+    /// start. Of two flows reading each other's inputs one starts first, and
+    /// a flow reading its input, listed ahead of both, after it.
+    #[test]
+    fn a_flow_starts_ahead_of_the_assemblies_reading_its_input() {
+        let flow = |id: &str, input: &str, reads: &[&str], pcr: Option<&str>| -> FlowConfig {
+            let streams: Vec<serde_json::Value> = reads
+                .iter()
+                .enumerate()
+                .map(|(i, input)| {
+                    serde_json::json!({
+                        "source": {"type": "pid", "input_id": input, "source_pid": 256},
+                        "out_pid": 256 + i,
+                        "stream_type": 0x1B,
+                    })
+                })
+                .collect();
+            let assembly = (!reads.is_empty()).then(|| {
+                serde_json::json!({
+                    "kind": "spts",
+                    "pcr_source": pcr.map(|input| serde_json::json!({"input_id": input, "pid": 256})),
+                    "programs": [{"program_number": 1, "pmt_pid": 4096, "streams": streams}],
+                })
+            });
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": id,
+                "input_ids": [input],
+                "output_ids": [],
+                "assembly": assembly,
+            }))
+            .expect("a flow")
+        };
+        let mut off = flow("off", "o", &[], None);
+        off.enabled = false;
+        let config = AppConfig {
+            flows: vec![
+                flow("plain", "p", &[], None),
+                flow("reader", "r", &["r", "h", "m"], None),
+                off,
+                flow("mid", "m", &["m"], Some("h2")),
+                flow("host", "h", &[], None),
+                flow("host2", "h2", &[], None),
+                flow("x", "x", &["x", "a"], None),
+                flow("a", "a", &["a", "b"], None),
+                flow("b", "b", &["b", "a"], None),
+            ],
+            ..AppConfig::default()
+        };
+        let order: Vec<&str> =
+            config.flows_in_start_order().iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(order, ["plain", "host", "host2", "mid", "reader", "a", "x", "b"]);
     }
 
     #[test]

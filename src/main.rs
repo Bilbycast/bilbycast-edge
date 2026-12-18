@@ -1025,36 +1025,35 @@ async fn real_main() -> anyhow::Result<()> {
         api_listen: api_listen.clone(),
     };
 
-    // Start all enabled flows from config
-    for flow in &app_config.flows {
-        if flow.enabled {
-            let resolved = match app_config.resolve_flow(flow) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::error!("Failed to resolve flow '{}': {}", flow.id, e);
-                    continue;
-                }
-            };
-            match flow_manager.create_flow(resolved).await {
-                Ok(_runtime) => {
-                    tracing::info!("Auto-started flow '{}'", flow.id);
-                    // Register WHIP input channel with session registry if this is a WebRTC flow
-                    #[cfg(feature = "webrtc")]
-                    if let Some((tx, bearer_token)) = &_runtime.whip_session_tx
-                        && let Some(ref registry) = state.webrtc_sessions {
-                            registry.register_whip_input(&flow.id, tx.clone(), bearer_token.clone());
-                            tracing::info!("Registered WHIP input for flow '{}'", flow.id);
-                        }
-                    // Register WHEP output channel with session registry
-                    #[cfg(feature = "webrtc")]
-                    if let Some((tx, bearer_token)) = &_runtime.whep_session_tx
-                        && let Some(ref registry) = state.webrtc_sessions {
-                            registry.register_whep_output(&flow.id, tx.clone(), bearer_token.clone());
-                            tracing::info!("Registered WHEP output for flow '{}'", flow.id);
-                        }
-                }
-                Err(e) => tracing::error!("Failed to auto-start flow '{}': {e}", flow.id),
+    // Start all enabled flows from config, each flow owning an input another
+    // flow's assembly reads ahead of that flow.
+    for flow in app_config.flows_in_start_order() {
+        let resolved = match app_config.resolve_flow(flow) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("Failed to resolve flow '{}': {}", flow.id, e);
+                continue;
             }
+        };
+        match flow_manager.create_flow(resolved).await {
+            Ok(_runtime) => {
+                tracing::info!("Auto-started flow '{}'", flow.id);
+                // Register WHIP input channel with session registry if this is a WebRTC flow
+                #[cfg(feature = "webrtc")]
+                if let Some((tx, bearer_token)) = &_runtime.whip_session_tx
+                    && let Some(ref registry) = state.webrtc_sessions {
+                        registry.register_whip_input(&flow.id, tx.clone(), bearer_token.clone());
+                        tracing::info!("Registered WHIP input for flow '{}'", flow.id);
+                    }
+                // Register WHEP output channel with session registry
+                #[cfg(feature = "webrtc")]
+                if let Some((tx, bearer_token)) = &_runtime.whep_session_tx
+                    && let Some(ref registry) = state.webrtc_sessions {
+                        registry.register_whep_output(&flow.id, tx.clone(), bearer_token.clone());
+                        tracing::info!("Registered WHEP output for flow '{}'", flow.id);
+                    }
+            }
+            Err(e) => tracing::error!("Failed to auto-start flow '{}': {e}", flow.id),
         }
     }
 
