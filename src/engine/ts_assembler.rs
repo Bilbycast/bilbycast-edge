@@ -724,10 +724,13 @@ pub enum PlanCommand {
     SwitchActiveInput {
         new_input_id: String,
         /// The PSI catalogue of `new_input_id` as its flow holds it now, which
-        /// the Take is judged by ([`take_codec_mismatches`]). The assembler's
-        /// own map of catalogues is the one its plan came with, which has no
-        /// live catalogue of an input that joined the flow since; `None` (a
-        /// caller that has none) judges by that map.
+        /// the Take is judged by ([`take_codec_mismatches`]) and which takes
+        /// the input's place in the assembler's own map of catalogues, read
+        /// for whether a PCR is to come ([`pcr_carriage`]) at the Take and
+        /// after it: that map is the one its plan came with, which has no
+        /// live catalogue of an input that joined the flow since where the
+        /// [`Self::Catalog`] its join sent found the queue full. `None` (a
+        /// caller that has none) judges by that map and leaves it as it is.
         catalog: Option<Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
         /// PES Switch Phase 4. `None` means "honour each slot's
         /// config-time `splice_mode`" (which itself defaults to
@@ -747,12 +750,14 @@ pub enum PlanCommand {
     /// The flow's clocks, [`AssemblyPlan::clocks`], after an input joined it:
     /// the running plan may have a Switch leg on that input.
     InputClocks(HashMap<String, ClockIdentity>),
-    /// The PSI catalogue of `input_id`, an input of another flow the running
-    /// plan reads, whose flow has started it since the plan came — after
-    /// the assembled flow's start, or again: what the plan was handed then
-    /// is no catalogue, or the run before's, which nothing writes to any
-    /// more. Read from the next PSI tick on, as one a plan swap hands over
-    /// is: where the input has its PCR ([`pcr_carriage`]), its ES
+    /// The PSI catalogue of `input_id`, an input the running plan reads that
+    /// has started since the plan came: one of another flow, whose flow has
+    /// started it after the assembled flow's start, or again, or one that
+    /// joined the assembled flow itself (`FlowRuntime::add_input`, an
+    /// edited input swapped in place included) — what the plan was handed
+    /// then is no catalogue, or the run before's, which nothing writes to
+    /// any more. Read from the next PSI tick on, as one a plan swap hands
+    /// over is: where the input has its PCR ([`pcr_carriage`]), its ES
     /// descriptors, its stream types.
     Catalog {
         input_id: String,
@@ -1791,6 +1796,15 @@ async fn run_assembler(
                         splice_mode_override,
                         reply,
                     } => {
+                        // The input's catalogue as its flow holds it is the
+                        // one read from here on: for whether a PCR is to come
+                        // (at this Take, its commit and the PSI ticks after),
+                        // the PCR feed and the descriptors. The map has none
+                        // for an input that joined the flow since its plan
+                        // came, where a Catalog it was sent found no room.
+                        if let Some(catalog) = &catalog {
+                            catalogs.insert(new_input_id.clone(), Arc::clone(catalog));
+                        }
                         // Judged whole before anything moves, the PES-aligned
                         // path included: one slot whose leg on the input
                         // carries another codec than its PMT names refuses it.
@@ -7297,9 +7311,19 @@ mod tests {
         }
 
         async fn take(&self, input: &str, mode: Option<crate::config::models::SpliceMode>) {
+            self.take_carrying(input, mode, None).await;
+        }
+
+        /// [`Self::take`], bringing `catalog`, `input`'s as its flow holds it.
+        async fn take_carrying(
+            &self,
+            input: &str,
+            mode: Option<crate::config::models::SpliceMode>,
+            catalog: Option<Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+        ) {
             let take = PlanCommand::SwitchActiveInput {
                 new_input_id: input.to_string(),
-                catalog: None,
+                catalog,
                 splice_mode_override: mode,
                 reply: None,
             };
@@ -8714,8 +8738,19 @@ mod tests {
     /// slot of [`switched_program`] queued behind it, so that no PSI tick falls
     /// between the two: whether those PES go out.
     async fn take_and_feed(rig: &mut Rig, input: &str, pts: u64, expected: usize) -> Vec<u16> {
+        take_carrying_and_feed(rig, input, None, pts, expected).await
+    }
+
+    /// [`take_and_feed`], the Take bringing `catalog`.
+    async fn take_carrying_and_feed(
+        rig: &mut Rig,
+        input: &str,
+        catalog: Option<Arc<crate::engine::ts_psi_catalog::PsiCatalogStore>>,
+        pts: u64,
+        expected: usize,
+    ) -> Vec<u16> {
         let stall = rig.stall().await;
-        rig.take(input, None).await;
+        rig.take_carrying(input, None, catalog).await;
         rig.send(input, es_pes(0x100, 0x1B, pts));
         rig.send(input, es_pes(0x101, 0x0F, pts));
         until("the fan-ins to take them", || rig.untaken(input, 0x100) + rig.untaken(input, 0x101) == 0)
@@ -8812,6 +8847,35 @@ mod tests {
         assert_eq!(feed(&mut rig, "b", 97_200, 2).await, [0x200, 0x201]);
         tokio::time::sleep(PCR_HOLD_ALARM).await;
         assert!(rig.raised("pid_bus_take_no_pcr").is_empty(), "the Take waits no more");
+    }
+
+    /// A Take to an input the assembler has no catalogue of — one that joined
+    /// the flow after it started, whose catalogue found its queue full — reads
+    /// the one the Take brings from the Take on: where its PMT names no PCR
+    /// PID the Take holds nothing, and where its PMT has the PCR on a PID of
+    /// its own that PCR is carried, ending the wait for it. The Take judged
+    /// its codec by that catalogue and left the assembler's own as it was, so
+    /// the program waited for a PCR on the slot's PID, off air until the next
+    /// Take or swap.
+    #[tokio::test]
+    async fn a_take_reads_the_catalogue_it_brings() {
+        let es: &[u16] = &[0x100, 0x101];
+        let catalogs = || HashMap::from([("a".to_string(), pcr_catalogue(&[(Some(0x100), es)]))]);
+
+        let mut rig = Rig::start_with(switched_program(), None, catalogs()).await;
+        let none = Some(pcr_catalogue(&[(None, es)]));
+        assert_eq!(take_carrying_and_feed(&mut rig, "b", none, 90_000, 2).await, [0x200, 0x201]);
+        tokio::time::sleep(PSI_INTERVAL * 2).await;
+        assert_eq!(feed(&mut rig, "b", 93_600, 2).await, [0x200, 0x201], "nor after a PSI tick");
+
+        let mut rig = Rig::start_with(switched_program(), None, catalogs()).await;
+        let own_pid = Some(pcr_catalogue(&[(Some(0x1FD), es)]));
+        assert_eq!(take_carrying_and_feed(&mut rig, "b", own_pid, 90_000, 0).await, [0u16; 0]);
+        until("b's PCR feed", || rig.bus.sender_for("b", 0x1FD, 0).receiver_count() == 1).await;
+        let pcrs = pcrs_out(&mut rig, "b", 0x1FD, 0x200, 1_800_000, 5).await;
+        assert_eq!(pcrs.len(), 5, "carried");
+        assert!(marked(&pcrs[0]), "a new clock");
+        assert_eq!(feed(&mut rig, "b", 93_600, 2).await, [0x200, 0x201]);
     }
 
     /// a, b and c: a on a clock of its own, b on c's, both legs of each slot

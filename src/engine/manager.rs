@@ -2830,6 +2830,62 @@ mod tests {
         then_stop(&fm, checks).await;
     }
 
+    /// An input that joins a running assembled flow is read by its PMT as one
+    /// the flow started with is, before any Take to it: where its PMT has the
+    /// PCR of a Switch leg on it on a PID of its own, the assembler takes that
+    /// PID's PCR feed, so a Take to it finds the PCR it waits for. Its
+    /// catalogue never reached the assembler, which took no feed of it.
+    #[tokio::test]
+    async fn an_input_that_joined_is_read_by_its_pmt_before_a_take() {
+        use crate::engine::ts_psi_catalog::*;
+        let (fm, _events) = make_fm_with_events();
+        let legs = ["a", "c"];
+        let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
+        let runtime = fm
+            .create_flow(assembled_flow(42200, &["a"], "a", &assembly))
+            .await
+            .expect("a switched program, c not yet a member");
+        let checks = {
+            let (fm, runtime) = (fm.clone(), runtime.clone());
+            async move {
+                plays(&runtime, &["a"]).await;
+                let c = input(serde_json::json!({
+                    "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:42202"
+                }));
+                fm.add_input("f1", c).await.expect("c joins");
+                let catalogue =
+                    runtime.stats.per_input_counters.get("c").expect("c's counters").psi_catalog.clone();
+                let stream = |pid: u16, stream_type: u8| CatalogStream {
+                    pid,
+                    stream_type,
+                    codec: "test".to_string(),
+                    kind: CatalogStreamKind::Video,
+                    descriptors_hex: String::new(),
+                };
+                let program = CatalogProgram {
+                    program_number: 1,
+                    pmt_pid: 4096,
+                    pcr_pid: Some(0x1FE),
+                    streams: vec![stream(256, 27), stream(257, 27)],
+                };
+                PsiCatalogStore::seed_for_test(
+                    &catalogue,
+                    PsiCatalog { programs: vec![program], last_updated_us: 1 },
+                );
+                let feeds = || fm.node_es_bus().sender_for("c", 0x1FE, 0).receiver_count();
+                for _ in 0..300 {
+                    if feeds() == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert_eq!(feeds(), 1, "c's PCR feed, with no Take to c");
+                assert_eq!(runtime.active_input_tx.borrow().as_str(), "a");
+            }
+        };
+        then_stop(&fm, checks).await;
+    }
+
     /// What still does not start: two encoders in one program, or a Switch
     /// slot beside one that stays behind on a Take. The event names the two
     /// inputs, and the Take.

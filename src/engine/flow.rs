@@ -2262,10 +2262,12 @@ impl FlowRuntime {
     /// assembler.
     ///
     /// The Take carries the input's PSI catalogue as the flow holds it now,
-    /// which the assembler judges the Take by: the map of catalogues it was
-    /// started with, or last handed with a plan, has none for an input that
-    /// joined the flow since ([`Self::add_input`]), or one no longer kept up
-    /// for an input that was moved here from another flow.
+    /// which the assembler judges the Take by, and reads from then on for
+    /// whether a PCR is to come: the map of catalogues it was started with,
+    /// or last handed with a plan, has none for an input that joined the flow
+    /// since where the catalogue its join sent ([`Self::add_input`]) found no
+    /// room, or one no longer kept up for an input that was moved here from
+    /// another flow.
     ///
     /// # Errors
     ///
@@ -3464,6 +3466,22 @@ impl FlowRuntime {
                 let _ = handle.plan_tx.try_send(
                     crate::engine::ts_assembler::PlanCommand::InputClocks(input_clocks(&live)),
                 );
+                // And reads it by its PMT, as an input it started with: where
+                // it has its PCR, so its PCR feed is taken ahead of a Take and
+                // a Take to a leg whose PMT names no PCR waits for none, and
+                // its descriptors. The plan's map has none of an input that
+                // joined, and an edited input swapped in place has a new
+                // catalogue. With no room in the queue a Take hands it over.
+                if let Some(catalog) =
+                    self.stats.per_input_counters.get(&spawned.input_id).map(|c| c.psi_catalog.clone())
+                {
+                    let _ = handle.plan_tx.try_send(
+                        crate::engine::ts_assembler::PlanCommand::Catalog {
+                            input_id: spawned.input_id.clone(),
+                            catalog,
+                        },
+                    );
+                }
             }
         }
         {
