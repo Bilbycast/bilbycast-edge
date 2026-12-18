@@ -2720,7 +2720,7 @@ async fn execute_command(
             let flow: FlowConfig = serde_json::from_value(action["flow"].clone())
                 .map_err(|e| format!("Invalid flow config: {e}"))?;
             validate_flow(&flow).map_err(|e| CommandError::from_validation("Invalid flow config", e))?;
-            crate::config::validation::validate_written_assembly(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+            crate::config::validation::validate_written_assembly(flow.assembly.as_ref(), None, &format!("Flow '{}'", flow.id))
                 .map_err(|e| CommandError::with_code(format!("Invalid flow config: {e}"), e.code))?;
             // Check for duplicate flow ID
             {
@@ -3128,14 +3128,21 @@ async fn execute_command(
                 &format!("Flow '{flow_id}'"),
             )
             .map_err(|e| CommandError::from_validation("Invalid assembly", e))?;
-            crate::config::validation::validate_written_assembly(Some(&new_assembly), &format!("Flow '{flow_id}'"))
-                .map_err(|e| CommandError::with_code(format!("Invalid assembly: {e}"), e.code))?;
             // A seq-aware Hitless leg must carry an upstream sequence number,
             // which depends on the leg inputs' own config: checked against
             // the node's, which also says how long each leg holds a packet,
             // whichever flow owns its input.
             let leg_holds = {
                 let cfg = app_config.read().await;
+                // Over the plan the flow holds: a slot it has already is not
+                // brought by the swap.
+                let held = cfg.flows.iter().find(|f| f.id == flow_id).and_then(|f| f.assembly.as_ref());
+                crate::config::validation::validate_written_assembly(
+                    Some(&new_assembly),
+                    held,
+                    &format!("Flow '{flow_id}'"),
+                )
+                .map_err(|e| CommandError::with_code(format!("Invalid assembly: {e}"), e.code))?;
                 crate::config::validation::validate_hitless_seq_aware_legs(
                     &new_assembly,
                     flow_id,
@@ -12860,12 +12867,13 @@ mod psi_limit_tests {
 
     /// A Hitless slot with an essence leg, a Switch slot with two legs on one
     /// input, and a PCR source only a Hitless slot's leg reads, which the
-    /// engine refuses at the flow's start (or, the second, plays both legs of
-    /// at once), are refused by `create_flow`, `update_flow`,
-    /// `update_flow_assembly` and `update_config` with the engine's code on
-    /// `command_ack.error_code`, nothing saved. They were acked and saved, and
-    /// the flow went off air at its start. A held flow left as it was is
-    /// taken, as the load takes it.
+    /// engine refuses at the flow's start (or, the second, starts, and up to
+    /// v0.119.0 played both legs of at once), are refused by `create_flow`,
+    /// `update_flow`, `update_flow_assembly` and `update_config` with the
+    /// engine's code on `command_ack.error_code`, nothing saved. They were
+    /// acked and saved, and the flow went off air at its start. A held flow
+    /// left as it was is taken, as the load takes it, and so is a swap or an
+    /// edit that leaves its Switch slot of two legs on one input as it is.
     #[tokio::test]
     async fn the_commands_refuse_an_assembly_the_engine_cannot_play_with_its_code() {
         let (event_sender, _events) = crate::manager::events::event_channel();
@@ -12967,11 +12975,47 @@ mod psi_limit_tests {
         run("update_flow", serde_json::json!({ "flow_id": "held", "flow": renamed }))
             .await
             .expect("an edit leaving the held assembly alone");
-        let config = cfg.read().await;
-        assert_eq!(config.device_name.as_deref(), Some("renamed"));
-        assert_eq!(config.flows.len(), 1, "nothing added");
-        assert_eq!(config.flows[0].name, "Held, renamed");
-        assert_eq!(config.flows[0].assembly, Some(shared), "the held flow as it was");
+        {
+            let config = cfg.read().await;
+            assert_eq!(config.device_name.as_deref(), Some("renamed"));
+            assert_eq!(config.flows.len(), 1, "nothing added");
+            assert_eq!(config.flows[0].name, "Held, renamed");
+            assert_eq!(config.flows[0].assembly, Some(shared.clone()), "the held flow as it was");
+        }
+
+        // A swap that keeps the held Switch slot as it is and adds another
+        // passes the check, and reaches the running flow, which this one is
+        // not; one that changes the held slot is refused for it.
+        let beside = unplayable(serde_json::json!([
+            { "type": "switch", "initial_input_id": "a", "legs": [pid("a", 0x100), pid("a", 0x101)] },
+            pid("b", 0x102)
+        ]));
+        let err = run("update_flow_assembly", serde_json::json!({ "flow_id": "held", "assembly": beside }))
+            .await
+            .expect_err("not running");
+        assert_eq!(err.code.as_deref(), Some("flow_not_running"), "{}", err.message);
+        let reordered = unplayable(serde_json::json!([
+            { "type": "switch", "initial_input_id": "a", "legs": [pid("a", 0x101), pid("a", 0x100)] }
+        ]));
+        refused(
+            run("update_flow_assembly", serde_json::json!({ "flow_id": "held", "assembly": reordered })).await,
+            "pid_bus_switch_legs_share_input",
+        );
+        // The same of an edit of the flow, and of a whole config.
+        refused(
+            run("update_flow", serde_json::json!({ "flow_id": "held", "flow": flow("held", &reordered) })).await,
+            "pid_bus_switch_legs_share_input",
+        );
+        let mut pushed = cfg.read().await.clone();
+        pushed.flows[0].assembly = Some(beside.clone());
+        run("update_config", serde_json::json!({ "config": pushed })).await.expect("another slot added");
+        assert_eq!(cfg.read().await.flows[0].assembly, Some(beside.clone()));
+        let mut edited = cfg.read().await.flows[0].clone();
+        edited.assembly = Some(shared.clone());
+        run("update_flow", serde_json::json!({ "flow_id": "held", "flow": edited }))
+            .await
+            .expect("the slot beside it taken off");
+        assert_eq!(cfg.read().await.flows[0].assembly, Some(shared));
     }
 }
 

@@ -142,7 +142,7 @@ pub async fn create_flow(
     Json(flow): Json<FlowConfig>,
 ) -> Result<Json<ApiResponse<FlowConfig>>, ApiError> {
     validate_flow(&flow).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    crate::config::validation::validate_written_assembly(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+    crate::config::validation::validate_written_assembly(flow.assembly.as_ref(), None, &format!("Flow '{}'", flow.id))
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut config = state.config.write().await;
@@ -200,7 +200,8 @@ pub async fn create_flow(
 ///   Hitless slot's leg reads, `pid_bus_pcr_source_unresolved`). An assembly
 ///   the flow already holds is not judged for those, so a flow held in
 ///   `config.json` with one can still be renamed or disabled: it is refused at
-///   its start.
+///   its start. Nor is a Switch slot of two legs on one input that the held
+///   assembly has already, which the engine starts.
 /// - [`ApiError::NotFound`] (404) if no flow with the given `flow_id` exists.
 /// - [`ApiError::Internal`] (500) if persisting the config to disk fails.
 ///
@@ -414,8 +415,11 @@ pub async fn stop_flow(
 ///
 /// - [`ApiError::NotFound`] (404) when the flow isn't running.
 /// - [`ApiError::BadRequest`] (400) when the assembly body fails
-///   validation, when essence resolution can't find a matching ES, or
-///   when the input shape forbids the requested switch.
+///   validation or has a shape the engine would refuse
+///   ([`crate::config::validation::AssemblyRefusal`], judged over the plan
+///   the flow holds, so a Switch slot of two legs on one input it has
+///   already is not refused), when essence resolution can't find a
+///   matching ES, or when the input shape forbids the requested switch.
 /// - [`ApiError::Internal`] (500) when the flow's assembler does not take
 ///   the plan, or put it on air, within a few seconds. One it did not take
 ///   is not saved (`pid_bus_assembler_unresponsive`); one it took and did
@@ -453,14 +457,17 @@ async fn swap_flow_assembly(
         &format!("Flow '{flow_id}'"),
     )
     .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
-    crate::config::validation::validate_written_assembly(Some(&new_assembly), &format!("Flow '{flow_id}'"))
-        .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
     // A seq-aware Hitless leg must carry an upstream sequence number, which
     // depends on the leg inputs' own config: checked against the node's,
     // which also says how long each leg holds a packet, whichever flow owns
     // its input.
     let leg_holds = {
         let cfg = state.config.read().await;
+        // Over the plan the flow holds: a slot it has already is not brought
+        // by the swap.
+        let held = cfg.flows.iter().find(|f| f.id == flow_id).and_then(|f| f.assembly.as_ref());
+        crate::config::validation::validate_written_assembly(Some(&new_assembly), held, &format!("Flow '{flow_id}'"))
+            .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
         crate::config::validation::validate_hitless_seq_aware_legs(&new_assembly, &flow_id, &cfg)
             .map_err(|e| ApiError::BadRequest(format!("Invalid assembly: {e}")))?;
         crate::engine::ts_es_hitless::LegHolds::of(&new_assembly, &cfg)
@@ -2171,8 +2178,10 @@ mod psi_limit_tests {
     /// essence leg, a Switch slot with two legs on one input and a PCR source
     /// only a Hitless slot's leg reads, with 400 naming the engine's code,
     /// nothing saved, started or swapped; they saved them, and the engine
-    /// refused the flow at its start (or played both legs at once). A held
-    /// flow left as it was is taken, as the load takes it.
+    /// refused the flow at its start (or, the second, started it, and up to
+    /// v0.119.0 played both legs at once). A held flow left as it was is
+    /// taken, as the load takes it, and so is a swap of a running flow's plan
+    /// that leaves its Switch slot of two legs on one input as it is.
     #[tokio::test]
     async fn the_routes_refuse_an_assembly_the_engine_cannot_play() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2193,7 +2202,8 @@ mod psi_limit_tests {
             let mut config = state.config.write().await;
             config.inputs = serde_json::from_value(serde_json::json!([
                 { "id": "a", "name": "a", "type": "udp", "bind_addr": "127.0.0.1:29926" },
-                { "id": "b", "name": "b", "type": "udp", "bind_addr": "127.0.0.1:29927" }
+                { "id": "b", "name": "b", "type": "udp", "bind_addr": "127.0.0.1:29927" },
+                { "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:29928" }
             ]))
             .expect("inputs fixture");
             // Held from before the refusal, as a `config.json` loaded at boot.
@@ -2248,6 +2258,21 @@ mod psi_limit_tests {
             create_flow(RequireAdmin, State(state.clone()), Json(flow("ok", true, "b", playable.clone()))).await;
         assert!(created.is_ok(), "a playable assembly is taken");
         assert!(state.flow_manager.get_runtime("ok").is_some(), "and starts");
+        // A flow `config.json` holds with a Switch slot of two legs on one
+        // input, which the engine starts.
+        let on_c = |legs: serde_json::Value, beside: Option<serde_json::Value>| {
+            let slot = serde_json::json!({ "type": "switch", "initial_input_id": "c", "legs": legs });
+            let mut assembly = unplayable(serde_json::Value::Array([Some(slot), beside].into_iter().flatten().collect()));
+            assembly.pcr_source = Some(crate::config::models::PcrSource { input_id: "c".into(), pid: 0x100 });
+            assembly
+        };
+        let held_on_c = on_c(serde_json::json!([pid("c", 0x100), pid("c", 0x101)]), None);
+        {
+            let mut config = state.config.write().await;
+            config.flows.push(flow("held_c", true, "c", held_on_c.clone()));
+            let resolved = config.resolve_flow(config.flows.last().expect("pushed")).expect("resolve");
+            state.flow_manager.create_flow(resolved).await.expect("the engine starts it");
+        }
         let checks = tokio::spawn({
             let state = state.clone();
             async move {
@@ -2266,9 +2291,31 @@ mod psi_limit_tests {
                 let config = state.config.read().await;
                 let ok = config.flows.iter().find(|f| f.id == "ok").expect("saved");
                 assert_eq!(ok.assembly, Some(playable), "nothing saved");
+                drop(config);
+
+                // A swap of it that leaves that slot as it is is taken, and
+                // one that changes it is refused for it.
+                let beside = on_c(serde_json::json!([pid("c", 0x100), pid("c", 0x101)]), Some(pid("c", 0x102)));
+                let swapped = update_flow_assembly(
+                    RequireAdmin,
+                    State(state.clone()),
+                    Path("held_c".to_string()),
+                    Json(beside.clone()),
+                )
+                .await;
+                assert!(swapped.is_ok(), "the held slot left as it is: {}", refusal(swapped));
+                let reordered = on_c(serde_json::json!([pid("c", 0x101), pid("c", 0x100)]), Some(pid("c", 0x102)));
+                let swapped =
+                    update_flow_assembly(RequireAdmin, State(state.clone()), Path("held_c".to_string()), Json(reordered))
+                        .await;
+                names(refusal(swapped), "pid_bus_switch_legs_share_input");
+                let config = state.config.read().await;
+                let held_c = config.flows.iter().find(|f| f.id == "held_c").expect("saved");
+                assert_eq!(held_c.assembly, Some(beside), "the swap taken saved, the one refused not");
             }
         });
         let outcome = checks.await;
+        let _ = state.flow_manager.destroy_flow("held_c").await;
         let _ = state.flow_manager.destroy_flow("ok").await;
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed.into_panic());

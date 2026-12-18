@@ -3665,9 +3665,12 @@ pub(crate) fn validate_assembly_for_hotswap(
 ///     (`pid_bus_hitless_leg_not_pid`): `build_assembly_plan` takes only a
 ///     PID leg;
 ///   - a Switch slot with two or more legs on one input
-///     (`pid_bus_switch_legs_share_input`): the assembler plays every leg of
-///     a Switch slot on the input the slot is on, so they would go out on the
-///     slot's `out_pid` together;
+///     (`pid_bus_switch_legs_share_input`): a Take names an input, not a
+///     leg, so it cannot say which of them the slot is to carry. A slot the
+///     flow holds already with the same legs, on the same program and
+///     `out_pid`, is not judged for it ([`over`](Self::over)): the engine
+///     starts a flow holding one, and an edit that leaves the slot as it is
+///     does not bring it;
 ///
 ///   and after its slots, the program's PCR source, its own or the
 ///   assembly's, naming an input that no slot of the program reads but as a
@@ -3701,8 +3704,17 @@ impl AssemblyRefusal {
     /// that resolves to no slot of its program.
     pub const PCR_SOURCE_UNRESOLVED: &'static str = "pid_bus_pcr_source_unresolved";
 
-    /// The first of the shapes above `assembly` has, if any.
-    pub(crate) fn of(assembly: &crate::config::models::FlowAssembly) -> Option<Self> {
+    /// The first of the shapes above `assembly` has, if any, written over
+    /// `held`, the plan its flow holds (`None` for a new flow, every slot
+    /// judged): a Switch slot whose legs `held` has already, in the same
+    /// order on the same program and `out_pid`, is not judged for two of them
+    /// sharing an input. A route that writes such a plan does not bring that
+    /// slot, and refusing it would refuse every edit and swap of a flow
+    /// `config.json` holds with one, which the engine starts.
+    pub(crate) fn over(
+        held: Option<&crate::config::models::FlowAssembly>,
+        assembly: &crate::config::models::FlowAssembly,
+    ) -> Option<Self> {
         use crate::config::models::SlotSource;
         if let Some(too_large) = crate::engine::ts_assembler::PsiTooLarge::of(assembly) {
             let code = crate::engine::ts_assembler::PsiTooLarge::CODE;
@@ -3736,19 +3748,30 @@ impl AssemblyRefusal {
                         }
                     }
                     SlotSource::Switch { legs, .. } => {
+                        let held_already = held.is_some_and(|held| {
+                            held.programs
+                                .iter()
+                                .filter(|p| p.program_number == number)
+                                .flat_map(|p| &p.streams)
+                                .any(|s| {
+                                    s.out_pid == slot
+                                        && matches!(&s.source, SlotSource::Switch { legs: held_legs, .. } if held_legs == legs)
+                                })
+                        });
                         let shared = legs.iter().enumerate().find_map(|(i, leg)| {
                             let input = leg.input_id();
                             let first = !legs[..i].iter().any(|earlier| earlier.input_id() == input);
                             let count = legs.iter().filter(|other| other.input_id() == input).count();
                             (first && count > 1).then_some((input, count))
                         });
+                        let shared = shared.filter(|_| !held_already);
                         if let Some((input, count)) = shared {
                             return Some(Self {
                                 code: Self::SWITCH_LEGS_SHARE_INPUT,
                                 message: format!(
                                     "program {number} slot 0x{slot:04X} has {count} Switch legs on input \
-                                     '{input}'; a Switch slot plays every leg it has on the input it is on, \
-                                     so it may have only one leg an input ({})",
+                                     '{input}'; a Take names an input, not a leg, so a Switch slot may \
+                                     have only one leg an input ({})",
                                     Self::SWITCH_LEGS_SHARE_INPUT
                                 ),
                             });
@@ -3792,23 +3815,28 @@ impl AssemblyRefusal {
     }
 }
 
-/// Refuse an [`AssemblyRefusal`] shape in `assembly`, with `context` ahead of
-/// its message.
+/// Refuse an [`AssemblyRefusal`] shape in `assembly`, written over `held`,
+/// the plan its flow holds ([`AssemblyRefusal::over`]; `None` for a new
+/// flow), with `context` ahead of its message.
 ///
 /// Called by every route that creates a flow or swaps its assembly —
 /// `POST /api/v1/flows`, `PUT /api/v1/flows/{id}/assembly` and the WS
 /// `create_flow` and `update_flow_assembly` — and, through
 /// [`validate_changed_assembly`], by the ones that edit a flow or a whole
-/// config. Not by [`validate_flow_assembly`], which config load runs too: a
-/// `config.json` that already holds one (earlier releases took each of them)
-/// must still boot the node, so such a flow is refused at its own start
-/// instead (`build_assembly_plan` and the PCR-source fix-up after it), with a
-/// Critical event, and every other flow starts.
+/// config. A swap names the plan the flow holds in `config.json`, so one that
+/// leaves a Switch slot with two legs on one input as it is, re-pointing
+/// another, is taken. Not by [`validate_flow_assembly`], which config load
+/// runs too: a `config.json` that already holds one (earlier releases took
+/// each of them) must still boot the node, so such a flow is refused at its
+/// own start instead (`build_assembly_plan` and the PCR-source fix-up after
+/// it), with a Critical event, and every other flow starts — save a Switch
+/// slot with two legs on one input, which it starts.
 pub(crate) fn validate_written_assembly(
     assembly: Option<&crate::config::models::FlowAssembly>,
+    held: Option<&crate::config::models::FlowAssembly>,
     context: &str,
 ) -> std::result::Result<(), AssemblyRefusal> {
-    match assembly.and_then(AssemblyRefusal::of) {
+    match assembly.and_then(|assembly| AssemblyRefusal::over(held, assembly)) {
         Some(refusal) => Err(AssemblyRefusal { message: format!("{context}: {}", refusal.message), ..refusal }),
         None => Ok(()),
     }
@@ -3816,11 +3844,11 @@ pub(crate) fn validate_written_assembly(
 
 /// [`validate_written_assembly`] for `flow` as an edit saves it over `held`,
 /// the flow of its id the node holds (`PUT /api/v1/flows/{id}`, WS
-/// `update_flow`): judged only where the edit adds or changes the assembly. A
-/// flow held with a refused shape is left to be refused at its start, as at
-/// load, so it can still be renamed or disabled without being fixed first,
-/// which an edit of its other fields refused while every whole-config push
-/// took it.
+/// `update_flow`): judged only where the edit adds or changes the assembly,
+/// and then over the plan `held` has. A flow held with a refused shape is
+/// left to be refused at its start, as at load, so it can still be renamed or
+/// disabled without being fixed first, which an edit of its other fields
+/// refused while every whole-config push took it.
 pub(crate) fn validate_changed_assembly(
     held: Option<&FlowConfig>,
     flow: &FlowConfig,
@@ -3828,7 +3856,8 @@ pub(crate) fn validate_changed_assembly(
     if held.is_some_and(|held| held.assembly == flow.assembly) {
         return Ok(());
     }
-    validate_written_assembly(flow.assembly.as_ref(), &format!("Flow '{}'", flow.id))
+    let held = held.and_then(|held| held.assembly.as_ref());
+    validate_written_assembly(flow.assembly.as_ref(), held, &format!("Flow '{}'", flow.id))
 }
 
 /// [`validate_changed_assembly`] for a whole config (`PUT /api/v1/config`, WS
@@ -11407,14 +11436,14 @@ pub(crate) mod tests {
     fn an_assembly_past_one_psi_packet_is_refused_by_the_routes_not_at_load() {
         for (programs, streams) in [(42, 1), (1, 33), (2, 33)] {
             let a = wide_assembly(programs, streams);
-            validate_written_assembly(Some(&a), "Flow 'f'").expect("fits");
+            validate_written_assembly(Some(&a), None, "Flow 'f'").expect("fits");
         }
-        validate_written_assembly(None, "Flow 'f'").expect("no assembly");
+        validate_written_assembly(None, None, "Flow 'f'").expect("no assembly");
         for (programs, streams, what) in
             [(43, 1, "the assembly has 43 programs"), (2, 34, "program 1 has 34 streams")]
         {
             let a = wide_assembly(programs, streams);
-            let err = validate_written_assembly(Some(&a), "Flow 'f'").expect_err("refused").to_string();
+            let err = validate_written_assembly(Some(&a), None, "Flow 'f'").expect_err("refused").to_string();
             assert!(err.starts_with("Flow 'f': "), "{err}");
             assert!(err.contains(what) && err.contains("(pid_bus_psi_too_large)"), "{err}");
             validate_flow_assembly(&a, &["in-a".into()], "test").expect("load takes it");
@@ -11503,7 +11532,8 @@ pub(crate) mod tests {
     /// bilbycast-manager's `device_edge::validation` answers, whose tests pin
     /// the same strings — and taken at load, as every release took them. The
     /// engine refuses the first and third at the flow's start with a
-    /// Critical, and plays both legs of the second on the slot's PID at once.
+    /// Critical; the second it starts, and up to v0.119.0 played both legs of
+    /// on the slot's PID at once.
     #[test]
     fn the_routes_refuse_what_the_engine_cannot_play_with_its_code_not_at_load() {
         let inputs: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
@@ -11526,8 +11556,8 @@ pub(crate) mod tests {
                     &[switch_slot(&[pid_slot("a", 0x100), pid_slot("b", 0x100), pid_slot("a", 0x101)])],
                 ),
                 "pid_bus_switch_legs_share_input",
-                "program 1 slot 0x0200 has 2 Switch legs on input 'a'; a Switch slot plays every \
-                 leg it has on the input it is on, so it may have only one leg an input \
+                "program 1 slot 0x0200 has 2 Switch legs on input 'a'; a Take names an input, not \
+                 a leg, so a Switch slot may have only one leg an input \
                  (pid_bus_switch_legs_share_input)",
             ),
             (
@@ -11539,8 +11569,8 @@ pub(crate) mod tests {
                     ],
                 ),
                 "pid_bus_switch_legs_share_input",
-                "program 1 slot 0x0201 has 3 Switch legs on input 'b'; a Switch slot plays every \
-                 leg it has on the input it is on, so it may have only one leg an input \
+                "program 1 slot 0x0201 has 3 Switch legs on input 'b'; a Take names an input, not \
+                 a leg, so a Switch slot may have only one leg an input \
                  (pid_bus_switch_legs_share_input)",
             ),
             (
@@ -11562,10 +11592,10 @@ pub(crate) mod tests {
             validate_flow_assembly(&assembly, &inputs, "test").expect("load takes it");
             validate_assembly_for_hotswap(&assembly, "test").expect("its schema");
             assert_eq!(
-                AssemblyRefusal::of(&assembly),
+                AssemblyRefusal::over(None, &assembly),
                 Some(AssemblyRefusal { code, message: message.to_string() })
             );
-            let err = validate_written_assembly(Some(&assembly), "Flow 'f'").expect_err("refused");
+            let err = validate_written_assembly(Some(&assembly), None, "Flow 'f'").expect_err("refused");
             assert_eq!(err.code, code);
             assert_eq!(err.to_string(), format!("Flow 'f': {message}"));
         }
@@ -11585,14 +11615,14 @@ pub(crate) mod tests {
             assembly_of("a", &[hitless(), switch_slot(&[pid_slot("c", 0x101), essence_slot("a")])]),
             assembly_of("c", &[hitless(), switch_slot(&[pid_slot("c", 0x100), essence_slot("a")])]),
         ] {
-            assert_eq!(AssemblyRefusal::of(&assembly), None, "{assembly:?}");
+            assert_eq!(AssemblyRefusal::over(None, &assembly), None, "{assembly:?}");
         }
         let mut own_pcr = assembly_of("a", &[hitless(), pid_slot("c", 0x101)]);
         own_pcr.programs[0].pcr_source = Some(PcrSource { input_id: "c".into(), pid: 0x101 });
-        assert_eq!(AssemblyRefusal::of(&own_pcr), None);
+        assert_eq!(AssemblyRefusal::over(None, &own_pcr), None);
         own_pcr.programs[0].pcr_source = None;
         assert_eq!(
-            AssemblyRefusal::of(&own_pcr).map(|r| r.code),
+            AssemblyRefusal::over(None, &own_pcr).map(|r| r.code),
             Some("pid_bus_pcr_source_unresolved"),
             "the assembly's PCR source is the program's fallback"
         );
@@ -11600,7 +11630,7 @@ pub(crate) mod tests {
         let mut wide = wide_assembly(43, 1);
         wide.programs[0].streams[0].source = serde_json::from_value(hitless_slot(essence_slot("a"), pid_slot("b", 1)))
             .expect("slot fixture");
-        assert_eq!(AssemblyRefusal::of(&wide).map(|r| r.code), Some("pid_bus_psi_too_large"));
+        assert_eq!(AssemblyRefusal::over(None, &wide).map(|r| r.code), Some("pid_bus_psi_too_large"));
     }
 
     /// A whole config, or an edit of one flow, is refused such a shape where
@@ -11639,6 +11669,63 @@ pub(crate) mod tests {
         assert_eq!(err.code, "pid_bus_switch_legs_share_input");
         edited.assembly = Some(assembly_of("a", &[switch_slot(&[pid_slot("a", 0x100), pid_slot("b", 0x100)])]));
         validate_changed_assembly(Some(held), &edited).expect("changed to one it can play");
+    }
+
+    /// A Switch slot with two legs on one input that the flow holds already,
+    /// with the same legs on the same program and out_pid, is not judged
+    /// again by an edit or a swap that changes another slot: the engine
+    /// starts such a flow, and refusing the slot refused every re-point of
+    /// another program of it. One the write changes, moves or brings is
+    /// judged, and so is every other shape beside it.
+    #[test]
+    fn a_switch_slot_held_with_two_legs_on_one_input_is_not_judged_again() {
+        let shared = || switch_slot(&[pid_slot("a", 0x100), pid_slot("a", 0x101)]);
+        let held = assembly_of("a", &[shared(), pid_slot("b", 0x101)]);
+        let code = |r: Option<AssemblyRefusal>| r.map(|r| r.code);
+        let repointed = assembly_of("a", &[shared(), pid_slot("c", 0x101)]);
+        assert_eq!(code(AssemblyRefusal::over(None, &repointed)), Some("pid_bus_switch_legs_share_input"), "new");
+        assert_eq!(AssemblyRefusal::over(Some(&held), &repointed), None, "the other slot re-pointed");
+        validate_written_assembly(Some(&repointed), Some(&held), "Flow 'f'").expect("a swap of the other slot");
+
+        let reordered = assembly_of("a", &[switch_slot(&[pid_slot("a", 0x101), pid_slot("a", 0x100)])]);
+        let mut moved = repointed.clone();
+        moved.programs[0].streams[0].out_pid = 0x202;
+        let mut renumbered = repointed.clone();
+        renumbered.programs[0].program_number = 2;
+        let another = assembly_of(
+            "a",
+            &[shared(), switch_slot(&[pid_slot("b", 0x100), pid_slot("c", 0x100), pid_slot("c", 0x101)])],
+        );
+        for (changed, message) in [
+            (&reordered, "program 1 slot 0x0200 has 2 Switch legs on input 'a'"),
+            (&moved, "program 1 slot 0x0202 has 2 Switch legs on input 'a'"),
+            (&renumbered, "program 2 slot 0x0200 has 2 Switch legs on input 'a'"),
+            (&another, "program 1 slot 0x0201 has 2 Switch legs on input 'c'"),
+        ] {
+            let err = validate_written_assembly(Some(changed), Some(&held), "Flow 'f'").expect_err(message);
+            assert_eq!(err.code, "pid_bus_switch_legs_share_input");
+            assert!(err.to_string().starts_with(&format!("Flow 'f': {message};")), "{err}");
+        }
+        let beside = assembly_of("a", &[shared(), hitless_slot(pid_slot("b", 0x100), essence_slot("c"))]);
+        assert_eq!(code(AssemblyRefusal::over(Some(&held), &beside)), Some("pid_bus_hitless_leg_not_pid"));
+
+        // An edit of the flow, and a whole config, judge over the plan the
+        // node holds for it.
+        let flow = |assembly: FlowAssembly| -> FlowConfig {
+            let mut flow: FlowConfig = serde_json::from_value(serde_json::json!({
+                "id": "f", "name": "f", "input_ids": ["a", "b"], "output_ids": []
+            }))
+            .expect("flow fixture");
+            flow.assembly = Some(assembly);
+            flow
+        };
+        let old = AppConfig { flows: vec![flow(held.clone())], ..Default::default() };
+        let mut new = old.clone();
+        new.flows[0].assembly = Some(repointed.clone());
+        validate_changed_assembly(Some(&old.flows[0]), &new.flows[0]).expect("an edit of the other slot");
+        validate_changed_assemblies(&old, &new).expect("a whole config");
+        new.flows[0].assembly = Some(reordered);
+        assert_eq!(validate_changed_assemblies(&old, &new).map_err(|e| e.code), Err("pid_bus_switch_legs_share_input"));
     }
 
     #[test]
