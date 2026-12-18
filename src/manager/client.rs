@@ -8188,10 +8188,11 @@ mod config_diff_live_flow_tests {
 #[cfg(test)]
 mod refused_add_tests {
     //! An edit that adds an input to a running flow the engine refuses to
-    //! take on (`InputMembershipError`) fails with the engine's code, and the
-    //! input is left out of the flow it saves, as it is out of the flow that
-    //! runs; the rest of the edit is applied and saved, as an input it removes
-    //! is. Driven through `execute_command` against a live `FlowManager`.
+    //! take on as a restart would (`InputMembershipError`,
+    //! `RefusedAdd::CODES`) fails with the engine's code, and the input is
+    //! left out of the flow it saves, as it is out of the flow that runs; the
+    //! rest of the edit is applied and saved, as an input it removes is.
+    //! Driven through `execute_command` against a live `FlowManager`.
     use super::*;
     use crate::stats::collector::StatsCollector;
 
@@ -8402,6 +8403,43 @@ mod refused_add_tests {
     #[tokio::test]
     async fn update_config_restarts_a_flow_without_the_input_the_engine_refused() {
         swap_b_for_c_restarts_without_c("update_config", 29960).await;
+    }
+
+    /// An add the engine refuses only because the running plan reads the
+    /// input as a Hitless leg (`hitless_leg_change_requires_restart`) is not
+    /// refused as a restart would refuse it: the input stays in the saved
+    /// flow, with a Warning, for its next start to bring, and the rest of the
+    /// edit is acked. Here c, a member of f1 by its saved configuration that
+    /// is not running, as the rollback of a failed bind leaves one, comes
+    /// back on an edit that drops b.
+    #[tokio::test]
+    async fn an_add_only_a_restart_would_take_is_kept_in_the_saved_flow() {
+        let mut config = config(29963);
+        let leg = |input: &str| serde_json::json!({ "type": "pid", "input_id": input, "source_pid": 256 });
+        config.flows[0].assembly = Some(
+            serde_json::from_value(serde_json::json!({
+                "kind": "spts",
+                "pcr_source": { "input_id": "a", "pid": 257 },
+                "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                    { "source": { "type": "hitless", "primary": leg("a"), "backup": leg("c") },
+                      "out_pid": 512, "stream_type": 27 },
+                    { "source": { "type": "pid", "input_id": "a", "source_pid": 257 },
+                      "out_pid": 513, "stream_type": 27 }
+                ]}]
+            }))
+            .expect("assembly fixture"),
+        );
+        with_flow(config, |fm, cfg| async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            cfg.write().await.flows[0].input_ids = vec!["a".into(), "b".into(), "c".into()];
+            let mut edited = cfg.read().await.flows[0].clone();
+            edited.input_ids = vec!["a".into(), "c".into()];
+            let body = serde_json::json!({ "flow_id": "f1", "flow": edited });
+            run(&fm, &cfg, dir.path(), "update_flow", body).await.expect("acked");
+            assert_eq!(members(&fm).await, ["a"], "b removed, c not added in place");
+            assert_eq!(cfg.read().await.flows[0].input_ids, ["a", "c"], "c kept for the next start");
+        })
+        .await;
     }
 }
 
@@ -10657,15 +10695,19 @@ fn apply_forced_active(cfg: &mut AppConfig, flow_id: &str, survivor: &str) {
 /// when it was edited (issue #87).
 ///
 /// `refused_adds` are the inputs the new member set adds that the engine
-/// refused to take on with a code of its own ([`FlowRuntime::add_input`]'s
-/// `InputMembershipError`: a Switch leg on another clock than the program it
-/// would play in, `pid_bus_master_clock_mismatch`, among others). A restart
-/// would not take one either — the same check refuses the whole flow at its
-/// start — so the caller leaves each out of the flow it saves, and of any
-/// restart, and fails the command with the engine's code once the rest of
-/// the edit is applied and saved; [`refused_adds_error`]. They used to be
-/// saved as members and the command acked: the flow ran without them and was
-/// refused at its next start.
+/// refused to take on for a reason a restart would refuse too
+/// ([`RefusedAdd::CODES`], from [`FlowRuntime::add_input`]'s
+/// `InputMembershipError`): a Switch leg on another clock than the program it
+/// would play in, `pid_bus_master_clock_mismatch`, which the same check
+/// refuses the whole flow for at its start, and `input_resource_critical`,
+/// while flow starts are gated. The caller leaves each out of the flow it
+/// saves, and of any restart, and fails the command with the engine's code
+/// once the rest of the edit is applied and saved; [`refused_adds_error`].
+/// They used to be saved as members and the command acked: the flow ran
+/// without them and was refused at its next start. A refusal a restart would
+/// not repeat — `hitless_leg_change_requires_restart`, for an input the
+/// running plan reads as a Hitless leg — keeps the Warning every add failure
+/// had, the input left in the saved flow for its next start to bring.
 #[derive(Debug, Default)]
 struct InputDiffOutcome {
     unreconciled: Vec<String>,
@@ -10683,6 +10725,10 @@ struct RefusedAdd {
 }
 
 impl RefusedAdd {
+    /// The `InputMembershipError` codes of an add refused as the flow's
+    /// restart would refuse it.
+    const CODES: [&'static str; 2] = ["pid_bus_master_clock_mismatch", "input_resource_critical"];
+
     /// Leave the refused inputs out of `flow`'s members.
     fn leave_out(refused: &[RefusedAdd], flow: &mut FlowConfig) {
         flow.input_ids
@@ -10728,8 +10774,8 @@ fn refused_adds_error(refused: &[RefusedAdd]) -> CommandError {
 ///
 /// An *addition* that fails is left out of the ids returned, again matching
 /// [`replace_edited_inputs`]: a restart would hit the identical failure having
-/// interrupted the on-air input to get there. One the engine refuses with a
-/// code of its own (`InputMembershipError`) is returned in
+/// interrupted the on-air input to get there. One the engine refuses as a
+/// restart would ([`RefusedAdd::CODES`]) is returned in
 /// [`InputDiffOutcome::refused_adds`], for the caller to leave out of the flow
 /// it saves and fail the command with that code; any other failure is reported
 /// as an operator-visible event, the input left in the saved flow. The one case
@@ -10819,15 +10865,19 @@ async fn diff_inputs(
                     if refusal.code == "input_already_member" {
                         continue;
                     }
-                    // Refused: the engine has raised its events, and the
-                    // caller leaves the input out of what it saves.
-                    refused_adds.push(RefusedAdd {
-                        flow_id: flow_id.to_string(),
-                        input_id: id.to_string(),
-                        code: refusal.code,
-                        message: refusal.message.clone(),
-                    });
-                    continue;
+                    // Refused as a restart would refuse it: the engine has
+                    // raised its events, and the caller leaves the input out
+                    // of what it saves. Any other refusal falls through to
+                    // the Warning below, the input left in the saved flow.
+                    if RefusedAdd::CODES.contains(&refusal.code) {
+                        refused_adds.push(RefusedAdd {
+                            flow_id: flow_id.to_string(),
+                            input_id: id.to_string(),
+                            code: refusal.code,
+                            message: refusal.message.clone(),
+                        });
+                        continue;
+                    }
                 }
                 flow_manager.event_sender().emit_input(
                     EventSeverity::Warning,
