@@ -3387,10 +3387,12 @@ mod tests {
     }
 
     /// An assembled flow started before the input-host flow whose input its
-    /// plan reads — a boot that starts the flows in `config.json` order, with
-    /// the host listed after it — takes the input's demuxer when the host
-    /// starts, and its slots on the input go on air with no plan swap. Up to
-    /// 0.119.0 they stayed dark until its next swap or its restart.
+    /// plan reads — a host started later by `start_flow`, `create_flow` or
+    /// `update_flow`, or enabled by a later whole-config push; up to 0.119.0
+    /// also a boot, which started the flows in `config.json` order — takes
+    /// the input's demuxer when the host starts, and its slots on the input
+    /// go on air with no plan swap. Up to 0.119.0 they stayed dark until its
+    /// next swap or its restart.
     #[tokio::test]
     async fn an_assembled_flow_started_before_its_host_plays_it_once_the_host_starts() {
         let fm = make_fm();

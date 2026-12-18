@@ -3798,9 +3798,14 @@ impl FlowRuntime {
     /// ([`ForeignDemuxers::wanted`]) — `input_id` alone, when given — that it
     /// holds no live one of: the input's flow has started it since this flow
     /// started or swapped onto it (an assembled flow started before its
-    /// input-host flow, as at a boot that starts flows in `config.json`
-    /// order), or started it again (a restart, which ends the demuxer of the
-    /// run before: [`crate::engine::manager::FlowManager::register_input_publisher`]).
+    /// input-host flow: a host started later by `start_flow`, `create_flow`
+    /// or `update_flow`, a host a later whole-config push enables, or one
+    /// flow of a cycle of flows reading each other's inputs, which
+    /// [`crate::config::models::AppConfig::flows_in_start_order`] starts
+    /// ahead of a host it reads; up to 0.119.0 also a boot, which started
+    /// flows in `config.json` order), or started it again (a restart, which
+    /// ends the demuxer of the run before:
+    /// [`crate::engine::manager::FlowManager::register_input_publisher`]).
     /// Those inputs' slots come back on air with no plan swap, and the
     /// assembler is handed each one's PSI catalogue
     /// ([`crate::engine::ts_assembler::PlanCommand::Catalog`]); the slots on
