@@ -8480,8 +8480,8 @@ mod refused_add_tests {
     /// the flow restarted.
     #[tokio::test]
     async fn a_saved_hitless_leg_not_running_joins_its_slot_on_an_edit() {
-        let c_port = 29963 + 2;
-        with_flow(hitless_config(29963), move |fm, cfg| async move {
+        let c_port = 29943 + 2;
+        with_flow(hitless_config(29943), move |fm, cfg| async move {
             let dir = tempfile::tempdir().expect("tempdir");
             let runtime = fm.get_runtime("f1").expect("f1 runs");
             let (merged, merged_pid) = runtime.hitless_bus_key(512);
