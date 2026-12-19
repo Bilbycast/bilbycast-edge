@@ -54,6 +54,24 @@ When the manager sends an `update_config` or `update_flow` command:
      (`flow_fields_requiring_restart`). Metadata — `name`, `media_analysis`, `thumbnail`,
      `thumbnail_interval_secs` — never restarts anything: it is persisted and binds at the
      next flow start
+   - `update_config` takes the flows in start order (disabled first). An input, or an
+     address an input binds, that the push moves from one running flow to another is
+     taken on by the flow gaining it only once the flow holding it (an input of the id,
+     or one binding the address) has let it go at its own turn: the addition, a member's
+     new definition re-pointed onto the address, and the flow's start where it is new,
+     turned on or restarted wait until then. A flow whose input on air goes waits to take
+     it off air while the member to go on air in its place is waiting so, and an input it
+     adds on the address of the input on air is added once that is off air. An assembled
+     flow it starts (new, turned on or restarted) also waits while an input its assembly
+     reads of another flow is still to be added or started there. Flows waiting on each other in a
+     cycle, each to take on air the input the next has on air, are settled by rebuilding
+     the first of them in start order from the pushed config, not by putting on air a
+     standby the push does not flag. What a flow that could not let go leaves waiting
+     raises a Warning `input_held_by_another_flow`. So the input runs on the flow taking
+     it on whichever the config lists first. Up to 0.119.0, where that flow came first, a
+     port-binding input ran on neither flow, and one binding nothing (an SRT caller) ran
+     but was missing from the node's input registry, the push acking success (edge#244).
+     `update_flow` reconciles one flow and holds nothing back
 4. **Tunnels** are compared similarly — only changed tunnels are restarted. Each tunnel the push adds or changes is first held to what `create_tunnel` holds it to (a relay tunnel needs its `tunnel_encryption_key`, a direct one its `tunnel_psk`, both after the node's own are merged back), and a push carrying one that fails is refused whole with `error_code: "validation_error"` before anything is stopped, as `PUT /api/v1/config` refuses it. A tunnel the push leaves as the node holds it is not checked
 5. **Outputs** within a flow are diffed by ID:
    - Removed outputs → hot-removed (other outputs unaffected)
