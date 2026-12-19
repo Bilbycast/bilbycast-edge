@@ -10714,19 +10714,24 @@ mod update_config_input_move_tests {
 
     /// Flow `f1`, assembled from a Switch slot with legs on `a` and `c` and
     /// a PID slot on `a`, gives its standby `b` up to `f2`, listed first, and
-    /// takes on `c`, which the engine refuses (`c`, on its own clock, cannot
-    /// play beside `a`): `f2` holds its addition of `b` back until `f1` lets
-    /// it go, then runs it, and the push applies and saves the rest, `c`
-    /// left out of `f1`, and fails with the engine's code.
+    /// takes on `c` from `f3`, listed after it, which the engine refuses
+    /// (`c`, on its own clock, cannot play beside `a`): `f2` holds its
+    /// addition of `b` back until `f1` lets it go, then runs it, and `f1`
+    /// holds its addition of `c` back until `f3` lets it go, the engine then
+    /// refusing it. The push applies and saves the rest, `c` left out of
+    /// `f1`, and fails with the engine's code, as for an addition made at
+    /// its flow's turn: a held addition refused was saved as a member that
+    /// was not running, and the push acked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_addition_the_engine_refuses_is_left_out() {
         on_a_node(|mut node| async move {
-            let port = 29740;
+            let port = 29820;
             let inputs = serde_json::json!([
                 udp("a", port, true),
                 udp("b", port + 1, false),
                 udp("c", port + 2, false),
-                udp("v", port + 3, true)
+                udp("v", port + 3, true),
+                udp("c0", port + 4, true)
             ]);
             let leg = |input: &str, pid: u16| {
                 serde_json::json!({ "type": "pid", "input_id": input, "source_pid": pid })
@@ -10747,13 +10752,22 @@ mod update_config_input_move_tests {
             };
             node.push(
                 &inputs,
-                serde_json::json!([f1(&["a", "b"]), flow("f2", &["v"])]),
+                serde_json::json!([
+                    f1(&["a", "b"]),
+                    flow("f2", &["v"]),
+                    flow("f3", &["c0", "c"])
+                ]),
             )
             .await;
+            assert!(node.runs("f3", "c").await, "f3 runs c");
             let err = node
                 .push_answer(
                     &inputs,
-                    serde_json::json!([flow("f2", &["v", "b"]), f1(&["a", "c"])]),
+                    serde_json::json!([
+                        flow("f2", &["v", "b"]),
+                        f1(&["a", "c"]),
+                        flow("f3", &["c0"])
+                    ]),
                 )
                 .await
                 .expect_err("c is refused");
@@ -10795,6 +10809,111 @@ mod update_config_input_move_tests {
                 members("f2"),
                 Some(vec!["v".to_string(), "b".to_string()])
             );
+            assert_eq!(
+                node.fm.running_input_ids("f3").await,
+                Some(vec!["c0".to_string()]),
+                "f3 let c go"
+            );
+            assert_eq!(members("f3"), Some(vec!["c0".to_string()]));
+            assert_eq!(
+                node.raised("Input 'c' could not"),
+                Vec::<String>::new(),
+                "the refusal is the command's answer, not a Warning"
+            );
+        })
+        .await;
+    }
+
+    /// What a push still holds back once no flow can let go any more — it
+    /// waits on a flow whose rebuild could not be resolved, which a
+    /// validated config does not reach — is reported, not dropped:
+    /// [`settle_held_back`] leaves an addition not made and makes a start
+    /// anyway, each with a Warning `input_held_by_another_flow` naming the
+    /// flow that still holds the input.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_waits_on_a_flow_that_never_lets_go_is_reported() {
+        on_a_node(|mut node| async move {
+            let port = 29825;
+            let inputs = serde_json::json!([udp("x", port, true), udp("y", port + 1, true)]);
+            node.push(
+                &inputs,
+                serde_json::json!([flow("g", &["x"]), flow("f", &["y"])]),
+            )
+            .await;
+            node.forget_events();
+            let config = node.cfg.read().await.clone();
+            let x = config
+                .inputs
+                .iter()
+                .find(|i| i.id == "x")
+                .expect("x")
+                .clone();
+            let held_by_g = || crate::engine::manager::InputHolder {
+                flow_id: "g".to_string(),
+                input_id: "x".to_string(),
+            };
+            let h: FlowConfig = serde_json::from_value(flow("h", &["x"])).expect("h");
+            let mut held = HeldBack::default();
+            held.adds.push(HeldAdd {
+                flow_id: "f".to_string(),
+                def: x,
+                swap: false,
+                holder: held_by_g(),
+                after_take: false,
+            });
+            held.starts.push(HeldStart {
+                resolved: config.resolve_flow(&h).expect("h resolves"),
+                kind: StartKind::New,
+            });
+            let (mut forced_actives, mut refused_adds) = (Vec::new(), Vec::new());
+            settle_held_back(
+                &node.fm,
+                &WebrtcRegistry::default(),
+                &config,
+                &["g", "f"],
+                &mut held,
+                &mut forced_actives,
+                &mut refused_adds,
+            )
+            .await;
+            assert!(
+                held.adds.is_empty() && held.starts.is_empty(),
+                "nothing left held"
+            );
+            assert!(!node.runs("f", "x").await, "f's addition of x was not made");
+            assert!(node.runs("g", "x").await, "g still runs x");
+            assert!(node.fm.is_running("h"), "h was started anyway");
+            assert_eq!(
+                node.raised("Input 'x' is not running on flow 'f'"),
+                [
+                    "Input 'x' is not running on flow 'f', which the saved configuration lists \
+                     it in: flow 'g' still holds its input 'x'"
+                ],
+            );
+            assert_eq!(
+                node.raised("Flow 'h' was started"),
+                ["Flow 'h' was started with input 'x' while flow 'g' still holds its input 'x'"],
+            );
+            let reported: Vec<_> = node
+                .unread
+                .iter()
+                .filter_map(|e| e.details.as_ref())
+                .filter(|d| d["error_code"] == "input_held_by_another_flow")
+                .map(|d| {
+                    let field = |key: &str| d[key].as_str().unwrap_or_default().to_string();
+                    [
+                        field("flow_id"),
+                        field("holder_flow_id"),
+                        field("holder_input_id"),
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                reported,
+                [["f", "g", "x"], ["h", "g", "x"]],
+                "flow- and holder-scoped"
+            );
+            assert!(forced_actives.is_empty() && refused_adds.is_empty());
         })
         .await;
     }
