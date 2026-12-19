@@ -10720,8 +10720,7 @@ mod update_config_input_move_tests {
     /// holds its addition of `c` back until `f3` lets it go, the engine then
     /// refusing it. The push applies and saves the rest, `c` left out of
     /// `f1`, and fails with the engine's code, as for an addition made at
-    /// its flow's turn: a held addition refused was saved as a member that
-    /// was not running, and the push acked.
+    /// its flow's turn.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_addition_the_engine_refuses_is_left_out() {
         on_a_node(|mut node| async move {
@@ -10922,8 +10921,8 @@ mod update_config_input_move_tests {
     /// `x` to `b`, `b` gives `y` to `c`, `c` gives `z` to `a`. Each waits to
     /// take its input on air off air until it has its new one, a cycle,
     /// settled by rebuilding one of them from the pushed config; the other
-    /// two switch in a Take. Each runs its new input, bound at its first
-    /// try, and the saved config says what is on air.
+    /// two then put their flagged member on air. Each runs its new input,
+    /// bound at its first try, and the saved config says what is on air.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn three_flows_passing_their_inputs_round_each_run_the_next_s() {
         on_a_node(|mut node| async move {
@@ -13822,7 +13821,6 @@ async fn drain_held_back(
 /// not running, which the saved config still lists, with a Warning
 /// `input_held_by_another_flow`, and each start is made anyway, with that
 /// Warning where another flow still holds one of its inputs.
-#[allow(clippy::too_many_arguments)]
 async fn settle_held_back(
     flow_manager: &Arc<FlowManager>,
     webrtc_sessions: &WebrtcRegistry,
@@ -13835,14 +13833,16 @@ async fn settle_held_back(
     loop {
         drain_held_back(flow_manager, webrtc_sessions, new_config, held, forced_actives, refused_adds)
             .await;
-        let Some(first) = held.takes.first() else {
+        let Some(flow_id) = held
+            .takes
+            .iter()
+            .min_by_key(|take| {
+                start_order.iter().position(|id| *id == take.flow_id).unwrap_or(usize::MAX)
+            })
+            .map(|take| take.flow_id.clone())
+        else {
             break;
         };
-        let flow_id = start_order
-            .iter()
-            .find(|id| held.takes.iter().any(|take| take.flow_id == **id))
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| first.flow_id.clone());
         tracing::warn!(
             "Config diff: flows wait on each other to take an input on air — rebuilding flow \
              '{flow_id}' from the pushed configuration"
@@ -14476,9 +14476,9 @@ async fn retry_deferred_add(
 /// input that flow lets go at its turn) is not started once the old one is
 /// out: it is returned as a held swap ([`HeldAdd::swap`]) for
 /// [`drain_held_back`] to start once that flow has let the address go, and
-/// never needs the restart (edge#244). Up to 0.119.0 it was started at once
-/// and, meeting the address bound, dropped from the running flow with a
-/// Warning, whichever flow the push listed first.
+/// never needs the restart (edge#244). Up to 0.119.0, where the flow
+/// re-pointing it came first in start order, it was started at once and,
+/// meeting the address bound, dropped from the running flow with a Warning.
 async fn replace_edited_inputs(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
