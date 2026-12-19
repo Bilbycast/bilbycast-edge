@@ -4327,6 +4327,9 @@ async fn execute_command(
             // push then failing with the engine's code. Collected for the
             // same borrow.
             let mut refused_adds: Vec<RefusedAdd> = Vec::new();
+            // What a flow's turn holds back while another running flow still
+            // holds what it needs; see below.
+            let mut held = HeldBack::default();
 
             // Added or changed flows: the disabled first, then those that run
             // in the order a boot starts them (a flow owning an input another
@@ -4337,12 +4340,29 @@ async fn execute_command(
             // first before the second binds it. Stopped after, the first held
             // the port the second's start needed, and its stop then took the
             // second's input publisher out of the registry.
+            //
+            // A push can also move an input from one running flow to another,
+            // or an address an input binds, and list the flow gaining it
+            // first. That flow adds the input, swaps a member onto the
+            // address, or starts, once the flow holding it (an input of the
+            // id, or one binding the address) has let it go, not before
+            // (edge#244): at the end of every turn what was held back is made
+            // where its holder has let go ([`drain_held_back`]). A flow whose
+            // input on air goes waits to take it off air while the member to
+            // go on air in its place is held back so. Flows waiting on each
+            // other so, each to take on air the input on air in the next,
+            // are settled after the last turn by rebuilding the first of
+            // them in start order ([`settle_held_back`]). Taken on while the
+            // other flow still ran it, a port-binding input met its own port
+            // and ended, and the other flow's removal of it then took the new
+            // owner's input publisher out of the registry.
             let in_start_order: Vec<&FlowConfig> = new_config
                 .flows
                 .iter()
                 .filter(|f| !f.enabled)
                 .chain(new_config.flows_in_start_order())
                 .collect();
+            let start_order: Vec<&str> = in_start_order.iter().map(|f| f.id.as_str()).collect();
             for new_flow in in_start_order {
                 let id = new_flow.id.as_str();
                 let was_running = flow_manager.is_running(id);
@@ -4352,14 +4372,15 @@ async fn execute_command(
                         if new_flow.enabled {
                             tracing::info!("Config diff: creating new flow '{id}'");
                             match new_config.resolve_flow(new_flow) {
-                                Ok(resolved) => match flow_manager.create_flow(resolved).await {
-                                    Ok(_runtime) => {
-                                        #[cfg(feature = "webrtc")]
-                                        register_whip_if_needed(_webrtc_sessions, &_runtime);
-                                        #[cfg(feature = "webrtc")]
-                                        register_whep_if_needed(_webrtc_sessions, &_runtime);
-                                    }
-                                    Err(e) => tracing::warn!("Failed to start new flow '{id}': {e}"),
+                                Ok(resolved) => {
+                                    start_or_hold(
+                                        flow_manager,
+                                        _webrtc_sessions,
+                                        &mut held,
+                                        resolved,
+                                        StartKind::New,
+                                    )
+                                    .await
                                 }
                                 Err(e) => tracing::warn!("Failed to resolve new flow '{id}': {e}"),
                             }
@@ -4377,14 +4398,15 @@ async fn execute_command(
                             // Was stopped, now enabled → start
                             tracing::info!("Config diff: enabling flow '{id}'");
                             match new_config.resolve_flow(new_flow) {
-                                Ok(resolved) => match flow_manager.create_flow(resolved).await {
-                                    Ok(_runtime) => {
-                                        #[cfg(feature = "webrtc")]
-                                        register_whip_if_needed(_webrtc_sessions, &_runtime);
-                                        #[cfg(feature = "webrtc")]
-                                        register_whep_if_needed(_webrtc_sessions, &_runtime);
-                                    }
-                                    Err(e) => tracing::warn!("Failed to start flow '{id}': {e}"),
+                                Ok(resolved) => {
+                                    start_or_hold(
+                                        flow_manager,
+                                        _webrtc_sessions,
+                                        &mut held,
+                                        resolved,
+                                        StartKind::Enabled,
+                                    )
+                                    .await
                                 }
                                 Err(e) => tracing::warn!("Failed to resolve flow '{id}': {e}"),
                             }
@@ -4452,9 +4474,11 @@ async fn execute_command(
                                     &edited_inputs,
                                     &old_config.inputs,
                                 );
-                            let unswappable_inputs =
+                            // A new definition another running flow still
+                            // holds the address of is held back, not swapped.
+                            let (unswappable_inputs, held_swaps) =
                                 if edited_inputs.is_empty() || restart_covers_edits {
-                                    edited_inputs.clone()
+                                    (edited_inputs.clone(), Vec::new())
                                 } else {
                                     replace_edited_inputs(
                                         flow_manager,
@@ -4465,6 +4489,9 @@ async fn execute_command(
                                     )
                                     .await
                                 };
+                            let swaps_held: std::collections::HashSet<String> =
+                                held_swaps.iter().map(|swap| swap.def.id.clone()).collect();
+                            held.adds.extend(held_swaps);
                             let force_restart = input_touches_hitless
                                 || flow_restart_required
                                 || !unswappable_inputs.is_empty();
@@ -4486,15 +4513,17 @@ async fn execute_command(
                                     unswappable_inputs.join(", ")
                                 );
                                 let _ = flow_manager.destroy_flow(id).await;
+                                held.purge(id);
                                 match new_config.resolve_flow(new_flow) {
-                                    Ok(resolved) => match flow_manager.create_flow(resolved).await {
-                                        Ok(_runtime) => {
-                                            #[cfg(feature = "webrtc")]
-                                            register_whip_if_needed(_webrtc_sessions, &_runtime);
-                                            #[cfg(feature = "webrtc")]
-                                            register_whep_if_needed(_webrtc_sessions, &_runtime);
-                                        }
-                                        Err(e) => tracing::warn!("Failed to restart flow '{id}': {e}"),
+                                    Ok(resolved) => {
+                                        start_or_hold(
+                                            flow_manager,
+                                            _webrtc_sessions,
+                                            &mut held,
+                                            resolved,
+                                            StartKind::Restart,
+                                        )
+                                        .await
                                     }
                                     Err(e) => tracing::warn!("Failed to resolve flow '{id}': {e}"),
                                 }
@@ -4506,19 +4535,26 @@ async fn execute_command(
                                     old_flow.output_ids.len(),
                                     new_flow.output_ids.len(),
                                 );
-                                let InputDiffOutcome {
-                                    unreconciled,
-                                    forced_active,
-                                    refused_adds: refused,
-                                } = diff_inputs(
+                                let (
+                                    InputDiffOutcome {
+                                        unreconciled,
+                                        forced_active,
+                                        refused_adds: refused,
+                                    },
+                                    held_adds,
+                                    waiting,
+                                ) = reconcile_inputs(
                                     flow_manager,
                                     id,
                                     &new_flow.input_ids,
                                     &new_config.inputs,
                                     _webrtc_sessions,
+                                    Some(&swaps_held),
                                 )
                                 .await;
                                 refused_adds.extend(refused);
+                                held.adds.extend(held_adds);
+                                held.takes.extend(waiting);
                                 // Same write-back as the per-flow route. This
                                 // one matters more: `new_config` is what gets
                                 // persisted below, so without it the drift
@@ -4577,75 +4613,40 @@ async fn execute_command(
                                 tracing::warn!(
                                     "Config diff: flow '{id}' restarting — {why}"
                                 );
-                                // Resolve BEFORE destroying. A config push
-                                // touches every flow and cannot abort on
-                                // one of them, so a rebuild that was never
-                                // going to resolve has to leave the flow
-                                // running rather than take it off air on
-                                // the way to finding that out. Without the
-                                // inputs the engine refused to add, as it is
-                                // saved: its start would refuse them too, and
-                                // the whole flow with them.
-                                let mut rebuilt = new_flow.clone();
-                                RefusedAdd::leave_out(&refused_adds, &mut rebuilt);
-                                match new_config.resolve_flow(&rebuilt) {
-                                    Ok(resolved) => {
-                                        let _ = flow_manager.destroy_flow(id).await;
-                                        match flow_manager.create_flow(resolved).await {
-                                            Ok(_runtime) => {
-                                                #[cfg(feature = "webrtc")]
-                                                register_whip_if_needed(
-                                                    _webrtc_sessions,
-                                                    &_runtime,
-                                                );
-                                                #[cfg(feature = "webrtc")]
-                                                register_whep_if_needed(
-                                                    _webrtc_sessions,
-                                                    &_runtime,
-                                                );
-                                            }
-                                            // This push still persists and
-                                            // still acks success, so a line
-                                            // in the journal is not enough:
-                                            // the flow is off air and only
-                                            // an event says so.
-                                            Err(e) => {
-                                                tracing::error!(
-                                                    "Config diff: flow '{id}' failed to restart after an unreconciled diff: {e}"
-                                                );
-                                                flow_manager.event_sender().emit_flow(
-                                                    EventSeverity::Critical,
-                                                    category::FLOW,
-                                                    format!(
-                                                        "Flow '{id}' was stopped to apply a configuration change and could not be \
-                                                         restarted: {e}"
-                                                    ),
-                                                    id,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Config diff: flow '{id}' could not be resolved for restart: {e} — left running on its previous configuration"
-                                        );
-                                        flow_manager.event_sender().emit_flow(
-                                            EventSeverity::Critical,
-                                            category::FLOW,
-                                            format!(
-                                                "Flow '{id}' is still running the inputs and outputs the pushed configuration \
-                                                 replaced, and that configuration could not be resolved to restart it: {e}"
-                                            ),
-                                            id,
-                                        );
-                                    }
-                                }
+                                rebuild_flow(
+                                    flow_manager,
+                                    _webrtc_sessions,
+                                    &new_config,
+                                    new_flow,
+                                    &refused_adds,
+                                    &mut held,
+                                )
+                                .await;
                             }
                         }
                         // else: !was_running && !should_run → no-op
                     }
                 }
+                drain_held_back(
+                    flow_manager,
+                    _webrtc_sessions,
+                    &new_config,
+                    &mut held,
+                    &mut forced_actives,
+                    &mut refused_adds,
+                )
+                .await;
             }
+            settle_held_back(
+                flow_manager,
+                _webrtc_sessions,
+                &new_config,
+                &start_order,
+                &mut held,
+                &mut forced_actives,
+                &mut refused_adds,
+            )
+            .await;
 
             // Now that `new_flow_map`'s borrow is done, record every forced Take
             // into the config that is about to be written. Without this the push
@@ -9840,6 +9841,2218 @@ mod update_config_start_order_tests {
 }
 
 #[cfg(test)]
+mod update_config_input_move_tests {
+    //! A whole-config push that moves an input from one running flow to
+    //! another, both enabled before and after (edge#244), leaves the input
+    //! running on the flow that gains it and registered as the node's
+    //! publisher of it, whichever of the two the push lists first: the flow
+    //! gaining it holds the addition (or its start) back until the flow
+    //! holding it has let it go. The flow listed first used to take the
+    //! input on while the other still ran it: a port-binding input then met
+    //! its own port and ended, and the other flow's removal of it took the
+    //! new owner's publisher out of the registry.
+    use super::*;
+    use crate::manager::events::Event;
+    use crate::stats::collector::StatsCollector;
+
+    /// A node of its own, and the events it raises.
+    struct Node {
+        fm: Arc<FlowManager>,
+        tm: Arc<TunnelManager>,
+        cfg: Arc<RwLock<AppConfig>>,
+        dir: tempfile::TempDir,
+        events: tokio::sync::mpsc::Receiver<Event>,
+        /// Events read and not yet asked for, oldest first.
+        unread: Vec<Event>,
+    }
+
+    impl Node {
+        /// Push a whole config of `inputs` and `flows`, as the manager does.
+        async fn push(&self, inputs: &serde_json::Value, flows: serde_json::Value) {
+            self.push_answer(inputs, flows).await.expect("the push");
+        }
+
+        /// [`Self::push`], answering as the command does.
+        async fn push_answer(
+            &self,
+            inputs: &serde_json::Value,
+            flows: serde_json::Value,
+        ) -> Result<Option<serde_json::Value>, CommandError> {
+            self.push_with_outputs(inputs, &serde_json::json!([]), flows).await
+        }
+
+        /// [`Self::push_answer`] of a config with `outputs` too.
+        async fn push_with_outputs(
+            &self,
+            inputs: &serde_json::Value,
+            outputs: &serde_json::Value,
+            flows: serde_json::Value,
+        ) -> Result<Option<serde_json::Value>, CommandError> {
+            let mut config = serde_json::to_value(AppConfig::default()).expect("serialise");
+            config["inputs"] = inputs.clone();
+            config["outputs"] = outputs.clone();
+            config["flows"] = flows;
+            execute_command(
+                "update_config",
+                &serde_json::json!({ "config": config }),
+                &self.fm,
+                &self.tm,
+                &self.cfg,
+                &self.dir.path().join("config.json"),
+                &self.dir.path().join("secrets.json"),
+                &WebrtcRegistry::default(),
+            )
+            .await
+        }
+
+        /// The messages of the events raised so far that start with `text`.
+        fn raised(&mut self, text: &str) -> Vec<String> {
+            while let Ok(e) = self.events.try_recv() {
+                self.unread.push(e);
+            }
+            self.unread
+                .iter()
+                .filter(|e| e.message.starts_with(text))
+                .map(|e| e.message.clone())
+                .collect()
+        }
+
+        /// Forget the events raised so far.
+        fn forget_events(&mut self) {
+            while self.events.try_recv().is_ok() {}
+            self.unread.clear();
+        }
+
+        /// Where among the events raised so far, and not read since, the
+        /// first with message `message` is.
+        fn raised_at(&mut self, message: &str) -> Option<usize> {
+            while let Ok(e) = self.events.try_recv() {
+                self.unread.push(e);
+            }
+            self.unread.iter().position(|e| e.message == message)
+        }
+
+        /// Whether flow `flow` runs input `input`.
+        async fn runs(&self, flow: &str, input: &str) -> bool {
+            self.fm
+                .running_input_ids(flow)
+                .await
+                .is_some_and(|ids| ids.iter().any(|id| id == input))
+        }
+
+        /// The category of the first event `flow`'s UDP input `input` on
+        /// `port` raised about its bind, waited for 5 s at most: `udp` when it
+        /// listens, `port_conflict` when it met its port bound. Events about
+        /// other binds are kept for a later call, so binds made on tasks of
+        /// their own can be asked about in any order. The listening event
+        /// names the flow and the port, not the input, so one another input
+        /// of the flow raised on that port is taken for it unless read first.
+        async fn udp_bind(&mut self, flow: &str, input: &str, port: u16) -> Option<String> {
+            let listening = format!("UDP input listening on 127.0.0.1:{port}");
+            let about = |e: &Event| {
+                e.flow_id.as_deref() == Some(flow)
+                    && (e.message == listening
+                        || (e.category == category::PORT_CONFLICT
+                            && e.input_id.as_deref() == Some(input)))
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(e) = self.events.try_recv() {
+                    self.unread.push(e);
+                }
+                if let Some(at) = self.unread.iter().position(about) {
+                    return Some(self.unread.remove(at).category);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// The input flow `flow` has on air.
+        fn on_air(&self, flow: &str) -> String {
+            let runtime = self.fm.get_runtime(flow).expect("the flow runs");
+            runtime.active_input_tx.borrow().clone()
+        }
+
+        /// Each input's `active` flag in the saved config.
+        async fn flags(&self) -> Vec<(String, bool)> {
+            let cfg = self.cfg.read().await;
+            cfg.inputs
+                .iter()
+                .map(|i| (i.id.clone(), i.active))
+                .collect()
+        }
+    }
+
+    /// Run `checks` on a node of their own, then stop its flows whether they
+    /// pass or not: a running input's thread would hold the test runtime's
+    /// shutdown for ever.
+    async fn on_a_node<F, Fut>(checks: F)
+    where
+        F: FnOnce(Node) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (event_sender, events) = crate::manager::events::event_channel();
+        let fm = Arc::new(FlowManager::new(
+            Arc::new(StatsCollector::new()),
+            false,
+            event_sender.clone(),
+            Arc::new(SystemResourceState::new()),
+            None,
+            None,
+            #[cfg(all(feature = "display", target_os = "linux"))]
+            crate::display::claim_registry::DisplayClaimRegistry::new(),
+            #[cfg(feature = "webrtc")]
+            None,
+        ));
+        let node = Node {
+            fm: fm.clone(),
+            tm: Arc::new(TunnelManager::new(event_sender)),
+            cfg: Arc::new(RwLock::new(AppConfig::default())),
+            dir: tempfile::tempdir().expect("tempdir"),
+            events,
+            unread: Vec::new(),
+        };
+        let outcome = tokio::spawn(checks(node)).await;
+        fm.stop_all().await;
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
+    }
+
+    fn udp(id: &str, port: u16, active: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": id, "type": "udp", "active": active,
+            "bind_addr": format!("127.0.0.1:{port}")
+        })
+    }
+
+    fn flow(id: &str, input_ids: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": id, "enabled": true, "input_ids": input_ids, "output_ids": []
+        })
+    }
+
+    /// Flow `a` gives its standby UDP input `x` up to flow `b`, which the
+    /// second push lists first or second.
+    async fn move_a_udp_input(port: u16, gaining_flow_first: bool) {
+        on_a_node(move |mut node| async move {
+            let inputs = serde_json::json!([
+                udp("w", port, true),
+                udp("x", port + 1, false),
+                udp("v", port + 2, true)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([flow("a", &["w", "x"]), flow("b", &["v"])]),
+            )
+            .await;
+            let (a, b) = (flow("a", &["w"]), flow("b", &["v", "x"]));
+            let flows = if gaining_flow_first {
+                serde_json::json!([b, a])
+            } else {
+                serde_json::json!([a, b])
+            };
+            node.push(&inputs, flows).await;
+            assert!(!node.runs("a", "x").await, "a gave x up");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert!(
+                node.fm.psi_catalog_for_input("x").is_some(),
+                "x has a publisher"
+            );
+            assert_eq!(
+                node.udp_bind("b", "x", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_input_moved_to_a_flow_listed_ahead_runs_there() {
+        move_a_udp_input(29975, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_input_moved_to_a_flow_listed_after_runs_there() {
+        move_a_udp_input(29773, false).await;
+    }
+
+    /// An SRT caller binds nothing, so it ran on the flow taking it on
+    /// either way. What it lost was its entry in the publisher registry,
+    /// which the flow giving it up took out after the other had made it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_srt_caller_moved_to_a_flow_listed_ahead_stays_registered() {
+        on_a_node(|node| async move {
+            let inputs = serde_json::json!([
+                udp("w", 29776, true),
+                {
+                    "id": "x", "name": "x", "type": "srt", "active": false,
+                    "mode": "caller", "remote_addr": "127.0.0.1:29778"
+                },
+                udp("v", 29777, true)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([flow("a", &["w", "x"]), flow("b", &["v"])]),
+            )
+            .await;
+            node.push(
+                &inputs,
+                serde_json::json!([flow("b", &["v", "x"]), flow("a", &["w"])]),
+            )
+            .await;
+            assert!(!node.runs("a", "x").await, "a gave x up");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert!(
+                node.fm.psi_catalog_for_input("x").is_some(),
+                "x has a publisher"
+            );
+            assert!(
+                node.fm.subscribe_input("x").is_some(),
+                "x is in the publisher registry"
+            );
+        })
+        .await;
+    }
+
+    /// Two flows trading standby inputs: whichever is listed first takes on
+    /// an input the other still runs, so no order of the flows serves. The
+    /// one listed first holds its addition back until the other has let the
+    /// input go, and neither is restarted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_flows_swapping_inputs_each_run_the_other_s() {
+        on_a_node(|mut node| async move {
+            let inputs = serde_json::json!([
+                udp("w", 29779, true),
+                udp("x", 29780, false),
+                udp("v", 29781, true),
+                udp("y", 29782, false)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([flow("a", &["w", "x"]), flow("b", &["v", "y"])]),
+            )
+            .await;
+            let (a, b) = (
+                node.fm.get_runtime("a").expect("a runs"),
+                node.fm.get_runtime("b").expect("b runs"),
+            );
+            node.push(
+                &inputs,
+                serde_json::json!([flow("b", &["v", "x"]), flow("a", &["w", "y"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&a, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert!(
+                Arc::ptr_eq(&b, &node.fm.get_runtime("b").expect("b runs")),
+                "b was not restarted"
+            );
+            for (owner, input, port) in [("b", "x", 29780), ("a", "y", 29782)] {
+                assert!(node.runs(owner, input).await, "{owner} runs {input}");
+                assert!(
+                    node.fm.psi_catalog_for_input(input).is_some(),
+                    "{input} has a publisher"
+                );
+                assert_eq!(
+                    node.udp_bind(owner, input, port).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Two flows trading the one input each has, on air: one of them is
+    /// restarted, and the other switches to its new input in a Take. Each
+    /// holds its addition of the other's input back, and its removal of its
+    /// own input on air waits for that addition: a cycle, which is settled
+    /// by rebuilding `b`, first in start order, from the pushed config. Its
+    /// start waits while `a` holds `x`; `a` then takes `y` on, puts it on air
+    /// in place of `x` and lets `x` go, and `b` starts with `x`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_flows_swapping_their_only_inputs_each_run_the_other_s() {
+        on_a_node(|mut node| async move {
+            let inputs = serde_json::json!([udp("x", 29988, true), udp("y", 29989, true)]);
+            node.push(
+                &inputs,
+                serde_json::json!([flow("a", &["x"]), flow("b", &["y"])]),
+            )
+            .await;
+            let (a, b) = (
+                node.fm.get_runtime("a").expect("a runs"),
+                node.fm.get_runtime("b").expect("b runs"),
+            );
+            node.push(
+                &inputs,
+                serde_json::json!([flow("b", &["x"]), flow("a", &["y"])]),
+            )
+            .await;
+            let a_after = node.fm.get_runtime("a").expect("a runs");
+            let b_after = node.fm.get_runtime("b").expect("b runs");
+            assert!(Arc::ptr_eq(&a, &a_after), "a was not restarted");
+            assert!(!Arc::ptr_eq(&b, &b_after), "b was restarted");
+            assert_eq!(node.on_air("a"), "y", "a has y on air");
+            for (owner, input, port) in [("b", "x", 29988), ("a", "y", 29989)] {
+                assert!(node.runs(owner, input).await, "{owner} runs {input}");
+                assert!(
+                    node.fm.psi_catalog_for_input(input).is_some(),
+                    "{input} has a publisher"
+                );
+                assert_eq!(
+                    node.udp_bind(owner, input, port).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Flow `b`, new or turned on by the push and listed ahead of flow `a`,
+    /// starts with the standby input `x` that `a` gives up.
+    async fn start_a_flow_on_a_moved_input(port: u16, b_was_disabled: bool) {
+        on_a_node(move |mut node| async move {
+            let inputs = serde_json::json!([
+                udp("w", port, true),
+                udp("x", port + 1, false),
+                udp("v", port + 2, true)
+            ]);
+            let mut first = vec![flow("a", &["w", "x"])];
+            if b_was_disabled {
+                let mut b = flow("b", &["v", "x"]);
+                b["enabled"] = serde_json::json!(false);
+                first.push(b);
+            }
+            node.push(&inputs, serde_json::json!(first)).await;
+            node.push(
+                &inputs,
+                serde_json::json!([flow("b", &["v", "x"]), flow("a", &["w"])]),
+            )
+            .await;
+            assert!(!node.runs("a", "x").await, "a gave x up");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert!(
+                node.fm.psi_catalog_for_input("x").is_some(),
+                "x has a publisher"
+            );
+            assert_eq!(
+                node.udp_bind("b", "x", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_flow_listed_ahead_starts_on_an_input_moved_to_it() {
+        start_a_flow_on_a_moved_input(29990, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_turned_on_listed_ahead_starts_on_an_input_moved_to_it() {
+        start_a_flow_on_a_moved_input(29993, true).await;
+    }
+
+    fn flags_of(flags: &[(&str, bool)]) -> Vec<(String, bool)> {
+        flags
+            .iter()
+            .map(|(id, active)| (id.to_string(), *active))
+            .collect()
+    }
+
+    /// Flow `a`'s on-air input `x` moves to flow `b`; `a` keeps its standby
+    /// `w` and gains `y`, which the push flags active. `a` puts `y` on air in
+    /// a Take, as the push asks, whichever flow is listed first. With `b`
+    /// listed ahead, `b` holds its addition of `x` back until `a` has let it
+    /// go.
+    async fn move_the_input_on_air(port: u16, gaining_flow_first: bool) {
+        on_a_node(move |node| async move {
+            let inputs = |y_active| {
+                serde_json::json!([
+                    udp("x", port, true),
+                    udp("w", port + 1, false),
+                    udp("v", port + 2, true),
+                    udp("y", port + 3, y_active)
+                ])
+            };
+            node.push(
+                &inputs(false),
+                serde_json::json!([flow("a", &["x", "w"]), flow("b", &["v"])]),
+            )
+            .await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            assert_eq!(node.on_air("a"), "x");
+            let (a, b) = (flow("a", &["w", "y"]), flow("b", &["v", "x"]));
+            let flows = if gaining_flow_first {
+                serde_json::json!([b, a])
+            } else {
+                serde_json::json!([a, b])
+            };
+            node.push(&inputs(true), flows).await;
+            let after = node.fm.get_runtime("a").expect("a runs");
+            assert!(Arc::ptr_eq(&before, &after), "a was not restarted");
+            assert_eq!(
+                node.on_air("a"),
+                "y",
+                "a has on air the member the push flags"
+            );
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert!(
+                node.fm.psi_catalog_for_input("x").is_some(),
+                "x has a publisher"
+            );
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", false), ("w", false), ("v", true), ("y", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_on_air_moved_ahead_hands_air_to_the_member_the_push_flags() {
+        move_the_input_on_air(29700, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_on_air_moved_after_hands_air_to_the_member_the_push_flags() {
+        move_the_input_on_air(29704, false).await;
+    }
+
+    /// Flow `a`'s only input `x`, on air, moves to flow `b`, and `a` gains `y`
+    /// in its place: `a` puts `y` on air in a Take, with no restart,
+    /// whichever flow is listed first. With `b` listed ahead, `b` holds its
+    /// addition of `x` back until `a` has let it go.
+    async fn replace_the_only_input_moved(port: u16, gaining_flow_first: bool) {
+        on_a_node(move |mut node| async move {
+            let inputs = |y_active| {
+                serde_json::json!([
+                    udp("x", port, true),
+                    udp("v", port + 1, true),
+                    udp("y", port + 2, y_active)
+                ])
+            };
+            node.push(
+                &inputs(false),
+                serde_json::json!([flow("a", &["x"]), flow("b", &["v"])]),
+            )
+            .await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            let (a, b) = (flow("a", &["y"]), flow("b", &["v", "x"]));
+            let flows = if gaining_flow_first {
+                serde_json::json!([b, a])
+            } else {
+                serde_json::json!([a, b])
+            };
+            node.push(&inputs(true), flows).await;
+            let after = node.fm.get_runtime("a").expect("a runs");
+            assert!(Arc::ptr_eq(&before, &after), "a was not restarted");
+            assert_eq!(node.on_air("a"), "y", "a has y on air");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert!(
+                node.fm.psi_catalog_for_input("x").is_some(),
+                "x has a publisher"
+            );
+            assert_eq!(
+                node.udp_bind("b", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_giving_its_only_input_up_ahead_takes_its_replacement_on_air() {
+        replace_the_only_input_moved(29708, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_giving_its_only_input_up_after_takes_its_replacement_on_air() {
+        replace_the_only_input_moved(29711, false).await;
+    }
+
+    /// Flow `a`'s on-air input `x` moves to flow `b`, listed ahead, and the
+    /// push moves `a`'s standby `w` to another port: `w` is swapped in place
+    /// before it is put on air in `x`'s place, as when `a` is listed first,
+    /// with no restart, and `b` adds `x` once `a` has let it go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edited_member_takes_air_from_an_input_moved_ahead() {
+        on_a_node(|mut node| async move {
+            let inputs = |w_port: u16| {
+                serde_json::json!([
+                    udp("x", 29714, true),
+                    udp("w", w_port, false),
+                    udp("v", 29716, true)
+                ])
+            };
+            node.push(
+                &inputs(29715),
+                serde_json::json!([flow("a", &["x", "w"]), flow("b", &["v"])]),
+            )
+            .await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &inputs(29717),
+                serde_json::json!([flow("b", &["v", "x"]), flow("a", &["w"])]),
+            )
+            .await;
+            let after = node.fm.get_runtime("a").expect("a runs");
+            assert!(Arc::ptr_eq(&before, &after), "a was not restarted");
+            assert_eq!(node.on_air("a"), "w", "a has w on air");
+            assert_eq!(
+                node.udp_bind("a", "w", 29717).await.as_deref(),
+                Some(category::UDP),
+                "a's w binds its new port"
+            );
+            assert!(node.runs("b", "x").await, "b runs x");
+        })
+        .await;
+    }
+
+    /// As [`move_the_input_on_air`], `b` listed ahead, with a change `a` is
+    /// restarted for: `a` comes back from the pushed config with `y` on air,
+    /// and the saved config says so, and `b` adds `x` once `a`'s restart has
+    /// let it go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_restarted_after_giving_its_input_on_air_up_saves_what_is_on_air() {
+        on_a_node(|node| async move {
+            let inputs = |y_active| {
+                serde_json::json!([
+                    udp("x", 29718, true),
+                    udp("w", 29719, false),
+                    udp("v", 29720, true),
+                    udp("y", 29721, y_active)
+                ])
+            };
+            node.push(
+                &inputs(false),
+                serde_json::json!([flow("a", &["x", "w"]), flow("b", &["v"])]),
+            )
+            .await;
+            let mut a = flow("a", &["w", "y"]);
+            a["content_analysis"] = serde_json::json!({ "lite": true });
+            node.push(
+                &inputs(true),
+                serde_json::json!([flow("b", &["v", "x"]), a]),
+            )
+            .await;
+            assert_eq!(node.on_air("a"), "y", "a has y on air");
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", false), ("w", false), ("v", true), ("y", true)]),
+                "the saved config says what is on air"
+            );
+            assert!(node.runs("b", "x").await, "b runs x");
+        })
+        .await;
+    }
+
+    /// Flow `a`'s only input `x`, on air, moves to flow `b`, listed first,
+    /// and `a` takes on `y` in its place from flow `g`, which keeps its own
+    /// `g0`: `a` puts `y` on air in a Take, with no restart, whether `g` is
+    /// listed after `a` or ahead of it. Listed after, `g` still holds `y` at
+    /// `a`'s turn, so `a` holds its addition of `y` back and its removal of
+    /// `x` waits for it; once `g` lets `y` go, `a` adds it, puts it on air
+    /// and lets `x` go, and `b` then adds `x`.
+    async fn take_air_from_a_chained_move(port: u16, giver_of_y_last: bool) {
+        on_a_node(move |mut node| async move {
+            let inputs = |y_active| {
+                serde_json::json!([
+                    udp("x", port, true),
+                    udp("v", port + 1, true),
+                    udp("g0", port + 2, true),
+                    udp("y", port + 3, y_active)
+                ])
+            };
+            node.push(
+                &inputs(false),
+                serde_json::json!([
+                    flow("a", &["x"]),
+                    flow("b", &["v"]),
+                    flow("g", &["g0", "y"])
+                ]),
+            )
+            .await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            let (a, b, g) = (
+                flow("a", &["y"]),
+                flow("b", &["v", "x"]),
+                flow("g", &["g0"]),
+            );
+            let flows = if giver_of_y_last {
+                serde_json::json!([b, a, g])
+            } else {
+                serde_json::json!([b, g, a])
+            };
+            node.push(&inputs(true), flows).await;
+            let after = node.fm.get_runtime("a").expect("a runs");
+            assert!(Arc::ptr_eq(&before, &after), "a was not restarted");
+            assert_eq!(node.on_air("a"), "y", "a has y on air");
+            assert!(!node.runs("g", "y").await, "g gave y up");
+            for (owner, input, at) in [("b", "x", port), ("a", "y", port + 3)] {
+                assert!(node.runs(owner, input).await, "{owner} runs {input}");
+                assert!(
+                    node.fm.psi_catalog_for_input(input).is_some(),
+                    "{input} has a publisher"
+                );
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", false), ("v", true), ("g0", true), ("y", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_taking_air_from_a_flow_listed_after_it_is_not_restarted() {
+        take_air_from_a_chained_move(29722, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_taking_air_from_a_flow_listed_ahead_of_it_is_not_restarted() {
+        take_air_from_a_chained_move(29726, false).await;
+    }
+
+    /// The inputs of [`a_flow_takes_air_on_the_port_another_flow_lets_go`]
+    /// before the push, from `port`: flow `a` runs `x` (on air) and `w`, `b`
+    /// runs `v`, and `c` runs `c0` (on air) and `q`, on `port + 4`.
+    fn ports_in_use(port: u16) -> serde_json::Value {
+        serde_json::json!([
+            udp("x", port, true),
+            udp("w", port + 1, false),
+            udp("v", port + 2, true),
+            udp("c0", port + 3, true),
+            udp("q", port + 4, false)
+        ])
+    }
+
+    /// Flow `a`'s on-air input `x` moves to flow `b`, listed first, and `a`
+    /// takes on a new input `z`, flagged active, on the port of `q`, an input
+    /// of flow `c` the push deletes. `c` lets `q` go at its turn, ahead of
+    /// `a`'s, so `z` binds its port at its first try and `a` puts it on air
+    /// in `x`'s place, as the push asks, with no restart; `b` adds `x` once
+    /// `a` has let it go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_takes_air_on_the_port_another_flow_lets_go() {
+        on_a_node(|mut node| async move {
+            let port = 29730;
+            node.push(
+                &ports_in_use(port),
+                serde_json::json!([
+                    flow("a", &["x", "w"]),
+                    flow("b", &["v"]),
+                    flow("c", &["c0", "q"])
+                ]),
+            )
+            .await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            let mut inputs = ports_in_use(port);
+            inputs[4] = udp("z", port + 4, true);
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("b", &["v", "x"]),
+                    flow("c", &["c0"]),
+                    flow("a", &["w", "z"])
+                ]),
+            )
+            .await;
+            let after = node.fm.get_runtime("a").expect("a runs");
+            assert!(Arc::ptr_eq(&before, &after), "a was not restarted");
+            assert_eq!(
+                node.udp_bind("a", "z", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "a's z binds its port"
+            );
+            assert_eq!(
+                node.on_air("a"),
+                "z",
+                "a has on air the member the push flags"
+            );
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[
+                    ("x", false),
+                    ("w", false),
+                    ("v", true),
+                    ("c0", true),
+                    ("z", true)
+                ]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    /// As [`a_flow_takes_air_on_the_port_another_flow_lets_go`], but `a`
+    /// keeps only `w`, moved to `q`'s port: `w` is swapped in place on its
+    /// new port and put on air in `x`'s place, with no restart and no
+    /// Warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edited_member_takes_air_on_the_port_another_flow_lets_go() {
+        on_a_node(|mut node| async move {
+            let port = 29735;
+            node.push(
+                &ports_in_use(port),
+                serde_json::json!([
+                    flow("a", &["x", "w"]),
+                    flow("b", &["v"]),
+                    flow("c", &["c0", "q"])
+                ]),
+            )
+            .await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            let mut inputs = ports_in_use(port);
+            inputs[1] = udp("w", port + 4, false);
+            inputs.as_array_mut().expect("inputs").truncate(4);
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("b", &["v", "x"]),
+                    flow("c", &["c0"]),
+                    flow("a", &["w"])
+                ]),
+            )
+            .await;
+            let after = node.fm.get_runtime("a").expect("a runs");
+            assert!(Arc::ptr_eq(&before, &after), "a was not restarted");
+            assert_eq!(
+                node.udp_bind("a", "w", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "a's w binds its new port"
+            );
+            assert_eq!(node.on_air("a"), "w", "a has w on air");
+            assert_eq!(
+                node.raised("Input 'w' could not restart"),
+                Vec::<String>::new(),
+                "no Warning that w was dropped"
+            );
+            assert!(node.runs("b", "x").await, "b runs x");
+        })
+        .await;
+    }
+
+    /// Flow `a` gives its standby `x` up to flow `b`, listed first, and
+    /// replaces its standby `s` with `t` on the same port. An addition on the
+    /// address of an input its own flow lets go is not held back: `a` adds
+    /// `t` before it lets `s` go, so `t` meets the port bound and is rolled
+    /// back, and is added again once `s` has gone, as on a push moving
+    /// nothing, with no restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_addition_on_its_own_flow_s_outgoing_port_is_retried_after_the_removal() {
+        on_a_node(|mut node| async move {
+            let port = 29755;
+            let inputs = |last: &str| {
+                serde_json::json!([
+                    udp("w", port, true),
+                    udp("x", port + 1, false),
+                    udp(last, port + 2, false),
+                    udp("v", port + 3, true)
+                ])
+            };
+            node.push(
+                &inputs("s"),
+                serde_json::json!([flow("a", &["w", "x", "s"]), flow("b", &["v"])]),
+            )
+            .await;
+            // Read now: the event names the flow and the port, not the input.
+            assert_eq!(
+                node.udp_bind("a", "s", port + 2).await.as_deref(),
+                Some(category::UDP),
+                "a's s binds the port"
+            );
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &inputs("t"),
+                serde_json::json!([flow("b", &["v", "x"]), flow("a", &["w", "t"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert_eq!(
+                node.udp_bind("a", "t", port + 2).await.as_deref(),
+                Some(category::PORT_CONFLICT),
+                "t met s's port"
+            );
+            assert_eq!(
+                node.udp_bind("a", "t", port + 2).await.as_deref(),
+                Some(category::UDP),
+                "once s is gone, t binds it"
+            );
+            assert!(node.runs("a", "t").await, "a runs t");
+            assert!(!node.runs("a", "s").await, "a let s go");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.udp_bind("b", "x", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port"
+            );
+        })
+        .await;
+    }
+
+    /// Flow `f1`, assembled from a Switch slot with legs on `a` and `c` and
+    /// a PID slot on `a`, gives its standby `b` up to `f2`, listed first, and
+    /// takes on `c`, which the engine refuses (`c`, on its own clock, cannot
+    /// play beside `a`): `f2` holds its addition of `b` back until `f1` lets
+    /// it go, then runs it, and the push applies and saves the rest, `c`
+    /// left out of `f1`, and fails with the engine's code.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_addition_the_engine_refuses_is_left_out() {
+        on_a_node(|mut node| async move {
+            let port = 29740;
+            let inputs = serde_json::json!([
+                udp("a", port, true),
+                udp("b", port + 1, false),
+                udp("c", port + 2, false),
+                udp("v", port + 3, true)
+            ]);
+            let leg = |input: &str, pid: u16| {
+                serde_json::json!({ "type": "pid", "input_id": input, "source_pid": pid })
+            };
+            let f1 = |input_ids: &[&str]| {
+                let mut f1 = flow("f1", input_ids);
+                f1["assembly"] = serde_json::json!({
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "a", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                        { "source": { "type": "switch", "initial_input_id": "a",
+                                      "legs": [leg("a", 256), leg("c", 256)] },
+                          "out_pid": 512, "stream_type": 27 },
+                        { "source": leg("a", 257), "out_pid": 513, "stream_type": 27 }
+                    ]}]
+                });
+                f1
+            };
+            node.push(
+                &inputs,
+                serde_json::json!([f1(&["a", "b"]), flow("f2", &["v"])]),
+            )
+            .await;
+            let err = node
+                .push_answer(
+                    &inputs,
+                    serde_json::json!([flow("f2", &["v", "b"]), f1(&["a", "c"])]),
+                )
+                .await
+                .expect_err("c is refused");
+            assert_eq!(
+                err.code.as_deref(),
+                Some("pid_bus_master_clock_mismatch"),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.ends_with(
+                    "The rest of the change was applied and saved, leaving out input 'c' \
+                     from flow 'f1'"
+                ),
+                "{}",
+                err.message
+            );
+            assert_eq!(
+                node.fm.running_input_ids("f1").await,
+                Some(vec!["a".to_string()]),
+                "f1 let b go and did not take c on"
+            );
+            assert!(node.runs("f2", "b").await, "f2 runs b");
+            assert_eq!(
+                node.udp_bind("f2", "b", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "f2's b binds its port"
+            );
+            let saved = node.cfg.read().await.clone();
+            let members = |id: &str| {
+                saved
+                    .flows
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.input_ids.clone())
+            };
+            assert_eq!(members("f1"), Some(vec!["a".to_string()]), "saved as it runs");
+            assert_eq!(
+                members("f2"),
+                Some(vec!["v".to_string(), "b".to_string()])
+            );
+        })
+        .await;
+    }
+
+    /// Three flows passing their only inputs round, each on air: `a` gives
+    /// `x` to `b`, `b` gives `y` to `c`, `c` gives `z` to `a`. Each waits to
+    /// take its input on air off air until it has its new one, a cycle,
+    /// settled by rebuilding one of them from the pushed config; the other
+    /// two switch in a Take. Each runs its new input, bound at its first
+    /// try, and the saved config says what is on air.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_flows_passing_their_inputs_round_each_run_the_next_s() {
+        on_a_node(|mut node| async move {
+            let port = 29745;
+            let inputs = serde_json::json!([
+                udp("x", port, true),
+                udp("y", port + 1, true),
+                udp("z", port + 2, true)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([flow("a", &["x"]), flow("b", &["y"]), flow("c", &["z"])]),
+            )
+            .await;
+            let before: Vec<_> = ["a", "b", "c"]
+                .iter()
+                .map(|id| node.fm.get_runtime(id).expect("runs"))
+                .collect();
+            node.push(
+                &inputs,
+                serde_json::json!([flow("a", &["z"]), flow("b", &["x"]), flow("c", &["y"])]),
+            )
+            .await;
+            let restarted = ["a", "b", "c"]
+                .iter()
+                .zip(&before)
+                .filter(|(id, before)| {
+                    !Arc::ptr_eq(before, &node.fm.get_runtime(id).expect("runs"))
+                })
+                .count();
+            assert_eq!(restarted, 1, "one flow restarted");
+            for (owner, input, at) in [("a", "z", port + 2), ("b", "x", port), ("c", "y", port + 1)]
+            {
+                assert!(node.runs(owner, input).await, "{owner} runs {input}");
+                assert_eq!(node.on_air(owner), input, "{owner} has {input} on air");
+                assert!(
+                    node.fm.psi_catalog_for_input(input).is_some(),
+                    "{input} has a publisher"
+                );
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", true), ("y", true), ("z", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    /// Input-host flow `host1` gives its on-air input `h`, which flow
+    /// `reader`'s assembly reads, up to `host2`, listed first, and puts its
+    /// standby `k` on air: `host2` runs `h`, bound at its first try, and is
+    /// the node's publisher of it, and `reader`, which held the demuxer of
+    /// `h` on `host1`'s publisher, takes the one `host2`'s start brought up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_giving_up_an_input_an_assembly_reads_hands_the_reader_to_its_new_host() {
+        on_a_node(|mut node| async move {
+            let port = 29750;
+            let inputs = |k_active| {
+                serde_json::json!([
+                    udp("h", port, true),
+                    udp("k", port + 1, k_active),
+                    udp("m", port + 2, true)
+                ])
+            };
+            let reader = serde_json::json!({
+                "id": "reader", "name": "reader", "enabled": true,
+                "input_ids": [], "output_ids": [],
+                "assembly": {
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "h", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [{
+                        "out_pid": 256, "stream_type": 27,
+                        "source": { "type": "pid", "input_id": "h", "source_pid": 256 }
+                    }]}]
+                }
+            });
+            node.push(
+                &inputs(false),
+                serde_json::json!([flow("host1", &["h", "k"]), flow("host2", &["m"]), reader]),
+            )
+            .await;
+            let reader_runtime = node.fm.get_runtime("reader").expect("reader runs");
+            let first = reader_runtime
+                .foreign_demuxers
+                .lock()
+                .await
+                .held
+                .get("h")
+                .map(|demuxer| demuxer.stopped.clone())
+                .expect("reader holds a demuxer of h");
+            let host1 = node.fm.get_runtime("host1").expect("host1 runs");
+            node.push(
+                &inputs(true),
+                serde_json::json!([flow("host2", &["m", "h"]), flow("host1", &["k"]), reader]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&host1, &node.fm.get_runtime("host1").expect("host1 runs")),
+                "host1 was not restarted"
+            );
+            assert_eq!(node.on_air("host1"), "k", "host1 has k on air");
+            assert!(!node.runs("host1", "h").await, "host1 gave h up");
+            assert!(node.runs("host2", "h").await, "host2 runs h");
+            assert!(
+                node.fm.psi_catalog_for_input("h").is_some(),
+                "h has a publisher"
+            );
+            assert_eq!(
+                node.udp_bind("host2", "h", port).await.as_deref(),
+                Some(category::UDP),
+                "host2's h binds its port"
+            );
+            assert!(
+                first.is_cancelled(),
+                "the demuxer on host1's publisher stopped"
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = reader_runtime
+                    .foreign_demuxers
+                    .lock()
+                    .await
+                    .held
+                    .get("h")
+                    .is_some_and(|demuxer| !demuxer.stopped.is_cancelled());
+                if live {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "reader holds a live demuxer of h"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Flow `a` keeps `w` on air and gives its standby `x` up to flow `b`,
+    /// taking on `y`, `b`'s input on air, as a standby; `b` puts `x` on air in
+    /// `y`'s place, as the push flags it, and may keep a standby `v` of its
+    /// own. `b` puts `x` on air in a Take, with no restart, whichever flow
+    /// is listed first. With `b` listed first, `b` holds its addition of `x`
+    /// back while `a` runs it, and its removal of `y` waits for it rather
+    /// than put `v` on air; `a` then lets `x` go, `b` adds it, puts it on air
+    /// and lets `y` go, and `a` adds `y`.
+    async fn trade_a_standby_for_an_input_on_air(port: u16, b_standby: bool, a_first: bool) {
+        on_a_node(move |mut node| async move {
+            let inputs = |x_active: bool| {
+                let mut inputs = vec![
+                    udp("w", port, true),
+                    udp("x", port + 1, x_active),
+                    udp("y", port + 2, !x_active),
+                ];
+                if b_standby {
+                    inputs.push(udp("v", port + 3, false));
+                }
+                serde_json::Value::Array(inputs)
+            };
+            let b = |on_air: &str| {
+                if b_standby {
+                    flow("b", &[on_air, "v"])
+                } else {
+                    flow("b", &[on_air])
+                }
+            };
+            node.push(
+                &inputs(false),
+                serde_json::json!([flow("a", &["w", "x"]), b("y")]),
+            )
+            .await;
+            assert_eq!(node.on_air("b"), "y");
+            let (a_before, b_before) = (
+                node.fm.get_runtime("a").expect("a runs"),
+                node.fm.get_runtime("b").expect("b runs"),
+            );
+            let (a, b) = (flow("a", &["w", "y"]), b("x"));
+            let flows = if a_first {
+                serde_json::json!([a, b])
+            } else {
+                serde_json::json!([b, a])
+            };
+            node.push(&inputs(true), flows).await;
+            assert!(
+                Arc::ptr_eq(&a_before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert!(
+                Arc::ptr_eq(&b_before, &node.fm.get_runtime("b").expect("b runs")),
+                "b was not restarted"
+            );
+            assert_eq!(node.on_air("a"), "w", "a keeps w on air");
+            assert_eq!(
+                node.on_air("b"),
+                "x",
+                "b has on air the member the push flags"
+            );
+            assert!(!node.runs("a", "x").await, "a gave x up");
+            assert!(!node.runs("b", "y").await, "b gave y up");
+            for (owner, input, at) in [("b", "x", port + 1), ("a", "y", port + 2)] {
+                assert!(node.runs(owner, input).await, "{owner} runs {input}");
+                assert!(
+                    node.fm.psi_catalog_for_input(input).is_some(),
+                    "{input} has a publisher"
+                );
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            let mut flags = vec![("w", true), ("x", true), ("y", false)];
+            if b_standby {
+                flags.push(("v", false));
+            }
+            assert_eq!(
+                node.flags().await,
+                flags_of(&flags),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_trading_its_only_input_on_air_for_a_standby_listed_ahead_is_not_restarted() {
+        trade_a_standby_for_an_input_on_air(29600, false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_trading_its_input_on_air_for_a_standby_listed_ahead_puts_that_on_air() {
+        trade_a_standby_for_an_input_on_air(29604, true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_trading_its_only_input_on_air_for_a_standby_listed_after_is_not_restarted() {
+        trade_a_standby_for_an_input_on_air(29608, false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_trading_its_input_on_air_for_a_standby_listed_after_puts_that_on_air() {
+        trade_a_standby_for_an_input_on_air(29612, true, true).await;
+    }
+
+    /// Flow `hh` has its only input `h` on air, on `port + 3`; flow `rr` has
+    /// `r` on air and the standbys `m` and `t`. The push deletes `h`, moves
+    /// `t` to `hh`, flagged active, and re-points `rr`'s standby `m` onto
+    /// `h`'s port. `t` is a UDP input on `port + 2`, or, with `t_srt`, an
+    /// SRT caller, which binds nothing.
+    ///
+    /// `rr` takes `m`'s old definition out at its turn and holds the new one
+    /// back while `hh` binds `h`'s port. Listed first, `hh` holds its
+    /// addition of `t` back while `rr` runs it, and its removal of `h` waits
+    /// for `t`. Whichever flow is listed first, once `rr` lets `t` go, `hh`
+    /// adds it, puts it on air in a Take and lets `h` go, and `rr` then
+    /// starts `m` on `h`'s port. Neither flow is restarted.
+    async fn redefine_a_standby_onto_the_port_of_an_input_on_air(
+        port: u16,
+        t_srt: bool,
+        hh_first: bool,
+    ) {
+        on_a_node(move |mut node| async move {
+            let t = |active: bool| {
+                if t_srt {
+                    serde_json::json!({
+                        "id": "t", "name": "t", "type": "srt", "active": active,
+                        "mode": "caller", "remote_addr": format!("127.0.0.1:{}", port + 2)
+                    })
+                } else {
+                    udp("t", port + 2, active)
+                }
+            };
+            node.push(
+                &serde_json::json!([
+                    udp("r", port, true),
+                    udp("m", port + 1, false),
+                    t(false),
+                    udp("h", port + 3, true)
+                ]),
+                serde_json::json!([flow("hh", &["h"]), flow("rr", &["r", "m", "t"])]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("hh", "h", port + 3).await.as_deref(),
+                Some(category::UDP),
+                "hh's h binds its port"
+            );
+            node.forget_events();
+            let (hh_before, rr_before) = (
+                node.fm.get_runtime("hh").expect("hh runs"),
+                node.fm.get_runtime("rr").expect("rr runs"),
+            );
+            let (hh, rr) = (flow("hh", &["t"]), flow("rr", &["r", "m"]));
+            let flows = if hh_first {
+                serde_json::json!([hh, rr])
+            } else {
+                serde_json::json!([rr, hh])
+            };
+            node.push(
+                &serde_json::json!([udp("r", port, true), udp("m", port + 3, false), t(true)]),
+                flows,
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&hh_before, &node.fm.get_runtime("hh").expect("hh runs")),
+                "hh was not restarted"
+            );
+            assert!(
+                Arc::ptr_eq(&rr_before, &node.fm.get_runtime("rr").expect("rr runs")),
+                "rr was not restarted"
+            );
+            assert_eq!(
+                node.on_air("hh"),
+                "t",
+                "hh has on air the member the push flags"
+            );
+            assert_eq!(node.on_air("rr"), "r", "rr keeps r on air");
+            assert!(node.runs("hh", "t").await, "hh runs t");
+            assert!(!node.runs("rr", "t").await, "rr gave t up");
+            assert!(!node.runs("hh", "h").await, "hh let h go");
+            assert!(
+                node.fm.psi_catalog_for_input("t").is_some(),
+                "t has a publisher"
+            );
+            if !t_srt {
+                assert_eq!(
+                    node.udp_bind("hh", "t", port + 2).await.as_deref(),
+                    Some(category::UDP),
+                    "hh's t binds its port"
+                );
+            }
+            assert!(node.runs("rr", "m").await, "rr runs m");
+            // A port conflict of a retried bind, if any, comes first.
+            loop {
+                match node.udp_bind("rr", "m", port + 3).await.as_deref() {
+                    Some(category::UDP) => break,
+                    Some(_) => continue,
+                    None => panic!("rr's m never bound h's port"),
+                }
+            }
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("r", true), ("m", false), ("t", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_re_pointed_onto_a_port_a_flow_listed_ahead_lets_go_restarts_nothing() {
+        redefine_a_standby_onto_the_port_of_an_input_on_air(29640, false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_re_pointed_onto_a_port_a_flow_listed_ahead_lets_go_for_an_srt_caller() {
+        redefine_a_standby_onto_the_port_of_an_input_on_air(29644, true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_re_pointed_onto_a_port_a_flow_listed_after_lets_go_restarts_nothing() {
+        redefine_a_standby_onto_the_port_of_an_input_on_air(29648, false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_re_pointed_onto_a_port_a_flow_listed_after_lets_go_for_an_srt_caller() {
+        redefine_a_standby_onto_the_port_of_an_input_on_air(29652, true, false).await;
+    }
+
+    /// Flow `a` keeps `w` on air, gives its standby `x` up to flow `b`,
+    /// listed first, and re-points its standby `s` onto the port of `q`, a
+    /// standby of flow `c`, listed after `a`, which the push deletes. `a`
+    /// takes the old `s` out at its turn and holds the new one back while
+    /// `c` binds `q`'s port; once `c` lets `q` go, `s` starts on its new
+    /// port at its first try, with no Warning that it was dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_re_pointed_onto_a_port_a_flow_needing_nothing_lets_go_swaps_once_it_is_let_go() {
+        on_a_node(|mut node| async move {
+            let port = 29656;
+            let inputs = |s_at: u16, q: bool| {
+                let mut inputs = vec![
+                    udp("w", port, true),
+                    udp("x", port + 1, false),
+                    udp("v", port + 2, true),
+                    udp("c0", port + 3, true),
+                    udp("s", s_at, false),
+                ];
+                if q {
+                    inputs.push(udp("q", port + 4, false));
+                }
+                serde_json::Value::Array(inputs)
+            };
+            node.push(
+                &inputs(port + 5, true),
+                serde_json::json!([
+                    flow("a", &["w", "x", "s"]),
+                    flow("b", &["v"]),
+                    flow("c", &["c0", "q"])
+                ]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("c", "q", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "c's q binds its port"
+            );
+            node.forget_events();
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &inputs(port + 4, false),
+                serde_json::json!([
+                    flow("b", &["v", "x"]),
+                    flow("a", &["w", "s"]),
+                    flow("c", &["c0"])
+                ]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert_eq!(
+                node.udp_bind("a", "s", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "a's s binds its new port at its first try"
+            );
+            assert_eq!(
+                node.raised("Input 's' could not restart"),
+                Vec::<String>::new(),
+                "no Warning that s was dropped"
+            );
+            assert_eq!(node.on_air("a"), "w", "a keeps w on air");
+            assert!(node.runs("b", "x").await, "b runs x");
+        })
+        .await;
+    }
+
+    /// Flow `a` keeps `w` on air, gives its standby `x` up to flow `b`,
+    /// listed first, and takes on a standby `z` on the port of `q`, an input
+    /// of flow `c`, listed ahead of `a`, which the push deletes. By `a`'s
+    /// turn `c` has let `q` go, so `z` binds at its first try, and `b` adds
+    /// `x` once `a` has let it go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_takes_on_a_port_a_flow_ahead_lets_go_at_its_first_try() {
+        on_a_node(|mut node| async move {
+            let port = 29632;
+            let inputs = |last: serde_json::Value| {
+                serde_json::json!([
+                    udp("x", port, false),
+                    udp("w", port + 1, true),
+                    udp("v", port + 2, true),
+                    udp("c0", port + 3, true),
+                    last
+                ])
+            };
+            node.push(
+                &inputs(udp("q", port + 4, false)),
+                serde_json::json!([
+                    flow("a", &["x", "w"]),
+                    flow("b", &["v"]),
+                    flow("c", &["c0", "q"])
+                ]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("c", "q", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "c's q binds its port"
+            );
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &inputs(udp("z", port + 4, false)),
+                serde_json::json!([
+                    flow("b", &["v", "x"]),
+                    flow("c", &["c0"]),
+                    flow("a", &["w", "z"])
+                ]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert_eq!(
+                node.udp_bind("a", "z", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "a's z binds its port at its first try"
+            );
+            assert!(node.runs("a", "z").await, "a runs z");
+            assert!(node.runs("b", "x").await, "b runs x");
+        })
+        .await;
+    }
+
+    /// The inputs flows `a`, `b` and `g` run before a push in the tests of a
+    /// flow restarted as it gives an input up, from `port`: `a` runs `w` (on
+    /// air) and `x`, `b` runs `v`, and `g` runs `g0` (on air) and `u`.
+    fn restart_ahead_inputs(port: u16) -> serde_json::Value {
+        serde_json::json!([
+            udp("w", port, true),
+            udp("x", port + 1, false),
+            udp("v", port + 2, true),
+            udp("g0", port + 3, true),
+            udp("u", port + 4, false)
+        ])
+    }
+
+    /// Push the flows of [`restart_ahead_inputs`] and read their binds,
+    /// then forget the events raised.
+    async fn run_restart_ahead_flows(node: &mut Node, port: u16) {
+        node.push(
+            &restart_ahead_inputs(port),
+            serde_json::json!([
+                flow("a", &["w", "x"]),
+                flow("b", &["v"]),
+                flow("g", &["g0", "u"])
+            ]),
+        )
+        .await;
+        for (owner, input, at) in [
+            ("a", "w", port),
+            ("a", "x", port + 1),
+            ("b", "v", port + 2),
+            ("g", "g0", port + 3),
+            ("g", "u", port + 4),
+        ] {
+            assert_eq!(
+                node.udp_bind(owner, input, at).await.as_deref(),
+                Some(category::UDP),
+                "{owner}'s {input} binds its port"
+            );
+        }
+        node.forget_events();
+    }
+
+    /// Flow `a` gives its standby `x` up to flow `b`, listed first, and is
+    /// restarted for a change of its own. `b` holds its addition of `x` back
+    /// while `a` runs it; at its turn `a` is stopped and started again from
+    /// the pushed config, without `x`, and `b` then adds `x`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_restarted_as_it_gives_an_input_up_starts_before_the_flow_ahead_takes_it() {
+        on_a_node(|mut node| async move {
+            let port = 29616;
+            run_restart_ahead_flows(&mut node, port).await;
+            let before = node.fm.get_runtime("a").expect("a runs");
+            let mut a = flow("a", &["w"]);
+            a["content_analysis"] = serde_json::json!({ "lite": true });
+            node.push(
+                &restart_ahead_inputs(port),
+                serde_json::json!([flow("b", &["v", "x"]), a, flow("g", &["g0", "u"])]),
+            )
+            .await;
+            let started = node.raised_at("Flow 'a' started").expect("a started");
+            let added = node
+                .raised_at("Input 'x' added to flow 'b'")
+                .expect("b took x on");
+            assert!(started < added, "a started before b took x on");
+            assert!(
+                !Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was restarted"
+            );
+            assert_eq!(node.on_air("a"), "w", "a has w on air");
+            assert_eq!(
+                node.udp_bind("a", "w", port).await.as_deref(),
+                Some(category::UDP),
+                "a's w binds its port"
+            );
+            assert!(!node.runs("a", "x").await, "a gave x up");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.udp_bind("b", "x", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port"
+            );
+        })
+        .await;
+    }
+
+    /// As [`a_flow_restarted_as_it_gives_an_input_up_starts_before_the_flow_ahead_takes_it`],
+    /// but `a` also takes on `u` from flow `g`, listed ahead of `b`, which
+    /// lets it go at its turn: `a` is started at its own turn, after `g` has
+    /// let `u` go, and `u` binds at its first try.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_flow_starts_after_the_flow_ahead_lets_its_new_input_go() {
+        on_a_node(|mut node| async move {
+            let port = 29621;
+            run_restart_ahead_flows(&mut node, port).await;
+            let mut a = flow("a", &["w", "u"]);
+            a["content_analysis"] = serde_json::json!({ "lite": true });
+            node.push(
+                &restart_ahead_inputs(port),
+                serde_json::json!([flow("g", &["g0"]), flow("b", &["v", "x"]), a]),
+            )
+            .await;
+            let removed = node
+                .raised_at("Input 'u' removed from flow 'g'")
+                .expect("g let u go");
+            let started = node.raised_at("Flow 'a' started").expect("a started");
+            assert!(removed < started, "a started after g let u go");
+            assert_eq!(
+                node.udp_bind("a", "u", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "a's u binds its port"
+            );
+            assert!(node.runs("a", "w").await, "a runs w");
+            assert!(node.runs("b", "x").await, "b runs x");
+        })
+        .await;
+    }
+
+    /// Assembled flow `r` reads its own input `i`, which the push moves to
+    /// input-host flow `h`, listed first, its assembly then reading `i` on
+    /// `h`, and `r` is restarted for a change of its own. `h` holds its
+    /// addition of `i` back while `r` runs it; stopped at its turn, `r`
+    /// holds its start back while `i` is still to be added to `h`, so it
+    /// starts after `h` has taken `i` on, as a host starts ahead of a flow
+    /// reading its input: its assembly reads the input at its start alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_reader_starts_after_its_host_takes_the_input_it_reads() {
+        on_a_node(|mut node| async move {
+            let port = 29627;
+            let inputs = serde_json::json!([udp("m", port, true), udp("i", port + 1, true)]);
+            let reader = |input_ids: &[&str]| {
+                let mut reader = flow("r", input_ids);
+                reader["assembly"] = serde_json::json!({
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "i", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [{
+                        "out_pid": 256, "stream_type": 27,
+                        "source": { "type": "pid", "input_id": "i", "source_pid": 256 }
+                    }]}]
+                });
+                reader
+            };
+            node.push(&inputs, serde_json::json!([flow("h", &["m"]), reader(&["i"])]))
+                .await;
+            for (owner, input, at) in [("h", "m", port), ("r", "i", port + 1)] {
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            node.forget_events();
+            let mut r = reader(&[]);
+            r["content_analysis"] = serde_json::json!({ "lite": true });
+            node.push(&inputs, serde_json::json!([flow("h", &["m", "i"]), r]))
+                .await;
+            let added = node
+                .raised_at("Input 'i' added to flow 'h'")
+                .expect("h took i on");
+            let started = node.raised_at("Flow 'r' started").expect("r started");
+            assert!(added < started, "r started after h took i on");
+            assert!(node.runs("h", "i").await, "h runs i");
+            assert_eq!(
+                node.udp_bind("h", "i", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "h's i binds its port"
+            );
+            assert!(node.fm.get_runtime("r").is_some(), "r runs");
+        })
+        .await;
+    }
+
+    /// Three flows passing their standbys round, each keeping its input on
+    /// air: `a` gives `x` to `b`, `b` gives `y` to `c` and `c` gives `z` to
+    /// `a`, listed `c`, `a`, `b`. `c` holds its addition of `y` back while
+    /// `b` binds it, and adds it once `b` has let it go: no flow is
+    /// restarted, and each binds its new standby at its first try. Up to
+    /// 0.119.0 `c` added `y` while `b` still bound its port and, its retry
+    /// waiting only for `c`'s own removals, dropped it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_flows_passing_standbys_round_restart_nothing() {
+        on_a_node(|mut node| async move {
+            let port = 29783;
+            let inputs = serde_json::json!([
+                udp("w", port, true),
+                udp("x", port + 1, false),
+                udp("v", port + 2, true),
+                udp("y", port + 3, false),
+                udp("u", port + 4, true),
+                udp("z", port + 5, false)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("a", &["w", "x"]),
+                    flow("b", &["v", "y"]),
+                    flow("c", &["u", "z"])
+                ]),
+            )
+            .await;
+            for (owner, input, at) in [("a", "x", port + 1), ("b", "y", port + 3), ("c", "z", port + 5)] {
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            node.forget_events();
+            let before: Vec<_> = ["a", "b", "c"]
+                .iter()
+                .map(|id| node.fm.get_runtime(id).expect("the flow runs"))
+                .collect();
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("c", &["u", "y"]),
+                    flow("a", &["w", "z"]),
+                    flow("b", &["v", "x"])
+                ]),
+            )
+            .await;
+            for (id, runtime) in ["a", "b", "c"].iter().zip(&before) {
+                assert!(
+                    Arc::ptr_eq(runtime, &node.fm.get_runtime(id).expect("the flow runs")),
+                    "{id} was not restarted"
+                );
+            }
+            for (owner, input, at) in [("c", "y", port + 3), ("a", "z", port + 5), ("b", "x", port + 1)] {
+                assert!(node.runs(owner, input).await, "{owner} runs {input}");
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port at its first try"
+                );
+                assert!(
+                    node.fm.psi_catalog_for_input(input).is_some(),
+                    "{input} has a publisher"
+                );
+            }
+            let dropped: Vec<String> = node
+                .raised("Input '")
+                .into_iter()
+                .filter(|m| m.contains("could not"))
+                .collect();
+            assert!(dropped.is_empty(), "no input was dropped: {dropped:?}");
+            for (id, on_air) in [("a", "w"), ("b", "v"), ("c", "u")] {
+                assert_eq!(node.on_air(id), on_air, "{id} keeps {on_air} on air");
+            }
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[
+                    ("w", true),
+                    ("x", false),
+                    ("v", true),
+                    ("y", false),
+                    ("u", true),
+                    ("z", false)
+                ]),
+                "the saved flags are as they were"
+            );
+        })
+        .await;
+    }
+
+    /// [`three_flows_passing_standbys_round_restart_nothing`] with SRT
+    /// callers, which bind nothing, so a flow gaining one holds its addition
+    /// back while another flow runs an input of the id: no flow ever runs an
+    /// input another still runs, and each stays the node's publisher of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_flows_passing_srt_caller_standbys_round_keep_their_publishers() {
+        on_a_node(|mut node| async move {
+            let port = 29789;
+            let caller = |id: &str, at: u16| {
+                serde_json::json!({
+                    "id": id, "name": id, "type": "srt", "active": false,
+                    "mode": "caller", "remote_addr": format!("127.0.0.1:{at}")
+                })
+            };
+            let inputs = serde_json::json!([
+                udp("w", port, true),
+                caller("x", 29770),
+                udp("v", port + 1, true),
+                caller("y", 29771),
+                udp("u", port + 2, true),
+                caller("z", 29772)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("a", &["w", "x"]),
+                    flow("b", &["v", "y"]),
+                    flow("c", &["u", "z"])
+                ]),
+            )
+            .await;
+            node.forget_events();
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("c", &["u", "y"]),
+                    flow("a", &["w", "z"]),
+                    flow("b", &["v", "x"])
+                ]),
+            )
+            .await;
+            for (gainer, giver, input) in [("c", "b", "y"), ("a", "c", "z"), ("b", "a", "x")] {
+                assert!(!node.runs(giver, input).await, "{giver} gave {input} up");
+                assert!(node.runs(gainer, input).await, "{gainer} runs {input}");
+                assert!(
+                    node.fm.subscribe_input(input).is_some(),
+                    "{input} is in the publisher registry"
+                );
+                let removed = node
+                    .raised_at(&format!("Input '{input}' removed from flow '{giver}'"))
+                    .expect("the giver let the input go");
+                let added = node
+                    .raised_at(&format!("Input '{input}' added to flow '{gainer}'"))
+                    .expect("the gainer took the input on");
+                assert!(removed < added, "{giver} let {input} go before {gainer} took it on");
+            }
+        })
+        .await;
+    }
+
+    /// Three flows each trading its input on air for a standby of its own
+    /// and taking the next one's input on air in its place, flagged: `a`
+    /// takes `z` from `c`, `b` takes `x` from `a` and `c` takes `y` from `b`,
+    /// listed `c`, `a`, `b`. Each waits to take its input on air off air
+    /// until it has its new one, a cycle, which is settled by rebuilding `c`,
+    /// first in start order, from the pushed config: `a` and `b` switch in a
+    /// Take, and no standby the push does not flag is put on air meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_flows_trading_on_air_with_standbys_rebuild_only_the_first_in_start_order() {
+        on_a_node(|mut node| async move {
+            let port = 29792;
+            let inputs = serde_json::json!([
+                udp("x", port, true),
+                udp("p", port + 1, false),
+                udp("y", port + 2, true),
+                udp("q", port + 3, false),
+                udp("z", port + 4, true),
+                udp("r", port + 5, false)
+            ]);
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("a", &["x", "p"]),
+                    flow("b", &["y", "q"]),
+                    flow("c", &["z", "r"])
+                ]),
+            )
+            .await;
+            for (owner, input, at) in [("a", "x", port), ("b", "y", port + 2), ("c", "z", port + 4)] {
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            node.forget_events();
+            let before: Vec<_> = ["a", "b", "c"]
+                .iter()
+                .map(|id| node.fm.get_runtime(id).expect("the flow runs"))
+                .collect();
+            node.push(
+                &inputs,
+                serde_json::json!([
+                    flow("c", &["r", "y"]),
+                    flow("a", &["p", "z"]),
+                    flow("b", &["q", "x"])
+                ]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before[0], &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert!(
+                Arc::ptr_eq(&before[1], &node.fm.get_runtime("b").expect("b runs")),
+                "b was not restarted"
+            );
+            assert!(
+                !Arc::ptr_eq(&before[2], &node.fm.get_runtime("c").expect("c runs")),
+                "c was rebuilt"
+            );
+            for (id, on_air, at) in [("a", "z", port + 4), ("b", "x", port), ("c", "y", port + 2)] {
+                assert_eq!(node.on_air(id), on_air, "{id} has {on_air} on air");
+                assert_eq!(
+                    node.udp_bind(id, on_air, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{id}'s {on_air} binds its port at its first try"
+                );
+            }
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[
+                    ("x", true),
+                    ("p", false),
+                    ("y", true),
+                    ("q", false),
+                    ("z", true),
+                    ("r", false)
+                ]),
+                "the saved config says what is on air"
+            );
+            let unflagged: Vec<String> = node
+                .raised("Flow '")
+                .into_iter()
+                .filter(|m| {
+                    m.contains("active input")
+                        && ["'p'", "'q'", "'r'"].iter().any(|id| m.contains(&format!("to {id}")))
+                })
+                .collect();
+            assert!(unflagged.is_empty(), "no unflagged standby went on air: {unflagged:?}");
+        })
+        .await;
+    }
+
+    /// A new assembled flow `r`, running no input of its own, reads `i`,
+    /// which the push moves from flow `g` to input-host flow `h`, listed
+    /// `h`, `r`, `g`. `h` holds its addition of `i` back while `g` runs it,
+    /// and `r` holds its start back while `i` is still to be added to `h`:
+    /// its assembly reads the input at its start alone. Once `g` lets `i`
+    /// go, `h` takes it on and `r` starts, reading it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_reader_starts_after_its_host_takes_over_the_input_it_reads() {
+        on_a_node(|mut node| async move {
+            let port = 29798;
+            let inputs = serde_json::json!([
+                udp("m", port, true),
+                udp("g0", port + 1, true),
+                udp("i", port + 2, false)
+            ]);
+            node.push(&inputs, serde_json::json!([flow("g", &["g0", "i"]), flow("h", &["m"])]))
+                .await;
+            for (owner, input, at) in [("h", "m", port), ("g", "g0", port + 1), ("g", "i", port + 2)] {
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            node.forget_events();
+            let mut reader = flow("r", &[]);
+            reader["assembly"] = serde_json::json!({
+                "kind": "spts",
+                "pcr_source": { "input_id": "i", "pid": 256 },
+                "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [{
+                    "out_pid": 256, "stream_type": 27,
+                    "source": { "type": "pid", "input_id": "i", "source_pid": 256 }
+                }]}]
+            });
+            node.push(
+                &inputs,
+                serde_json::json!([flow("h", &["m", "i"]), reader, flow("g", &["g0"])]),
+            )
+            .await;
+            let added = node
+                .raised_at("Input 'i' added to flow 'h'")
+                .expect("h took i on");
+            let started = node.raised_at("Flow 'r' started").expect("r started");
+            assert!(added < started, "r started after h took i on");
+            assert!(!node.runs("g", "i").await, "g gave i up");
+            assert!(node.runs("h", "i").await, "h runs i");
+            assert_eq!(
+                node.udp_bind("h", "i", port + 2).await.as_deref(),
+                Some(category::UDP),
+                "h's i binds its port"
+            );
+            let reader_runtime = node.fm.get_runtime("r").expect("r runs");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = reader_runtime
+                    .foreign_demuxers
+                    .lock()
+                    .await
+                    .held
+                    .get("i")
+                    .is_some_and(|demuxer| !demuxer.stopped.is_cancelled());
+                if live {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "r holds a live demuxer of i"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Flow `b`'s Hitless slot has `p` as its primary and `x`, a standby of
+    /// flow `a`, as its backup; the push moves `x` into `b`'s roster, listed
+    /// ahead of `a`. A roster change of a Hitless leg restarts `b`, whose
+    /// start waits while `a` runs `x`: once `a` lets `x` go, `b` starts, `x`
+    /// binds its port at its first try and the slot forwards its datagrams.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_whose_hitless_slot_takes_on_a_moved_input_starts_once_it_is_let_go() {
+        on_a_node(|mut node| async move {
+            let port = 29801;
+            let inputs = serde_json::json!([
+                udp("w", port, true),
+                udp("x", port + 1, false),
+                udp("p", port + 2, true)
+            ]);
+            let b = |input_ids: &[&str]| {
+                let leg = |input: &str| {
+                    serde_json::json!({ "type": "pid", "input_id": input, "source_pid": 256 })
+                };
+                let mut b = flow("b", input_ids);
+                b["assembly"] = serde_json::json!({
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "p", "pid": 257 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                        { "source": { "type": "hitless", "primary": leg("p"), "backup": leg("x") },
+                          "out_pid": 512, "stream_type": 27 },
+                        { "source": { "type": "pid", "input_id": "p", "source_pid": 257 },
+                          "out_pid": 513, "stream_type": 27 }
+                    ]}]
+                });
+                b
+            };
+            node.push(&inputs, serde_json::json!([flow("a", &["w", "x"]), b(&["p"])]))
+                .await;
+            assert_eq!(
+                node.udp_bind("a", "x", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            node.forget_events();
+            let before = node.fm.get_runtime("b").expect("b runs");
+            node.push(&inputs, serde_json::json!([b(&["p", "x"]), flow("a", &["w"])]))
+                .await;
+            let runtime = node.fm.get_runtime("b").expect("b runs");
+            assert!(!Arc::ptr_eq(&before, &runtime), "b was restarted");
+            let removed = node
+                .raised_at("Input 'x' removed from flow 'a'")
+                .expect("a let x go");
+            let started = node.raised_at("Flow 'b' started").expect("b started");
+            assert!(removed < started, "b started after a let x go");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.udp_bind("b", "x", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port at its first try"
+            );
+
+            // The slot has its backup: x's datagrams reach the merger's
+            // output while p, its primary, sends nothing.
+            let (merged, merged_pid) = runtime.hitless_bus_key(512);
+            let mut merged_rx = node.fm.node_es_bus().subscribe(&merged, merged_pid);
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+            let mut packet = [0xFFu8; 188];
+            packet[..5].copy_from_slice(&[0x47, 0x41, 0x00, 0x10, 0xC5]);
+            let mut forwarded = false;
+            for _ in 0..60 {
+                let _ = sock.send_to(&packet, ("127.0.0.1", port + 1));
+                let wait = Duration::from_millis(50);
+                if let Ok(Ok(es)) = tokio::time::timeout(wait, merged_rx.recv()).await {
+                    assert_eq!((es.source_pid, es.payload[4]), (256, 0xC5), "x's packet");
+                    forwarded = true;
+                    break;
+                }
+            }
+            assert!(forwarded, "the slot forwards its backup, x");
+        })
+        .await;
+    }
+
+    /// Flow `a` deletes its input on air `x`, takes on `y` from flow `g`,
+    /// listed after `a`, flagged, and a new standby `z` on `x`'s port. `a`'s
+    /// removal of `x` waits while it holds its addition of `y` back, so `z`,
+    /// meeting `x`'s port bound, waits for that take: once `g` lets `y` go,
+    /// `a` adds it, puts it on air and lets `x` go, and then adds `z`, which
+    /// binds, with no restart and no Warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_addition_on_the_port_of_the_input_going_off_air_waits_for_the_take() {
+        on_a_node(|mut node| async move {
+            let port = 29804;
+            node.push(
+                &serde_json::json!([
+                    udp("x", port, true),
+                    udp("w", port + 1, false),
+                    udp("g0", port + 2, true),
+                    udp("y", port + 3, false)
+                ]),
+                serde_json::json!([flow("a", &["x", "w"]), flow("g", &["g0", "y"])]),
+            )
+            .await;
+            for (owner, input, at) in [("a", "x", port), ("g", "y", port + 3)] {
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            node.forget_events();
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &serde_json::json!([
+                    udp("w", port + 1, false),
+                    udp("g0", port + 2, true),
+                    udp("y", port + 3, true),
+                    udp("z", port, false)
+                ]),
+                serde_json::json!([flow("a", &["w", "y", "z"]), flow("g", &["g0"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert_eq!(node.on_air("a"), "y", "a has y on air");
+            assert!(!node.runs("g", "y").await, "g gave y up");
+            assert!(!node.runs("a", "x").await, "a let x go");
+            assert!(node.runs("a", "z").await, "a runs z");
+            assert_eq!(
+                node.udp_bind("a", "y", port + 3).await.as_deref(),
+                Some(category::UDP),
+                "a's y binds its port at its first try"
+            );
+            assert_eq!(
+                node.udp_bind("a", "z", port).await.as_deref(),
+                Some(category::PORT_CONFLICT),
+                "z met x's port"
+            );
+            assert_eq!(
+                node.udp_bind("a", "z", port).await.as_deref(),
+                Some(category::UDP),
+                "once x is gone, z binds it"
+            );
+            assert!(
+                node.raised("Input 'z' could not").is_empty(),
+                "z was not dropped"
+            );
+        })
+        .await;
+    }
+
+    /// The flow lifecycle events (flows started and stopped, inputs and
+    /// outputs added and removed) of the events raised so far, in order.
+    fn lifecycle(node: &mut Node) -> Vec<String> {
+        node.raised("")
+            .into_iter()
+            .filter(|m| {
+                m.contains(" added to flow '")
+                    || m.contains(" removed from flow '")
+                    || (m.starts_with("Flow '") && (m.ends_with("' started") || m.ends_with("' stopped")))
+            })
+            .collect()
+    }
+
+    /// A push that moves no input, and no address an input binds, from one
+    /// running flow to another holds nothing back: flow `a` hands the port
+    /// of its standby `s`, deleted, to a new standby `t` and has its output
+    /// re-pointed, and flow `b`'s standby `k` is re-pointed to a free port.
+    /// What the engine is asked to do, in what order, is what 0.119.0 asked
+    /// of it for the same push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_moving_nothing_takes_no_hold() {
+        on_a_node(|mut node| async move {
+            let port = 29808;
+            let output = |at: u16| {
+                serde_json::json!([{
+                    "id": "o1", "name": "o1", "type": "udp",
+                    "dest_addr": format!("127.0.0.1:{at}")
+                }])
+            };
+            let mut a = flow("a", &["w", "s"]);
+            a["output_ids"] = serde_json::json!(["o1"]);
+            node.push_with_outputs(
+                &serde_json::json!([
+                    udp("w", port, true),
+                    udp("s", port + 1, false),
+                    udp("v", port + 2, true),
+                    udp("k", port + 3, false)
+                ]),
+                &output(port + 6),
+                serde_json::json!([a, flow("b", &["v", "k"])]),
+            )
+            .await
+            .expect("the first push");
+            for (owner, input, at) in [("a", "s", port + 1), ("b", "k", port + 3)] {
+                assert_eq!(
+                    node.udp_bind(owner, input, at).await.as_deref(),
+                    Some(category::UDP),
+                    "{owner}'s {input} binds its port"
+                );
+            }
+            node.forget_events();
+            let mut a = flow("a", &["w", "t"]);
+            a["output_ids"] = serde_json::json!(["o1"]);
+            node.push_with_outputs(
+                &serde_json::json!([
+                    udp("w", port, true),
+                    udp("t", port + 1, false),
+                    udp("v", port + 2, true),
+                    udp("k", port + 4, false)
+                ]),
+                &output(port + 7),
+                serde_json::json!([a, flow("b", &["v", "k"])]),
+            )
+            .await
+            .expect("the push");
+            assert_eq!(
+                node.udp_bind("a", "t", port + 1).await.as_deref(),
+                Some(category::PORT_CONFLICT),
+                "t met s's port"
+            );
+            assert_eq!(
+                node.udp_bind("a", "t", port + 1).await.as_deref(),
+                Some(category::UDP),
+                "once s is gone, t binds it"
+            );
+            assert_eq!(
+                node.udp_bind("b", "k", port + 4).await.as_deref(),
+                Some(category::UDP),
+                "b's k binds its new port"
+            );
+            let held = node.unread.iter().any(|e| {
+                e.details
+                    .as_ref()
+                    .and_then(|d| d.get("error_code"))
+                    .and_then(|code| code.as_str())
+                    == Some("input_held_by_another_flow")
+            });
+            assert!(!held, "nothing was held by another flow");
+            assert_eq!(lifecycle(&mut node), EXPECTED_LIFECYCLE, "as 0.119.0 did");
+        })
+        .await;
+    }
+
+    /// What [`a_push_moving_nothing_takes_no_hold`]'s push asks of the
+    /// engine, as 0.119.0 (edge main a22fb25) asked it: `t` is added, meets
+    /// `s`'s port and is rolled back, `s` goes, `t` is added again, the
+    /// output is replaced, and `k` is swapped in place.
+    const EXPECTED_LIFECYCLE: &[&str] = &[
+        "Input 't' added to flow 'a'",
+        "Input 't' removed from flow 'a'",
+        "Input 's' removed from flow 'a'",
+        "Input 't' added to flow 'a'",
+        "Output 'o1' removed from flow 'a'",
+        "Output 'o1' added to flow 'a'",
+        "Input 'k' removed from flow 'b'",
+        "Input 'k' added to flow 'b'",
+    ];
+}
+
+#[cfg(test)]
 mod failed_output_removal_tests {
     //! A failed `remove_output` is classified against a **live**
     //! `FlowManager`, not asserted about.
@@ -11106,6 +13319,470 @@ fn refused_adds_error(refused: &[RefusedAdd]) -> CommandError {
     )
 }
 
+/// An addition a whole-config push holds back while another running flow
+/// still holds what it needs: an input of its id, or one binding an address
+/// it binds ([`FlowManager::input_held_elsewhere`]). [`drain_held_back`]
+/// makes it once that flow has let go (edge#244).
+#[derive(Debug, Clone)]
+struct HeldAdd {
+    /// The flow gaining the input.
+    flow_id: String,
+    /// The input as the push defines it.
+    def: InputDefinition,
+    /// A new definition of a member, the old one already out
+    /// ([`replace_edited_inputs`]), not an addition to the roster.
+    swap: bool,
+    /// Who held what it needs, when last asked.
+    holder: crate::engine::manager::InputHolder,
+    /// It met its address bound while its own flow's [`WaitingTake`] waits:
+    /// made once that take is done, the input on air being what may hold
+    /// the address.
+    after_take: bool,
+}
+
+/// The removal of a running flow's input on air, waiting while the member to
+/// go on air in its place (`candidates`' first) is a [`HeldAdd`] of the flow.
+#[derive(Debug, Clone)]
+struct WaitingTake {
+    flow_id: String,
+    on_air: String,
+    /// [`surviving_active_candidates`], in order.
+    candidates: Vec<String>,
+}
+
+/// Which start of a flow a whole-config push holds back, for its failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartKind {
+    /// A flow new in the push.
+    New,
+    /// A flow the push turns on.
+    Enabled,
+    /// A flow restarted for its change ([`flow_fields_requiring_restart`],
+    /// a Hitless leg, an edit that cannot be swapped in place).
+    Restart,
+    /// A flow rebuilt from the push ([`rebuild_flow`]).
+    Rebuild,
+}
+
+/// A flow start a whole-config push holds back while another running flow
+/// holds an input the flow runs, or while an input its assembly reads of
+/// another flow is still to be added or started ([`start_waits`]).
+struct HeldStart {
+    resolved: ResolvedFlow,
+    kind: StartKind,
+}
+
+/// What a whole-config push holds back while another running flow holds what
+/// it needs (edge#244). A push that moves no input, and no address an input
+/// binds, from one running flow to another holds nothing back: validation
+/// holds each id to one enabled flow and each address to one input.
+#[derive(Default)]
+struct HeldBack {
+    adds: Vec<HeldAdd>,
+    takes: Vec<WaitingTake>,
+    starts: Vec<HeldStart>,
+}
+
+impl HeldBack {
+    /// Forget what was held back for `flow_id`, which is being destroyed: its
+    /// start from the pushed config brings every input it lists.
+    fn purge(&mut self, flow_id: &str) {
+        self.adds.retain(|add| add.flow_id != flow_id);
+        self.takes.retain(|take| take.flow_id != flow_id);
+        self.starts.retain(|start| start.resolved.config.id != flow_id);
+    }
+
+    /// The flow that holds back the addition or the start of `input_id`.
+    fn pending(&self, input_id: &str) -> Option<&str> {
+        self.adds
+            .iter()
+            .find(|add| add.def.id == input_id)
+            .map(|add| add.flow_id.as_str())
+            .or_else(|| {
+                self.starts
+                    .iter()
+                    .find(|start| start.resolved.inputs.iter().any(|d| d.id == input_id))
+                    .map(|start| start.resolved.config.id.as_str())
+            })
+    }
+}
+
+/// Why the start of `resolved` waits, if it does: the input it waits for and
+/// who holds it. It waits while another running flow holds one of its inputs
+/// (an input of the id, or one binding its address), and while an input its
+/// assembly reads of another flow is held back there ([`HeldBack::pending`]):
+/// an assembly resolves an Essence slot and samples its PCR source at its
+/// start alone, so it starts once its host runs the input.
+async fn start_waits(
+    flow_manager: &FlowManager,
+    held: &HeldBack,
+    resolved: &ResolvedFlow,
+) -> Option<(String, crate::engine::manager::InputHolder)> {
+    let flow_id = resolved.config.id.as_str();
+    for def in &resolved.inputs {
+        if let Some(holder) = flow_manager.input_held_elsewhere(flow_id, def).await {
+            return Some((def.id.clone(), holder));
+        }
+    }
+    let assembly = resolved.config.assembly.as_ref()?;
+    for read in assembly.input_ids() {
+        if resolved.inputs.iter().any(|d| d.id == read) {
+            continue;
+        }
+        if let Some(host) = held.pending(read) {
+            let holder = crate::engine::manager::InputHolder {
+                flow_id: host.to_string(),
+                input_id: read.to_string(),
+            };
+            return Some((read.to_string(), holder));
+        }
+    }
+    None
+}
+
+/// Start `resolved`, a whole-config push's `kind` of start, and register its
+/// WebRTC channels. A failure is logged; a rebuild's raises a Critical, the
+/// flow being off air.
+async fn start_now(
+    flow_manager: &Arc<FlowManager>,
+    webrtc_sessions: &WebrtcRegistry,
+    resolved: ResolvedFlow,
+    kind: StartKind,
+) {
+    let id = resolved.config.id.clone();
+    match flow_manager.create_flow(resolved).await {
+        Ok(_runtime) => {
+            #[cfg(feature = "webrtc")]
+            register_whip_if_needed(webrtc_sessions, &_runtime);
+            #[cfg(feature = "webrtc")]
+            register_whep_if_needed(webrtc_sessions, &_runtime);
+        }
+        Err(e) => match kind {
+            StartKind::New => tracing::warn!("Failed to start new flow '{id}': {e}"),
+            StartKind::Enabled => tracing::warn!("Failed to start flow '{id}': {e}"),
+            StartKind::Restart => tracing::warn!("Failed to restart flow '{id}': {e}"),
+            // This push still persists and still acks success, so a line in
+            // the journal is not enough: the flow is off air and only an
+            // event says so.
+            StartKind::Rebuild => {
+                tracing::error!("Config diff: flow '{id}' failed to restart after its rebuild: {e}");
+                flow_manager.event_sender().emit_flow(
+                    EventSeverity::Critical,
+                    category::FLOW,
+                    format!(
+                        "Flow '{id}' was stopped to apply a configuration change and could not be \
+                         restarted: {e}"
+                    ),
+                    &id,
+                );
+            }
+        },
+    }
+    #[cfg(not(feature = "webrtc"))]
+    let _ = webrtc_sessions;
+}
+
+/// Start `resolved`, or hold its start back while it waits ([`start_waits`])
+/// for [`drain_held_back`] to make. A flow restarted so stays off air from
+/// its stop at its turn until the flow holding what it needs has let it go.
+async fn start_or_hold(
+    flow_manager: &Arc<FlowManager>,
+    webrtc_sessions: &WebrtcRegistry,
+    held: &mut HeldBack,
+    resolved: ResolvedFlow,
+    kind: StartKind,
+) {
+    if let Some((input_id, holder)) = start_waits(flow_manager, held, &resolved).await {
+        tracing::info!(
+            "Config diff: flow '{}' waits to start until flow '{}' lets its input '{}' go \
+             (for input '{input_id}')",
+            resolved.config.id,
+            holder.flow_id,
+            holder.input_id,
+        );
+        held.starts.push(HeldStart { resolved, kind });
+        return;
+    }
+    start_now(flow_manager, webrtc_sessions, resolved, kind).await;
+}
+
+/// Rebuild running flow `flow` from the pushed config, without the inputs the
+/// engine refused to add: the one rebuild of a whole-config push's reconcile,
+/// for a flow it could not reconcile in place, a flow whose take cannot be
+/// done once its new input is let go ([`drain_held_back`]), and the flow
+/// [`settle_held_back`] rebuilds to end a cycle. A restart the configs ask
+/// for (`flow_fields_requiring_restart`, a Hitless leg, an edit that cannot be
+/// swapped) is the flow's turn's own, destroyed and then resolved as before.
+///
+/// Resolved BEFORE the flow is destroyed. A config push touches every flow
+/// and cannot abort on one of them, so a rebuild that was never going to
+/// resolve has to leave the flow running rather than take it off air on the
+/// way to finding that out. Without the inputs the engine refused to add, as
+/// it is saved: its start would refuse them too, and the whole flow with them.
+async fn rebuild_flow(
+    flow_manager: &Arc<FlowManager>,
+    webrtc_sessions: &WebrtcRegistry,
+    new_config: &AppConfig,
+    flow: &FlowConfig,
+    refused_adds: &[RefusedAdd],
+    held: &mut HeldBack,
+) {
+    let id = flow.id.as_str();
+    let mut rebuilt = flow.clone();
+    RefusedAdd::leave_out(refused_adds, &mut rebuilt);
+    match new_config.resolve_flow(&rebuilt) {
+        Ok(resolved) => {
+            let _ = flow_manager.destroy_flow(id).await;
+            held.purge(id);
+            start_or_hold(flow_manager, webrtc_sessions, held, resolved, StartKind::Rebuild).await;
+        }
+        Err(e) => {
+            tracing::error!(
+                "Config diff: flow '{id}' could not be resolved for restart: {e} — left running on its previous configuration"
+            );
+            flow_manager.event_sender().emit_flow(
+                EventSeverity::Critical,
+                category::FLOW,
+                format!(
+                    "Flow '{id}' is still running the inputs and outputs the pushed configuration \
+                     replaced, and that configuration could not be resolved to restart it: {e}"
+                ),
+                id,
+            );
+        }
+    }
+}
+
+/// Make a [`HeldAdd`] whose holder has let go: add the input, or start the
+/// member's new definition, with the retry an addition deferred for a bind
+/// failure gets. An addition refused as a restart would refuse it joins
+/// `refused_adds`; any other failure raises the Warning [`reconcile_inputs`]
+/// and [`replace_edited_inputs`] raise for it.
+async fn make_held_add(
+    flow_manager: &Arc<FlowManager>,
+    webrtc_sessions: &WebrtcRegistry,
+    add: &HeldAdd,
+    refused_adds: &mut Vec<RefusedAdd>,
+) {
+    let (id, flow_id) = (add.def.id.as_str(), add.flow_id.as_str());
+    tracing::info!(
+        "Config diff: flow '{}' let input '{}' go — now {} input '{id}' on flow '{flow_id}'",
+        add.holder.flow_id,
+        add.holder.input_id,
+        if add.swap { "applying the edited definition of" } else { "adding" },
+    );
+    let failed = match add_one(flow_manager, flow_id, &add.def, webrtc_sessions).await {
+        AddResult::Added => None,
+        AddResult::Refused(refusal) => {
+            refused_adds.push(refusal);
+            None
+        }
+        AddResult::Failed(e) => Some(e.to_string()),
+        AddResult::Deferred => match retry_until_bound(flow_manager, flow_id, &add.def).await {
+            None => None,
+            Some(RetryFailure::Refused { code: Some("input_already_member"), .. }) => None,
+            Some(failure) => Some(failure.message().to_string()),
+        },
+    };
+    let Some(message) = failed else {
+        return;
+    };
+    let text = if add.swap {
+        format!(
+            "Input '{id}' could not restart with its new settings and has been dropped from the \
+             running flow: {message}"
+        )
+    } else {
+        format!(
+            "Input '{id}' could not start and has been dropped from the running flow '{flow_id}', \
+             which the saved configuration still lists it in: {message}"
+        )
+    };
+    flow_manager.event_sender().emit_input(EventSeverity::Warning, category::FLOW, text, id);
+}
+
+/// Make what a whole-config push held back whose holder has let go, round
+/// after round until a round makes nothing: the additions (and swaps), then
+/// the takes whose member to go on air is no longer held back, then the
+/// starts no longer waiting. Called after every flow's turn, so a flow's own
+/// order is kept: what a flow holds back exists only once its turn has run.
+///
+/// A take put on air joins `forced_actives`, as the turn's own does; a take
+/// that cannot be done rebuilds its flow ([`rebuild_flow`]).
+async fn drain_held_back(
+    flow_manager: &Arc<FlowManager>,
+    webrtc_sessions: &WebrtcRegistry,
+    new_config: &AppConfig,
+    held: &mut HeldBack,
+    forced_actives: &mut Vec<(String, String)>,
+    refused_adds: &mut Vec<RefusedAdd>,
+) {
+    loop {
+        let mut progress = false;
+
+        let mut at = 0;
+        while at < held.adds.len() {
+            let flow_id = held.adds[at].flow_id.clone();
+            // Its flow has gone; its next start brings the input.
+            if !flow_manager.is_running(&flow_id) {
+                held.adds.remove(at);
+                progress = true;
+                continue;
+            }
+            if held.adds[at].after_take && held.takes.iter().any(|take| take.flow_id == flow_id) {
+                at += 1;
+                continue;
+            }
+            if let Some(holder) = flow_manager.input_held_elsewhere(&flow_id, &held.adds[at].def).await {
+                held.adds[at].holder = holder;
+                at += 1;
+                continue;
+            }
+            let add = held.adds.remove(at);
+            progress = true;
+            make_held_add(flow_manager, webrtc_sessions, &add, refused_adds).await;
+        }
+
+        let mut at = 0;
+        while at < held.takes.len() {
+            let take = &held.takes[at];
+            let first_held = take.candidates.first().is_some_and(|first| {
+                held.adds.iter().any(|add| add.flow_id == take.flow_id && add.def.id == *first)
+            });
+            if first_held {
+                at += 1;
+                continue;
+            }
+            let take = held.takes.remove(at);
+            progress = true;
+            let candidates: Vec<&str> = take.candidates.iter().map(String::as_str).collect();
+            let why = match hand_air_over(flow_manager, &take.flow_id, &take.on_air, &candidates).await {
+                Ok(Some(survivor)) => {
+                    forced_actives.push((take.flow_id.clone(), survivor));
+                    continue;
+                }
+                Ok(None) => "no member it keeps could go on air".to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!(
+                "Config diff: flow '{}' restarting — could not take its input '{}' off air: {why}",
+                take.flow_id,
+                take.on_air,
+            );
+            if let Some(flow) = new_config.flows.iter().find(|f| f.id == take.flow_id) {
+                rebuild_flow(flow_manager, webrtc_sessions, new_config, flow, refused_adds, held).await;
+            }
+        }
+
+        let mut at = 0;
+        while at < held.starts.len() {
+            if start_waits(flow_manager, held, &held.starts[at].resolved).await.is_some() {
+                at += 1;
+                continue;
+            }
+            let start = held.starts.remove(at);
+            progress = true;
+            start_now(flow_manager, webrtc_sessions, start.resolved, start.kind).await;
+        }
+
+        if !progress {
+            break;
+        }
+    }
+}
+
+/// End a whole-config push's reconcile: drain what is held back
+/// ([`drain_held_back`]), and while a take still waits, flows wait on each
+/// other in a cycle (each to take on air the input on air in the next), so
+/// rebuild from the pushed config the one of them first in `start_order`
+/// ([`rebuild_flow`]), and drain again: the cycle is ended by a rebuild,
+/// never by putting on air a member the push does not flag.
+///
+/// What is left then waits on a flow that could not let go (its rebuild
+/// could not be resolved, which raised a Critical): each addition is left
+/// not running, which the saved config still lists, with a Warning
+/// `input_held_by_another_flow`, and each start is made anyway, with that
+/// Warning where another flow still holds one of its inputs.
+#[allow(clippy::too_many_arguments)]
+async fn settle_held_back(
+    flow_manager: &Arc<FlowManager>,
+    webrtc_sessions: &WebrtcRegistry,
+    new_config: &AppConfig,
+    start_order: &[&str],
+    held: &mut HeldBack,
+    forced_actives: &mut Vec<(String, String)>,
+    refused_adds: &mut Vec<RefusedAdd>,
+) {
+    loop {
+        drain_held_back(flow_manager, webrtc_sessions, new_config, held, forced_actives, refused_adds)
+            .await;
+        let Some(first) = held.takes.first() else {
+            break;
+        };
+        let flow_id = start_order
+            .iter()
+            .find(|id| held.takes.iter().any(|take| take.flow_id == **id))
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| first.flow_id.clone());
+        tracing::warn!(
+            "Config diff: flows wait on each other to take an input on air — rebuilding flow \
+             '{flow_id}' from the pushed configuration"
+        );
+        held.takes.retain(|take| take.flow_id != flow_id);
+        if let Some(flow) = new_config.flows.iter().find(|f| f.id == flow_id) {
+            rebuild_flow(flow_manager, webrtc_sessions, new_config, flow, refused_adds, held).await;
+        }
+    }
+
+    let held_by_another_flow = |flow_id: &str, input_id: &str, holder: &crate::engine::manager::InputHolder, what: String| {
+        tracing::warn!("{what}");
+        flow_manager.event_sender().send(Event {
+            severity: EventSeverity::Warning,
+            category: category::FLOW.to_string(),
+            message: what,
+            details: Some(serde_json::json!({
+                "error_code": "input_held_by_another_flow",
+                "flow_id": flow_id,
+                "input_id": input_id,
+                "holder_flow_id": holder.flow_id,
+                "holder_input_id": holder.input_id,
+            })),
+            flow_id: Some(flow_id.to_string()),
+            input_id: Some(input_id.to_string()),
+            output_id: None,
+        });
+    };
+    for add in std::mem::take(&mut held.adds) {
+        let (id, flow_id) = (add.def.id.as_str(), add.flow_id.as_str());
+        held_by_another_flow(
+            flow_id,
+            id,
+            &add.holder,
+            format!(
+                "Input '{id}' is not running on flow '{flow_id}', which the saved configuration \
+                 lists it in: flow '{}' still holds its input '{}'",
+                add.holder.flow_id, add.holder.input_id
+            ),
+        );
+    }
+    for start in std::mem::take(&mut held.starts) {
+        if let Some((input_id, holder)) = start_waits(flow_manager, held, &start.resolved).await {
+            let flow_id = start.resolved.config.id.as_str();
+            held_by_another_flow(
+                flow_id,
+                &input_id,
+                &holder,
+                format!(
+                    "Flow '{flow_id}' was started with input '{input_id}' while flow '{}' still \
+                     holds its input '{}'",
+                    holder.flow_id, holder.input_id
+                ),
+            );
+        }
+        start_now(flow_manager, webrtc_sessions, start.resolved, start.kind).await;
+    }
+}
+
 /// Reconcile a running flow's input roster against the new config, and report
 /// the ids that could not be reconciled.
 ///
@@ -11135,6 +13812,9 @@ fn refused_adds_error(refused: &[RefusedAdd]) -> CommandError {
 /// still holds — additions run first, so the incoming listener meets a bound
 /// port — which is why the event says so rather than the flow quietly running
 /// one input short.
+///
+/// The `update_flow` route's reconcile: [`reconcile_inputs`] holding nothing
+/// back.
 async fn diff_inputs(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
@@ -11142,6 +13822,36 @@ async fn diff_inputs(
     input_defs: &[InputDefinition],
     webrtc_sessions: &WebrtcRegistry,
 ) -> InputDiffOutcome {
+    reconcile_inputs(flow_manager, flow_id, new_input_ids, input_defs, webrtc_sessions, None)
+        .await
+        .0
+}
+
+/// [`diff_inputs`], and for a whole-config push (`hold` is `Some`) what it
+/// held back for another flow to let go of (edge#244).
+///
+/// With `hold` set, an addition another running flow still holds — an input
+/// of its id, or one binding an address it binds
+/// ([`FlowManager::input_held_elsewhere`]) — is not made: it is returned as a
+/// [`HeldAdd`] for [`drain_held_back`] to make once that flow lets it go. And
+/// the removal of the input on air waits, as a [`WaitingTake`], while the
+/// member the push puts on air in its place ([`surviving_active_candidates`]'
+/// first) is held back so; the other removals run meanwhile. An addition that
+/// meets its address bound while a take waits is held back until the take,
+/// the input on air being what can hold its address, rather than retried at
+/// once. `hold` names the members whose new definitions
+/// [`replace_edited_inputs`] held back, which are not added here.
+///
+/// With `hold` `None`, or where no other flow holds anything the flow needs,
+/// this is [`diff_inputs`] exactly.
+async fn reconcile_inputs(
+    flow_manager: &Arc<FlowManager>,
+    flow_id: &str,
+    new_input_ids: &[String],
+    input_defs: &[InputDefinition],
+    webrtc_sessions: &WebrtcRegistry,
+    hold: Option<&std::collections::HashSet<String>>,
+) -> (InputDiffOutcome, Vec<HeldAdd>, Option<WaitingTake>) {
     use std::collections::HashSet;
 
     // A flow that is mid-teardown is neither running nor absent. Without this
@@ -11162,11 +13872,12 @@ async fn diff_inputs(
             "Config diff: flow '{flow_id}' is {why} — deferring its input reconcile to a full \
              restart rather than diffing against a flow that is not there"
         );
-        return InputDiffOutcome {
+        let outcome = InputDiffOutcome {
             unreconciled: new_input_ids.to_vec(),
             forced_active: None,
             refused_adds: Vec::new(),
         };
+        return (outcome, Vec::new(), None);
     };
     let running_set: HashSet<&str> = running.iter().map(|s| s.as_str()).collect();
     let new_set: HashSet<&str> = new_input_ids.iter().map(|s| s.as_str()).collect();
@@ -11182,10 +13893,12 @@ async fn diff_inputs(
     let mut deferred_adds: Vec<&str> = Vec::new();
     // Adds the engine refused with a code of its own; see `InputDiffOutcome`.
     let mut refused_adds: Vec<RefusedAdd> = Vec::new();
+    // Adds another running flow still holds what they need of.
+    let mut held: Vec<HeldAdd> = Vec::new();
 
     // Add newly referenced inputs FIRST — see the note on this function.
     for &id in &new_set {
-        if running_set.contains(id) {
+        if running_set.contains(id) || hold.is_some_and(|swaps| swaps.contains(id)) {
             continue;
         }
         let Some(input_def) = input_defs.iter().find(|d| d.id == id) else {
@@ -11206,31 +13919,30 @@ async fn diff_inputs(
             );
             continue;
         };
-        tracing::info!("Config diff: adding input '{id}' to flow '{flow_id}'");
-        let spawn_started_at = std::time::Instant::now();
-        let hot_added = match flow_manager.add_input(flow_id, input_def.clone()).await {
-            Ok(info) => info,
-            Err(e) => {
-                tracing::warn!("Failed to add input '{id}' to flow '{flow_id}': {e}");
-                if let Some(refusal) = e.downcast_ref::<crate::engine::flow::InputMembershipError>() {
-                    // A member already: running, as the edit asks.
-                    if refusal.code == "input_already_member" {
-                        continue;
-                    }
-                    // Refused as a restart would refuse it: the engine has
-                    // raised its events, and the caller leaves the input out
-                    // of what it saves. Any other refusal falls through to
-                    // the Warning below, the input left in the saved flow.
-                    if RefusedAdd::CODES.contains(&refusal.code) {
-                        refused_adds.push(RefusedAdd {
-                            flow_id: flow_id.to_string(),
-                            input_id: id.to_string(),
-                            code: refusal.code,
-                            message: refusal.message.clone(),
-                        });
-                        continue;
-                    }
-                }
+        if hold.is_some()
+            && let Some(holder) = flow_manager.input_held_elsewhere(flow_id, input_def).await
+        {
+            tracing::info!(
+                "Config diff: input '{id}' waits to be added to flow '{flow_id}' until flow '{}' \
+                 lets its input '{}' go",
+                holder.flow_id,
+                holder.input_id,
+            );
+            held.push(HeldAdd {
+                flow_id: flow_id.to_string(),
+                def: input_def.clone(),
+                swap: false,
+                holder,
+                after_take: false,
+            });
+            continue;
+        }
+        match add_one(flow_manager, flow_id, input_def, webrtc_sessions).await {
+            AddResult::Added => {}
+            // Refused as a restart would refuse it: the engine has raised its
+            // events, and the caller leaves the input out of what it saves.
+            AddResult::Refused(refusal) => refused_adds.push(refusal),
+            AddResult::Failed(e) => {
                 flow_manager.event_sender().emit_input(
                     EventSeverity::Warning,
                     category::FLOW,
@@ -11239,25 +13951,6 @@ async fn diff_inputs(
                          even though the saved configuration lists it: {e}"
                     ),
                     id,
-                );
-                continue;
-            }
-        };
-        if let Some(err) = wait_for_first_bind_failure(
-            flow_manager.event_sender(),
-            flow_id,
-            spawn_started_at,
-        )
-        .await
-        {
-            tracing::warn!(
-                "Input '{id}' bind failure on flow '{flow_id}': {} — rolling back",
-                err.message,
-            );
-            if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await {
-                tracing::warn!(
-                    "Failed to roll back input '{id}' on flow '{flow_id}' after it failed to \
-                     bind: {rollback}"
                 );
             }
             // Defer rather than give up. Additions run before removals (#84: a
@@ -11273,21 +13966,8 @@ async fn diff_inputs(
             // the swap without reordering the general case and without
             // escalating to a restart. If it still fails then, it was not the
             // ordering, and the retry reports it exactly as this arm used to.
-            deferred_adds.push(id);
-            continue;
+            AddResult::Deferred => deferred_adds.push(id),
         }
-        // Register WHIP session channel if this hot-added input is a
-        // WHIP server, so browsers can pair without a flow restart.
-        #[cfg(feature = "webrtc")]
-        if let Some((tx, bearer_token)) = hot_added.whip_info
-            && let Some(registry) = webrtc_sessions {
-                registry.register_whip_input(flow_id, tx, bearer_token);
-                tracing::info!(
-                    "Registered hot-added WHIP input '{id}' for flow '{flow_id}' (diff path)"
-                );
-            }
-        #[cfg(not(feature = "webrtc"))]
-        let _ = hot_added;
     }
 
     // Now remove what the new config dropped.
@@ -11295,6 +13975,8 @@ async fn diff_inputs(
     // The last survivor the reconciler put on air, if any — returned so the
     // caller can write it into `cfg.inputs[].active` before persisting.
     let mut forced_active: Option<String> = None;
+    // The removal of the input on air, waiting for its replacement.
+    let mut waiting: Option<WaitingTake> = None;
     for id in running_set.iter().copied() {
         if new_set.contains(id) {
             continue;
@@ -11317,43 +13999,34 @@ async fn diff_inputs(
             .downcast_ref::<crate::engine::flow::InputMembershipError>()
             .is_some_and(|m| m.code == "active_input_in_use");
         if active_conflict {
-            let mut removed = false;
-            for survivor in surviving_active_candidates(new_input_ids, input_defs, id) {
+            let candidates = surviving_active_candidates(new_input_ids, input_defs, id);
+            // The member to go on air is still held elsewhere: wait for it,
+            // and carry on with the other removals, which another flow may be
+            // waiting on in its turn.
+            if let Some(swaps) = hold
+                && let Some(first) = candidates.first()
+                && (swaps.contains(*first) || held.iter().any(|add| add.def.id == *first))
+            {
                 tracing::info!(
-                    "Config diff: '{id}' is on air and is being removed — activating '{survivor}' first"
+                    "Config diff: '{id}' is on air on flow '{flow_id}' and is being removed — \
+                     waiting for '{first}', which another flow still holds, to go on air first"
                 );
-                // `reassign_active_input`, not `switch_active_input`: this only
-                // needs the pointer moved so the removal gate lets go. The Take
-                // wrapper would additionally splice every PID-bus slot carrying
-                // the survivor, cutting an assembled flow's program on air when
-                // nothing in the operator's edit asked for it.
-                if let Err(e) = flow_manager.reassign_active_input(flow_id, survivor).await {
-                    tracing::warn!(
-                        "Failed to activate '{survivor}' on flow '{flow_id}' before removing '{id}': {e}"
-                    );
+                waiting = Some(WaitingTake {
+                    flow_id: flow_id.to_string(),
+                    on_air: id.to_string(),
+                    candidates: candidates.iter().map(|c| c.to_string()).collect(),
+                });
+                continue;
+            }
+            match hand_air_over(flow_manager, flow_id, id, &candidates).await {
+                Ok(Some(survivor)) => {
+                    forced_active = Some(survivor);
                     continue;
                 }
-                match flow_manager.remove_input(flow_id, id).await {
-                    Ok(()) => {
-                        // Only once the removal actually succeeded is this the
-                        // slot's real occupant — a reassignment followed by a
-                        // refusal leaves the engine on the survivor but the
-                        // flow condemned to a restart, and that restart
-                        // resolves from config anyway.
-                        forced_active = Some(survivor.to_string());
-                        removed = true;
-                        break;
-                    }
-                    // A second refusal is a different reason than the one the
-                    // reassignment cleared; another survivor cannot help.
-                    Err(e) => {
-                        err = e;
-                        break;
-                    }
-                }
-            }
-            if removed {
-                continue;
+                Ok(None) => {}
+                // A second refusal is a different reason than the one the
+                // reassignment cleared; another survivor cannot help.
+                Err(e) => err = e,
             }
         }
 
@@ -11383,31 +14056,26 @@ async fn diff_inputs(
             let Some(input_def) = input_defs.iter().find(|d| d.id == id) else {
                 continue;
             };
+            // The input on air still runs while its take waits, and its
+            // address may be the one this addition met: added after the take.
+            if let Some(take) = &waiting {
+                held.push(HeldAdd {
+                    flow_id: flow_id.to_string(),
+                    def: input_def.clone(),
+                    swap: false,
+                    holder: crate::engine::manager::InputHolder {
+                        flow_id: flow_id.to_string(),
+                        input_id: take.on_air.clone(),
+                    },
+                    after_take: true,
+                });
+                continue;
+            }
             tracing::info!(
                 "Config diff: retrying input '{id}' on flow '{flow_id}' now that the removals \
                  have released their addresses"
             );
-            // `remove_input` returns once the input task has been signalled, not
-            // once its socket is closed, so the freed address can still be held
-            // for a moment. A single retry therefore races the teardown it is
-            // waiting on — measured flaky in the #89 harness. A few attempts a
-            // short interval apart make it deterministic without inventing a
-            // synchronous close path through the whole input stack.
-            const RETRY_ATTEMPTS: usize = 4;
-            const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
-            let mut retry_err = None;
-            for attempt in 0..RETRY_ATTEMPTS {
-                if attempt > 0 {
-                    tokio::time::sleep(RETRY_INTERVAL).await;
-                }
-                retry_err = retry_deferred_add(flow_manager, flow_id, input_def).await.err();
-                // Only a bind failure is the race the retry waits out: the
-                // engine refuses the next attempt as it refused this one.
-                if !matches!(retry_err, Some(RetryFailure::BindFailed(_))) {
-                    break;
-                }
-            }
-            match retry_err {
+            match retry_until_bound(flow_manager, flow_id, input_def).await {
                 None => {
                     tracing::info!(
                         "Config diff: input '{id}' started on retry — the collision was the \
@@ -11446,13 +14114,158 @@ async fn diff_inputs(
         }
     }
 
-    #[cfg(not(feature = "webrtc"))]
-    let _ = webrtc_sessions;
-    InputDiffOutcome {
+    let outcome = InputDiffOutcome {
         unreconciled,
         forced_active,
         refused_adds,
+    };
+    (outcome, held, waiting)
+}
+
+/// What [`add_one`] made of an addition to a running flow.
+enum AddResult {
+    /// Running, or a member already (running, as the edit asks).
+    Added,
+    /// It failed to bind and was taken back out: another input may still
+    /// hold its address.
+    Deferred,
+    /// Refused as a restart would refuse it ([`RefusedAdd::CODES`]).
+    Refused(RefusedAdd),
+    /// The engine refused it otherwise.
+    Failed(anyhow::Error),
+}
+
+/// Add `input_def` to running flow `flow_id` and wait out its first bind
+/// ([`FIRST_BIND_WAIT`]), taking it back out if it fails to bind, and
+/// register a WHIP-server input's session channel. One addition of
+/// [`reconcile_inputs`], or one [`drain_held_back`] makes once the flow
+/// holding what it needs has let it go.
+async fn add_one(
+    flow_manager: &Arc<FlowManager>,
+    flow_id: &str,
+    input_def: &InputDefinition,
+    webrtc_sessions: &WebrtcRegistry,
+) -> AddResult {
+    let id = input_def.id.as_str();
+    tracing::info!("Config diff: adding input '{id}' to flow '{flow_id}'");
+    let spawn_started_at = std::time::Instant::now();
+    let hot_added = match flow_manager.add_input(flow_id, input_def.clone()).await {
+        Ok(info) => info,
+        Err(e) => {
+            tracing::warn!("Failed to add input '{id}' to flow '{flow_id}': {e}");
+            if let Some(refusal) = e.downcast_ref::<crate::engine::flow::InputMembershipError>() {
+                // A member already: running, as the edit asks.
+                if refusal.code == "input_already_member" {
+                    return AddResult::Added;
+                }
+                // Refused as a restart would refuse it. Any other refusal is
+                // a failure, the input left in the saved flow.
+                if RefusedAdd::CODES.contains(&refusal.code) {
+                    return AddResult::Refused(RefusedAdd {
+                        flow_id: flow_id.to_string(),
+                        input_id: id.to_string(),
+                        code: refusal.code,
+                        message: refusal.message.clone(),
+                    });
+                }
+            }
+            return AddResult::Failed(e);
+        }
+    };
+    if let Some(err) =
+        wait_for_first_bind_failure(flow_manager.event_sender(), flow_id, spawn_started_at).await
+    {
+        tracing::warn!(
+            "Input '{id}' bind failure on flow '{flow_id}': {} — rolling back",
+            err.message,
+        );
+        if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await {
+            tracing::warn!(
+                "Failed to roll back input '{id}' on flow '{flow_id}' after it failed to \
+                 bind: {rollback}"
+            );
+        }
+        return AddResult::Deferred;
     }
+    // Register WHIP session channel if this hot-added input is a
+    // WHIP server, so browsers can pair without a flow restart.
+    #[cfg(feature = "webrtc")]
+    if let Some((tx, bearer_token)) = hot_added.whip_info
+        && let Some(registry) = webrtc_sessions {
+            registry.register_whip_input(flow_id, tx, bearer_token);
+            tracing::info!(
+                "Registered hot-added WHIP input '{id}' for flow '{flow_id}' (diff path)"
+            );
+        }
+    #[cfg(not(feature = "webrtc"))]
+    let _ = (hot_added, webrtc_sessions);
+    AddResult::Added
+}
+
+/// Put a member the new roster keeps on air in place of `on_air`, which the
+/// push takes out of running flow `flow_id`, and take `on_air` out: each of
+/// `candidates` in turn ([`surviving_active_candidates`]) until one goes on
+/// air. `Ok(Some(member))` once `on_air` is out; `Ok(None)` when no candidate
+/// could go on air; `Err` the refusal of the removal that followed one.
+async fn hand_air_over(
+    flow_manager: &Arc<FlowManager>,
+    flow_id: &str,
+    on_air: &str,
+    candidates: &[&str],
+) -> anyhow::Result<Option<String>> {
+    for &survivor in candidates {
+        tracing::info!(
+            "Config diff: '{on_air}' is on air and is being removed — activating '{survivor}' first"
+        );
+        // `reassign_active_input`, not `switch_active_input`: this only
+        // needs the pointer moved so the removal gate lets go. The Take
+        // wrapper would additionally splice every PID-bus slot carrying
+        // the survivor, cutting an assembled flow's program on air when
+        // nothing in the operator's edit asked for it.
+        if let Err(e) = flow_manager.reassign_active_input(flow_id, survivor).await {
+            tracing::warn!(
+                "Failed to activate '{survivor}' on flow '{flow_id}' before removing '{on_air}': {e}"
+            );
+            continue;
+        }
+        // Only once the removal actually succeeded is this the slot's real
+        // occupant — a reassignment followed by a refusal leaves the engine
+        // on the survivor but the flow condemned to a restart, and that
+        // restart resolves from config anyway.
+        flow_manager.remove_input(flow_id, on_air).await?;
+        return Ok(Some(survivor.to_string()));
+    }
+    Ok(None)
+}
+
+/// The retry of an addition deferred for a bind failure: up to four
+/// attempts 150 ms apart, the first at once. `None` once the input runs.
+async fn retry_until_bound(
+    flow_manager: &Arc<FlowManager>,
+    flow_id: &str,
+    input_def: &InputDefinition,
+) -> Option<RetryFailure> {
+    // `remove_input` returns once the input task has been signalled, not
+    // once its socket is closed, so the freed address can still be held
+    // for a moment. A single retry therefore races the teardown it is
+    // waiting on — measured flaky in the #89 harness. A few attempts a
+    // short interval apart make it deterministic without inventing a
+    // synchronous close path through the whole input stack.
+    const RETRY_ATTEMPTS: usize = 4;
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+    let mut retry_err = None;
+    for attempt in 0..RETRY_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(RETRY_INTERVAL).await;
+        }
+        retry_err = retry_deferred_add(flow_manager, flow_id, input_def).await.err();
+        // Only a bind failure is the race the retry waits out: the
+        // engine refuses the next attempt as it refused this one.
+        if !matches!(retry_err, Some(RetryFailure::BindFailed(_))) {
+            break;
+        }
+    }
+    retry_err
 }
 
 /// Why [`retry_deferred_add`] did not start an input.
@@ -11538,14 +14351,24 @@ async fn retry_deferred_add(
 /// onto a busy port) is rolled back and reported as an event rather than
 /// escalated to a restart — a restart would hit the identical bind failure,
 /// having interrupted the on-air input to get there.
+///
+/// A new definition binding an address another running flow still holds
+/// ([`FlowManager::input_held_elsewhere`]: re-pointed onto the port of an
+/// input that flow lets go at its turn) is not started once the old one is
+/// out: it is returned as a held swap ([`HeldAdd::swap`]) for
+/// [`drain_held_back`] to start once that flow has let the address go, and
+/// never needs the restart (edge#244). Up to 0.119.0 it was started at once
+/// and, meeting the address bound, dropped from the running flow with a
+/// Warning, whichever flow the push listed first.
 async fn replace_edited_inputs(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
     edited: &[String],
     input_defs: &[InputDefinition],
     webrtc_sessions: &WebrtcRegistry,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<HeldAdd>) {
     let mut needs_restart = Vec::new();
+    let mut held = Vec::new();
 
     for id in edited {
         let Some(new_def) = input_defs.iter().find(|d| d.id == *id) else {
@@ -11561,6 +14384,23 @@ async fn replace_edited_inputs(
             );
             needs_restart.push(id.clone());
             break;
+        }
+
+        if let Some(holder) = flow_manager.input_held_elsewhere(flow_id, new_def).await {
+            tracing::info!(
+                "Config diff: edited input '{id}' waits to be started on flow '{flow_id}' until \
+                 flow '{}' lets its input '{}' go",
+                holder.flow_id,
+                holder.input_id,
+            );
+            held.push(HeldAdd {
+                flow_id: flow_id.to_string(),
+                def: new_def.clone(),
+                swap: true,
+                holder,
+                after_take: false,
+            });
+            continue;
         }
 
         tracing::info!(
@@ -11621,7 +14461,7 @@ async fn replace_edited_inputs(
 
     #[cfg(not(feature = "webrtc"))]
     let _ = webrtc_sessions;
-    needs_restart
+    (needs_restart, held)
 }
 
 /// Detect whether the delta between the saved rosters `old_ids` and
