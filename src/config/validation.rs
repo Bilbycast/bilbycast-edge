@@ -9800,6 +9800,24 @@ pub fn validate_port_conflicts_with_input(
     validate_port_conflicts(&probe)
 }
 
+/// Whether two input definitions bind a local address in common, as
+/// [`validate_port_conflicts`] judges two inputs of one config: one protocol
+/// and port, on one address or with either on the wildcard. Multicast and
+/// ephemeral (port 0) binds share nothing. An input that conflicts with
+/// itself, which no valid config holds, shares one with any. For
+/// `update_config`, which reconciles a flow letting an address go ahead of a
+/// flow taking it on.
+pub fn inputs_share_a_bind(a: &InputDefinition, b: &InputDefinition) -> bool {
+    let mut probe = AppConfig::default();
+    // The two inputs alone: port 0 is passed over, so the API binds nothing.
+    probe.server.listen_port = 0;
+    probe.monitor = None;
+    probe.tunnels.clear();
+    probe.outputs.clear();
+    probe.inputs = vec![a.clone(), b.clone()];
+    validate_port_conflicts(&probe).is_err()
+}
+
 /// Output twin of [`validate_port_conflicts_with_input`].
 pub fn validate_port_conflicts_with_output(
     config: &AppConfig,
@@ -15630,6 +15648,58 @@ pub(crate) mod tests {
         );
         let config = make_tunnel_config(vec![tunnel.clone()]);
         assert!(validate_port_conflicts_with_tunnel(&config, &tunnel).is_ok());
+    }
+
+    /// Two inputs share a bind where a config holding both is refused for a
+    /// port conflict, whatever their ids, and nowhere else.
+    #[test]
+    fn inputs_share_a_bind_where_one_config_could_not_hold_both() {
+        let input = |id: &str, kind: &str, bind_addr: &str| -> InputDefinition {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "type": kind, "bind_addr": bind_addr
+            }))
+            .expect("input fixture")
+        };
+        let udp = input("q", "udp", "127.0.0.1:5000");
+        assert!(inputs_share_a_bind(
+            &input("z", "udp", "127.0.0.1:5000"),
+            &udp
+        ));
+        assert!(
+            inputs_share_a_bind(&input("q", "rtp", "0.0.0.0:5000"), &udp),
+            "the wildcard"
+        );
+        assert!(
+            !inputs_share_a_bind(&input("z", "udp", "127.0.0.1:5001"), &udp),
+            "another port"
+        );
+        assert!(
+            !inputs_share_a_bind(&input("z", "udp", "127.0.0.2:5000"), &udp),
+            "another address"
+        );
+        assert!(
+            !inputs_share_a_bind(
+                &input("z", "udp", "0.0.0.0:0"),
+                &input("q", "udp", "0.0.0.0:0")
+            ),
+            "ephemeral"
+        );
+        assert!(
+            !inputs_share_a_bind(
+                &input("z", "udp", "239.1.1.1:5000"),
+                &input("q", "udp", "239.1.1.1:5000")
+            ),
+            "multicast"
+        );
+        // The API server binds nothing in the probe: an RTMP input on its
+        // port shares nothing with an input elsewhere.
+        let api_port = AppConfig::default().server.listen_port;
+        let rtmp: InputDefinition = serde_json::from_value(serde_json::json!({
+            "id": "z", "name": "z", "type": "rtmp",
+            "listen_addr": format!("0.0.0.0:{api_port}"), "app": "live"
+        }))
+        .expect("rtmp fixture");
+        assert!(!inputs_share_a_bind(&rtmp, &udp));
     }
 
     /// The hot-add sites must run their *authoritative* port check under the

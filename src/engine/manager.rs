@@ -150,8 +150,29 @@ pub struct NodeInputPublisher {
     pub psi_catalog: Arc<PsiCatalogStore>,
     /// Which registration this is: every [`FlowManager::register_input_publisher`]
     /// takes a new one, larger than any before it on the node. A demuxer
-    /// records the one it subscribed to ([`DemuxerSlot::generation`]).
+    /// records the one it subscribed to ([`DemuxerSlot::generation`]), and
+    /// the flow that registered it the one it may unregister
+    /// ([`FlowManager::unregister_input_publisher`]).
     pub generation: u64,
+}
+
+/// What [`FlowManager::register_input_publisher`] hands the flow starting
+/// the input.
+pub struct PublisherRegistration {
+    /// The input's PSI catalogue, kept across registrations of the input.
+    pub psi_catalog: Arc<PsiCatalogStore>,
+    /// The registration's [`NodeInputPublisher::generation`], which the flow
+    /// keeps to unregister this registration and no later one.
+    pub generation: u64,
+}
+
+/// A running flow holding what another flow's input needs to start, as
+/// [`FlowManager::input_held_elsewhere`] finds it: the flow, and its input
+/// of the same id or binding the same address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputHolder {
+    pub flow_id: String,
+    pub input_id: String,
 }
 
 /// One node-wide refcounted `TsEsDemuxer` task. The owning
@@ -330,7 +351,10 @@ impl FlowManager {
     /// task. Reusing an existing entry's catalogue lets the input
     /// publisher be re-registered without losing PSI history; in
     /// today's single-owner reality this path is taken only after a
-    /// flow restart on the same input.
+    /// flow restart on the same input. Returns as well the registration's
+    /// generation, which the caller hands back to
+    /// [`Self::unregister_input_publisher`]: a flow takes out only its own
+    /// registration, never one another flow has made since.
     ///
     /// Idempotent on the publisher slot: re-registering an `input_id`
     /// replaces the previous broadcast `Sender` so cross-flow
@@ -348,7 +372,7 @@ impl FlowManager {
         &self,
         input_id: &str,
         sender: broadcast::Sender<RtpPacket>,
-    ) -> Arc<PsiCatalogStore> {
+    ) -> PublisherRegistration {
         // `entry` keeps it atomic against concurrent register calls for
         // the same input id (e.g. a flow stop+restart racing), and the
         // generation taken under it orders them.
@@ -385,7 +409,10 @@ impl FlowManager {
         if let Some(slot) = stale {
             slot.cancel.cancel();
         }
-        psi_catalog
+        PublisherRegistration {
+            psi_catalog,
+            generation,
+        }
     }
 
     /// An input's publisher has come up — its flow started it, started it
@@ -428,12 +455,18 @@ impl FlowManager {
         });
     }
 
-    /// Unregister an input's publisher when the owning flow stops.
-    /// Subscribers see `RecvError::Closed` on the next `recv()` and
-    /// reconnect (or exit, depending on their drop policy). Idempotent.
-    #[allow(dead_code)]
-    pub fn unregister_input_publisher(&self, input_id: &str) {
-        self.input_publishers.remove(input_id);
+    /// Unregister an input's publisher when the owning flow stops or lets
+    /// the input go: the registration of `generation`, the one
+    /// [`Self::register_input_publisher`] gave that flow, and no other.
+    /// Another flow may have registered the input since — a whole-config
+    /// push moving it from one flow to another, a flow taking it on while the
+    /// flow giving it up still ran it — and a late removal by the first must
+    /// not take out the publisher of the second, which every consumer of the
+    /// input on the node looks up. Idempotent. Up to 0.119.0 any removal took
+    /// out whatever was registered under the id (edge#244).
+    pub fn unregister_input_publisher(&self, input_id: &str, generation: u64) {
+        self.input_publishers
+            .remove_if(input_id, |_, publisher| publisher.generation == generation);
     }
 
     /// Subscribe to a node-wide input's broadcast channel. Returns
@@ -1067,6 +1100,57 @@ impl FlowManager {
         let runtime = self.flows.get(flow_id)?;
         let handles = runtime.input_handles.read().await;
         Some(handles.keys().cloned().collect())
+    }
+
+    /// The running flow other than `flow_id` that still holds what `def`
+    /// needs to start: an input of `def`'s id, or another input binding an
+    /// address `def` binds ([`crate::config::validation::inputs_share_a_bind`]).
+    /// `None` when no other flow holds either.
+    ///
+    /// For a whole-config push moving inputs between running flows
+    /// (`update_config`), which holds a flow's addition back until the flow
+    /// holding it lets it go (edge#244). `flow_id` itself is passed over: an
+    /// addition on the address of the flow's own outgoing input is that
+    /// flow's own reconcile's to order.
+    ///
+    /// It does not see a flow being destroyed, which has left the running
+    /// flows before its stop releases its sockets, nor an address an output
+    /// binds. An input meeting one of those meets the bind failure it always
+    /// did.
+    pub async fn input_held_elsewhere(
+        &self,
+        flow_id: &str,
+        def: &crate::config::models::InputDefinition,
+    ) -> Option<InputHolder> {
+        // Collected first: no map guard is held across the awaits below.
+        let others: Vec<(String, Arc<FlowRuntime>)> = self
+            .flows
+            .iter()
+            .filter(|flow| flow.key() != flow_id)
+            .map(|flow| (flow.key().clone(), Arc::clone(flow.value())))
+            .collect();
+        for (other, runtime) in others {
+            if runtime.input_handles.read().await.contains_key(&def.id) {
+                return Some(InputHolder {
+                    flow_id: other,
+                    input_id: def.id.clone(),
+                });
+            }
+            let by_address = runtime
+                .live_inputs
+                .read()
+                .await
+                .iter()
+                .find(|d| d.id != def.id && crate::config::validation::inputs_share_a_bind(d, def))
+                .map(|d| d.id.clone());
+            if let Some(input_id) = by_address {
+                return Some(InputHolder {
+                    flow_id: other,
+                    input_id,
+                });
+            }
+        }
+        None
     }
 
     /// Return the set of input ids that appear inside any `Hitless` slot
@@ -1784,7 +1868,7 @@ mod tests {
     async fn input_publisher_round_trip() {
         let fm = make_fm();
         let (tx, _rx_drop) = broadcast::channel::<RtpPacket>(8);
-        fm.register_input_publisher("in-a", tx.clone());
+        let registration = fm.register_input_publisher("in-a", tx.clone());
         let mut rx = fm.subscribe_input("in-a").expect("publisher registered");
         // Publish via the cloned sender; subscriber should see it.
         let pkt = RtpPacket {
@@ -1801,7 +1885,7 @@ mod tests {
         let got = rx.recv().await.expect("recv ok");
         assert_eq!(got.data.len(), 8);
         // Unregister, subscribe should return None now.
-        fm.unregister_input_publisher("in-a");
+        fm.unregister_input_publisher("in-a", registration.generation);
         assert!(fm.subscribe_input("in-a").is_none());
     }
 
@@ -1998,7 +2082,7 @@ mod tests {
     async fn psi_catalog_shared_via_register_input_publisher() {
         let fm = make_fm();
         let (tx, _rx_drop) = broadcast::channel::<RtpPacket>(8);
-        let cat_owner = fm.register_input_publisher("in-a", tx);
+        let cat_owner = fm.register_input_publisher("in-a", tx).psi_catalog;
         // Foreign-side lookup returns the SAME Arc.
         let cat_foreign = fm.psi_catalog_for_input("in-a").expect("registered");
         assert!(
@@ -2018,9 +2102,9 @@ mod tests {
     async fn psi_catalog_preserved_across_re_register() {
         let fm = make_fm();
         let (tx1, _rx1_drop) = broadcast::channel::<RtpPacket>(8);
-        let cat1 = fm.register_input_publisher("in-a", tx1);
+        let cat1 = fm.register_input_publisher("in-a", tx1).psi_catalog;
         let (tx2, _rx2_drop) = broadcast::channel::<RtpPacket>(8);
-        let cat2 = fm.register_input_publisher("in-a", tx2);
+        let cat2 = fm.register_input_publisher("in-a", tx2).psi_catalog;
         assert!(
             Arc::ptr_eq(&cat1, &cat2),
             "re-registering an input id must keep the same PsiCatalogStore"
@@ -2034,14 +2118,45 @@ mod tests {
     async fn psi_catalog_dropped_on_unregister() {
         let fm = make_fm();
         let (tx1, _rx1_drop) = broadcast::channel::<RtpPacket>(8);
-        let cat1 = fm.register_input_publisher("in-a", tx1);
-        fm.unregister_input_publisher("in-a");
+        let first = fm.register_input_publisher("in-a", tx1);
+        fm.unregister_input_publisher("in-a", first.generation);
         assert!(fm.psi_catalog_for_input("in-a").is_none());
         let (tx2, _rx2_drop) = broadcast::channel::<RtpPacket>(8);
-        let cat2 = fm.register_input_publisher("in-a", tx2);
+        let cat2 = fm.register_input_publisher("in-a", tx2).psi_catalog;
         assert!(
-            !Arc::ptr_eq(&cat1, &cat2),
+            !Arc::ptr_eq(&first.psi_catalog, &cat2),
             "fresh registration after unregister must allocate a new store"
+        );
+    }
+
+    /// A flow lets go of the registration it made and no later one: a
+    /// late removal by a flow giving an input up leaves in place the
+    /// publisher another flow registered since, taking the input on
+    /// (edge#244: a whole-config push moving an input to a flow listed
+    /// ahead of the flow giving it up left the input with no publisher, and
+    /// every consumer looking it up took it for not running).
+    #[tokio::test]
+    async fn unregistering_an_input_publisher_leaves_a_later_registration_in_place() {
+        let fm = make_fm();
+        let (tx1, _rx1_drop) = broadcast::channel::<RtpPacket>(8);
+        let first = fm.register_input_publisher("in-a", tx1);
+        let (tx2, _rx2_drop) = broadcast::channel::<RtpPacket>(8);
+        let second = fm.register_input_publisher("in-a", tx2.clone());
+        assert!(second.generation > first.generation);
+        fm.unregister_input_publisher("in-a", first.generation);
+        let _rx = fm
+            .subscribe_input("in-a")
+            .expect("the later registration stands");
+        assert_eq!(
+            tx2.receiver_count(),
+            2,
+            "and it is the later publisher's channel"
+        );
+        assert!(fm.psi_catalog_for_input("in-a").is_some());
+        fm.unregister_input_publisher("in-a", second.generation);
+        assert!(
+            fm.subscribe_input("in-a").is_none(),
+            "its own registration goes"
         );
     }
 

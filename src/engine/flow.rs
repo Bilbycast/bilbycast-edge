@@ -355,14 +355,17 @@ pub struct FlowRuntime {
     /// `None` should never be observed in production because the manager
     /// outlives every flow it owns.
     pub flow_manager_weak: std::sync::Weak<crate::engine::manager::FlowManager>,
-    /// `input_id`s for which this flow registered a node-wide publisher
-    /// via [`crate::engine::manager::FlowManager::register_input_publisher`]
-    /// at start time. The list is used by `stop()` / `Drop` to
+    /// The node-wide publishers this flow registered for its inputs via
+    /// [`crate::engine::manager::FlowManager::register_input_publisher`],
+    /// at start and by a hot add: each input's id and the registration's
+    /// generation. The list is used by `stop()` and `remove_input` to
     /// symmetrically unregister so cross-flow subscribers see a clean
-    /// `RecvError::Closed`. Tracked separately from `input_handles`
-    /// because the unregister has to happen synchronously, before the
-    /// per-input cancel tokens fire and the broadcast::Senders drop.
-    pub registered_input_ids: std::sync::Mutex<Vec<String>>,
+    /// `RecvError::Closed`, each the registration this flow made and no
+    /// later one another flow made since. Tracked separately from
+    /// `input_handles` because the unregister has to happen synchronously,
+    /// before the per-input cancel tokens fire and the broadcast::Senders
+    /// drop.
+    pub registered_publishers: std::sync::Mutex<Vec<(String, u64)>>,
     /// The demuxers this flow holds for inputs its assembly reads but does
     /// not own (cross-flow ES routing), and the inputs it wants one of
     /// ([`ForeignDemuxers`]). Taken at start and by every plan swap for each
@@ -556,7 +559,8 @@ struct StartUnwind {
     flow_manager: Arc<crate::engine::manager::FlowManager>,
     global_stats: Arc<crate::stats::collector::StatsCollector>,
     flow_id: String,
-    input_ids: Vec<String>,
+    /// The publishers registered so far: input id and generation.
+    publishers: Vec<(String, u64)>,
     armed: bool,
 }
 
@@ -565,8 +569,9 @@ impl Drop for StartUnwind {
         if !self.armed {
             return;
         }
-        for id in &self.input_ids {
-            self.flow_manager.unregister_input_publisher(id);
+        for (id, generation) in &self.publishers {
+            self.flow_manager
+                .unregister_input_publisher(id, *generation);
         }
         self.cancel.cancel();
         self.global_stats.unregister_flow(&self.flow_id);
@@ -574,7 +579,7 @@ impl Drop for StartUnwind {
             "flow '{}': start failed — unwound {} input publisher(s), cancelled the flow \
              token and dropped the stats registration",
             self.flow_id,
-            self.input_ids.len(),
+            self.publishers.len(),
         );
     }
 }
@@ -915,7 +920,7 @@ impl FlowRuntime {
             flow_manager: Arc::clone(&flow_manager),
             global_stats: Arc::clone(&global_stats),
             flow_id: config.config.id.clone(),
-            input_ids: Vec::new(),
+            publishers: Vec::new(),
             armed: true,
         };
 
@@ -1063,7 +1068,7 @@ impl FlowRuntime {
         // register with the node-wide `FlowManager` so `stop()` can
         // symmetrically unregister. Built incrementally as the input
         // loop spawns each input task.
-        let mut registered_input_ids: Vec<String> = Vec::with_capacity(config.inputs.len());
+        let mut registered_publishers: Vec<(String, u64)> = Vec::with_capacity(config.inputs.len());
         // Bundle the shared per-flow state into a context so each input
         // spawn is a single call. Same engine code feeds the hot-add path
         // in `FlowRuntime::add_input` — see [`spawn_input_runtime`] for
@@ -1091,7 +1096,7 @@ impl FlowRuntime {
         };
         for input_def in &config.inputs {
             let spawned = spawn_input_runtime(input_def, &spawn_ctx);
-            registered_input_ids.push(spawned.input_id.clone());
+            registered_publishers.push((spawned.input_id.clone(), spawned.publisher_generation));
             #[cfg(feature = "webrtc")]
             {
                 if spawned.whip_info.is_some() {
@@ -1103,8 +1108,8 @@ impl FlowRuntime {
         // `spawn_input_runtime` is a pure spawn — no awaits, no `Result` — so
         // the loop cannot bail part-way and one copy after it is sufficient.
         // Any future fallible work inside that loop must instead push into
-        // `unwind.input_ids` per iteration.
-        unwind.input_ids.clone_from(&registered_input_ids);
+        // `unwind.publishers` per iteration.
+        unwind.publishers.clone_from(&registered_publishers);
 
         // If the flow has no inputs at all, note it in the log. The broadcast
         // channel will stay silent until inputs are added by the manager.
@@ -1735,7 +1740,7 @@ impl FlowRuntime {
             display_claim_registry,
             master_clock,
             flow_manager_weak: Arc::downgrade(&flow_manager),
-            registered_input_ids: std::sync::Mutex::new(registered_input_ids),
+            registered_publishers: std::sync::Mutex::new(registered_publishers),
             foreign_demuxers: tokio::sync::Mutex::new(foreign_demuxers),
         })
     }
@@ -3458,9 +3463,10 @@ impl FlowRuntime {
 
         let spawned = spawn_input_runtime(&input_def, &spawn_ctx);
 
-        // Persist live state in the same order as start:
-        //   live_inputs (config snapshot) → input_handles (runtime) →
-        //   registered_input_ids (unregister bookkeeping).
+        // Persist live state: live_inputs (config snapshot) →
+        //   registered_publishers (unregister bookkeeping) → input_handles
+        //   (runtime), so a removal finding the input among the handles
+        //   finds the registration it lets go of too.
         let added_bonded = matches!(input_def.config, InputConfig::Bonded(_));
         let bonded_flipped;
         {
@@ -3495,12 +3501,12 @@ impl FlowRuntime {
                 }
             }
         }
+        if let Ok(mut publishers) = self.registered_publishers.lock() {
+            publishers.push((spawned.input_id.clone(), spawned.publisher_generation));
+        }
         {
             let mut handles = self.input_handles.write().await;
             handles.insert(spawned.input_id.clone(), spawned.input_runtime);
-        }
-        if let Ok(mut ids) = self.registered_input_ids.lock() {
-            ids.push(spawned.input_id.clone());
         }
 
         tracing::info!(
@@ -3527,7 +3533,7 @@ impl FlowRuntime {
     /// per-input child token, awaits the input task + forwarder +
     /// thumbnail handles with the same 5s timeout the stop path uses,
     /// and finally drops the entry from `live_inputs`, `input_handles`,
-    /// and `registered_input_ids`. Enqueues `FixerCommand::DropInputPsi`
+    /// and `registered_publishers`. Enqueues `FixerCommand::DropInputPsi`
     /// so the fixer evicts the per-input PSI cache — preventing a later
     /// re-add under the same id from injecting stale PAT/PMT.
     ///
@@ -3671,9 +3677,23 @@ impl FlowRuntime {
         // tokens. Cross-flow subscribers see `RecvError::Closed` on the
         // next recv and exit cleanly. The `pid_bus_slot_source_closed`
         // Warning that sibling flows' slot_fanin emits covers the
-        // operator-visible "this slot just went silent" surface.
+        // operator-visible "this slot just went silent" surface. The
+        // registration this flow made, not one another flow has made
+        // since, taking the input on.
         if let Some(fm) = self.flow_manager_weak.upgrade() {
-            fm.unregister_input_publisher(input_id);
+            let registered = self
+                .registered_publishers
+                .lock()
+                .ok()
+                .and_then(|publishers| {
+                    publishers
+                        .iter()
+                        .find(|(id, _)| id == input_id)
+                        .map(|(_, generation)| *generation)
+                });
+            if let Some(generation) = registered {
+                fm.unregister_input_publisher(input_id, generation);
+            }
             // Unregister the WHIP session channel if we just removed
             // the flow's WHIP-server input. The registry is keyed by
             // flow_id (one WHIP per flow by design), so the cleanup
@@ -3720,7 +3740,7 @@ impl FlowRuntime {
         // successor's.
         self.stats.remove_srt_input_stats(input_id);
 
-        // Drop from live_inputs + registered_input_ids.
+        // Drop from live_inputs + registered_publishers.
         let bonded_flipped;
         {
             let mut live = self.live_inputs.write().await;
@@ -3733,8 +3753,8 @@ impl FlowRuntime {
                     .iter()
                     .any(|d| matches!(d.config, InputConfig::Bonded(_)));
         }
-        if let Ok(mut ids) = self.registered_input_ids.lock() {
-            ids.retain(|id| id != input_id);
+        if let Ok(mut publishers) = self.registered_publishers.lock() {
+            publishers.retain(|(id, _)| id != input_id);
         }
 
         tracing::info!(
@@ -3768,9 +3788,9 @@ impl FlowRuntime {
         // best-effort; if the manager is already dropped (during
         // shutdown) the entry was already torn down with it.
         if let Some(fm) = self.flow_manager_weak.upgrade()
-            && let Ok(ids) = self.registered_input_ids.lock() {
-                for id in ids.iter() {
-                    fm.unregister_input_publisher(id);
+            && let Ok(publishers) = self.registered_publishers.lock() {
+                for (id, generation) in publishers.iter() {
+                    fm.unregister_input_publisher(id, *generation);
                 }
             }
         self.cancel_token.cancel();
@@ -4450,12 +4470,14 @@ pub(crate) struct InputSpawnContext<'a> {
 }
 
 /// Output of [`spawn_input_runtime`]. Carries the assembled [`InputRuntime`]
-/// that the caller inserts into `input_handles`, the registered input id,
-/// and the optional WHIP session channel for the WebRTC HTTP signaling
-/// layer (only present when `feature = "webrtc"` is on and the input
-/// dispatched a WHIP receiver).
+/// that the caller inserts into `input_handles`, the registered input id
+/// and the generation of its publisher's registration, and the optional
+/// WHIP session channel for the WebRTC HTTP signaling layer (only present
+/// when `feature = "webrtc"` is on and the input dispatched a WHIP
+/// receiver).
 pub(crate) struct SpawnedInputRuntime {
     pub input_id: String,
+    pub publisher_generation: u64,
     pub input_runtime: InputRuntime,
     #[cfg(feature = "webrtc")]
     pub whip_info: Option<WhipSessionInfo>,
@@ -4488,7 +4510,10 @@ pub(crate) fn spawn_input_runtime(
     let input_cancel = ctx.flow_cancel.child_token();
     let (per_input_tx, _) = broadcast::channel::<RtpPacket>(ctx.broadcast_capacity);
 
-    let psi_catalog = ctx
+    let crate::engine::manager::PublisherRegistration {
+        psi_catalog,
+        generation: publisher_generation,
+    } = ctx
         .flow_manager
         .register_input_publisher(&input_id, per_input_tx.clone());
     // The hold it starts with, read now as the input reads its own
@@ -4597,6 +4622,7 @@ pub(crate) fn spawn_input_runtime(
 
     SpawnedInputRuntime {
         input_id,
+        publisher_generation,
         input_runtime: InputRuntime {
             input_handle,
             forwarder_handle,
