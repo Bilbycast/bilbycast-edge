@@ -4421,8 +4421,11 @@ async fn execute_command(
                             // Members whose *definition* changed. The roster
                             // diff below only reconciles which ids belong, so
                             // without this an edit to an input that stayed a
-                            // member was persisted and never applied.
+                            // member was persisted and never applied. An input
+                            // the flow gains is the roster diff's, with its
+                            // new definition, edited or not.
                             let edited_inputs = changed_input_definitions(
+                                &old_flow.input_ids,
                                 &new_flow.input_ids,
                                 &old_config.inputs,
                                 &new_config.inputs,
@@ -7459,7 +7462,9 @@ fn flow_fields_requiring_restart(old: &FlowConfig, new: &FlowConfig) -> Vec<&'st
 ///
 /// Activation is read from the config because `activate_input` writes it back
 /// there (`def.active = def.id == input_id`), so the config's view and the
-/// runtime's `active_input_tx` agree.
+/// runtime's `active_input_tx` agree. `edited` names only members the flow
+/// listed before the push too ([`changed_input_definitions`]), so an input the
+/// push moves in from a flow that had it on air is not read here.
 fn edited_includes_active_input(edited: &[String], inputs: &[InputDefinition]) -> bool {
     edited.iter().any(|id| {
         inputs
@@ -7488,10 +7493,20 @@ fn edited_includes_active_input(edited: &[String], inputs: &[InputDefinition]) -
 /// rebuild the input the operator just switched to, which is the one thing a
 /// switcher must never do.
 ///
-/// Only inputs present in `ids` are compared: one being added or removed is
-/// already the roster's business, and `diff_inputs` handles it surgically.
+/// Only members both the flow's old roster `old_ids` and its new roster
+/// `new_ids` list are compared, which is why it takes both: an input the flow
+/// gains or gives up is the roster's business. One it gains, from another
+/// flow or from none, is an addition, which [`reconcile_inputs`] makes with
+/// its new definition (held back while another running flow still runs it),
+/// so its definition changing too is no edit of a member. Up to 0.119.0 the
+/// new roster alone was read, so a flow taking on an input whose definition
+/// the push also changed took it for an edited member and was restarted for
+/// it: it had been on air in the flow giving it up
+/// ([`edited_includes_active_input`]), or the flow could not take out of its
+/// runtime, to swap, an input it did not run.
 fn changed_input_definitions(
-    ids: &[String],
+    old_ids: &[String],
+    new_ids: &[String],
     old: &[InputDefinition],
     new: &[InputDefinition],
 ) -> Vec<String> {
@@ -7499,7 +7514,7 @@ fn changed_input_definitions(
         list.iter().find(|item| item.id == id)
     }
     let mut changed = Vec::new();
-    for id in ids {
+    for id in new_ids.iter().filter(|id| old_ids.contains(*id)) {
         let (Some(before), Some(after)) = (find(old, id), find(new, id)) else {
             continue;
         };
@@ -7696,7 +7711,8 @@ mod hold_active_inputs_tests {
     fn an_input_of_no_flow_does_not_take_over() {
         for spare in [None, Some(true)] {
             let on_node = node(&[("spare", spare), ("y", Some(true))], &[("b", &["y"])]);
-            let mut pushed = node(&[("spare", spare), ("y", Some(true))], &[("b", &["spare", "y"])]);
+            let mut pushed =
+                node(&[("spare", spare), ("y", Some(true))], &[("b", &["spare", "y"])]);
             hold_active_inputs(&on_node, &mut pushed);
             assert_eq!(active_of(&pushed), vec!["y"], "spare active: {spare:?}");
         }
@@ -7962,7 +7978,7 @@ mod input_definition_diff_tests {
     fn an_unchanged_input_is_not_a_change() {
         let before = vec![input("a", "0.0.0.0:5000")];
         let after = vec![input("a", "0.0.0.0:5000")];
-        assert!(changed_input_definitions(&ids(&["a"]), &before, &after).is_empty());
+        assert!(changed_input_definitions(&ids(&["a"]), &ids(&["a"]), &before, &after).is_empty());
     }
 
     /// The bug this exists for: the definition changed, the roster did not.
@@ -7970,7 +7986,10 @@ mod input_definition_diff_tests {
     fn an_edited_input_is_a_change() {
         let before = vec![input("a", "0.0.0.0:5000")];
         let after = vec![input("a", "0.0.0.0:6000")];
-        assert_eq!(changed_input_definitions(&ids(&["a"]), &before, &after), vec!["a"]);
+        assert_eq!(
+            changed_input_definitions(&ids(&["a"]), &ids(&["a"]), &before, &after),
+            vec!["a"]
+        );
     }
 
     /// **Activation must never look like an edit.** Tearing down and
@@ -7982,7 +8001,7 @@ mod input_definition_diff_tests {
         let before = vec![input("a", "0.0.0.0:5000")];
         let mut after = vec![input("a", "0.0.0.0:5000")];
         after[0].active = false;
-        assert!(changed_input_definitions(&ids(&["a"]), &before, &after).is_empty());
+        assert!(changed_input_definitions(&ids(&["a"]), &ids(&["a"]), &before, &after).is_empty());
     }
 
     /// A rename reaches the flow's own descriptors, so it counts — same rule
@@ -7992,11 +8011,17 @@ mod input_definition_diff_tests {
         let before = vec![input("a", "0.0.0.0:5000")];
         let mut renamed = vec![input("a", "0.0.0.0:5000")];
         renamed[0].name = "Camera 2".into();
-        assert_eq!(changed_input_definitions(&ids(&["a"]), &before, &renamed), vec!["a"]);
+        assert_eq!(
+            changed_input_definitions(&ids(&["a"]), &ids(&["a"]), &before, &renamed),
+            vec!["a"]
+        );
 
         let mut regrouped = vec![input("a", "0.0.0.0:5000")];
         regrouped[0].group = Some("studio".into());
-        assert_eq!(changed_input_definitions(&ids(&["a"]), &before, &regrouped), vec!["a"]);
+        assert_eq!(
+            changed_input_definitions(&ids(&["a"]), &ids(&["a"]), &before, &regrouped),
+            vec!["a"]
+        );
     }
 
     /// Only what the flow actually uses. An edit to an input this flow does
@@ -8005,8 +8030,9 @@ mod input_definition_diff_tests {
     fn an_input_this_flow_does_not_use_is_ignored() {
         let before = vec![input("a", "0.0.0.0:5000"), input("b", "0.0.0.0:5001")];
         let after = vec![input("a", "0.0.0.0:5000"), input("b", "0.0.0.0:9999")];
-        assert!(changed_input_definitions(&ids(&["a"]), &before, &after).is_empty());
-        assert_eq!(changed_input_definitions(&ids(&["a", "b"]), &before, &after), vec!["b"]);
+        assert!(changed_input_definitions(&ids(&["a"]), &ids(&["a"]), &before, &after).is_empty());
+        let both = ids(&["a", "b"]);
+        assert_eq!(changed_input_definitions(&both, &both, &before, &after), vec!["b"]);
     }
 
     /// Added and removed members belong to the roster diff, which reconciles
@@ -8016,8 +8042,34 @@ mod input_definition_diff_tests {
     fn added_and_removed_members_are_left_to_the_roster_diff() {
         let before = vec![input("a", "0.0.0.0:5000")];
         let after = vec![input("a", "0.0.0.0:5000"), input("b", "0.0.0.0:5001")];
-        assert!(changed_input_definitions(&ids(&["a", "b"]), &before, &after).is_empty());
-        assert!(changed_input_definitions(&ids(&["a"]), &after, &before).is_empty());
+        let (one, two) = (ids(&["a"]), ids(&["a", "b"]));
+        assert!(changed_input_definitions(&one, &two, &before, &after).is_empty());
+        assert!(changed_input_definitions(&two, &one, &after, &before).is_empty());
+    }
+
+    /// Nor does an input the flow gains or gives up count when the push
+    /// changes its definition too, as it may when it moves the input from
+    /// one flow to another: the flow gaining it adds it with its new
+    /// definition. Up to 0.119.0 the new roster alone was read, so the flow
+    /// gaining it took it for an edited member and was restarted for it.
+    #[test]
+    fn a_member_gained_or_given_up_with_a_new_definition_is_left_to_the_roster_diff() {
+        let before = vec![input("a", "0.0.0.0:5000"), input("b", "0.0.0.0:5001")];
+        let after = vec![input("a", "0.0.0.0:5000"), input("b", "0.0.0.0:6001")];
+        let (one, two) = (ids(&["a"]), ids(&["a", "b"]));
+        assert!(
+            changed_input_definitions(&one, &two, &before, &after).is_empty(),
+            "b, gained, is an addition"
+        );
+        assert!(
+            changed_input_definitions(&two, &one, &before, &after).is_empty(),
+            "b, given up, is a removal"
+        );
+        assert_eq!(
+            changed_input_definitions(&ids(&["b", "a"]), &two, &before, &after),
+            vec!["b"],
+            "b, kept in another place in the roster, is an edited member"
+        );
     }
 
     /// Every edited member is named, so the log says which.
@@ -8025,8 +8077,9 @@ mod input_definition_diff_tests {
     fn every_edited_member_is_reported() {
         let before = vec![input("a", "0.0.0.0:5000"), input("b", "0.0.0.0:5001")];
         let after = vec![input("a", "0.0.0.0:6000"), input("b", "0.0.0.0:6001")];
+        let both = ids(&["a", "b"]);
         assert_eq!(
-            changed_input_definitions(&ids(&["a", "b"]), &before, &after),
+            changed_input_definitions(&both, &both, &before, &after),
             vec!["a", "b"]
         );
     }
@@ -8130,8 +8183,9 @@ mod input_definition_diff_tests {
 
             let id = on_edge.id.clone();
             let reshipped = serde_json::to_value(&echoed).expect("serialize twice");
+            let member = ids(&[&id]);
             assert!(
-                changed_input_definitions(&ids(&[&id]), &[on_edge], &[echoed]).is_empty(),
+                changed_input_definitions(&member, &member, &[on_edge], &[echoed]).is_empty(),
                 "'{id}' would restart its flow on an unmodified manager echo",
             );
             assert_eq!(shipped, reshipped, "'{id}' does not serialize idempotently");
@@ -12263,6 +12317,80 @@ mod update_config_input_move_tests {
     const X_MOVED_FROM_A_TO_B: &[&str] =
         &["Input 'x' removed from flow 'a'", "Input 'x' added to flow 'b'"];
 
+    /// Flow `a` gives its standby `x` up to flow `b`, and the push moves `x`
+    /// to another port as it does: `b` adds `x` on its new port as it adds
+    /// any input it gains, with no restart, whichever flow is listed first.
+    /// With `b` listed ahead, `b` holds its addition back until `a` has let
+    /// `x` go. Up to 0.119.0 `b` took `x` for a member whose definition it
+    /// had to swap, could not take out of its runtime an input it did not
+    /// run, and was restarted for it.
+    async fn move_a_standby_redefined(port: u16, gaining_flow_first: bool) {
+        on_a_node(move |mut node| async move {
+            let inputs = |x_at: u16| {
+                serde_json::json!([
+                    udp("w", port, true),
+                    udp("x", x_at, false),
+                    udp("v", port + 2, true)
+                ])
+            };
+            node.push(
+                &inputs(port + 1),
+                serde_json::json!([flow("a", &["w", "x"]), flow("b", &["v"])]),
+            )
+            .await;
+            node.forget_events();
+            let (a_before, b_before) = (
+                node.fm.get_runtime("a").expect("a runs"),
+                node.fm.get_runtime("b").expect("b runs"),
+            );
+            let (a, b) = (flow("a", &["w"]), flow("b", &["v", "x"]));
+            let flows = if gaining_flow_first {
+                serde_json::json!([b, a])
+            } else {
+                serde_json::json!([a, b])
+            };
+            node.push(&inputs(port + 3), flows).await;
+            assert_eq!(
+                lifecycle(&mut node),
+                X_MOVED_FROM_A_TO_B,
+                "x moves, and nothing restarts"
+            );
+            assert!(
+                Arc::ptr_eq(&a_before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert!(
+                Arc::ptr_eq(&b_before, &node.fm.get_runtime("b").expect("b runs")),
+                "b was not restarted"
+            );
+            assert_eq!(node.on_air("a"), "w", "a keeps w on air");
+            assert_eq!(node.on_air("b"), "v", "b keeps v on air");
+            assert!(!node.runs("a", "x").await, "a gave x up");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.udp_bind("b", "x", port + 3).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its new port"
+            );
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("w", true), ("x", false), ("v", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_redefined_as_it_moves_to_a_flow_listed_ahead_restarts_nothing() {
+        move_a_standby_redefined(29830, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_redefined_as_it_moves_to_a_flow_listed_after_restarts_nothing() {
+        move_a_standby_redefined(29834, false).await;
+    }
+
     /// Flow `a`'s input on air `x` moves to flow `b`, which lists it ahead of
     /// `v`, its own input on air, and, with `edited`, the push moves `x` to
     /// another port as it does. The push flags `x` active still, as the
@@ -12350,6 +12478,16 @@ mod update_config_input_move_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_input_on_air_moved_to_a_flow_listed_after_leaves_that_flow_s_own_on_air() {
         move_the_input_on_air_ahead_of_another(29842, false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_on_air_redefined_as_it_moves_to_a_flow_listed_ahead_restarts_nothing() {
+        move_the_input_on_air_ahead_of_another(29846, true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_on_air_redefined_as_it_moves_to_a_flow_listed_after_restarts_nothing() {
+        move_the_input_on_air_ahead_of_another(29850, true, false).await;
     }
 
     /// As [`move_the_input_on_air_ahead_of_another`], `x` not edited, with a
