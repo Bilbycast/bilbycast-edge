@@ -62,18 +62,32 @@ When the manager sends an `update_config` or `update_flow` command:
      turned on or restarted wait until then. A flow whose input on air goes waits to take
      it off air while the member to go on air in its place is waiting so, or binds an
      address the input on air binds, and an input it adds on the address of the input on
-     air is added once that is off air. An assembled
+     air is added once that is off air, not tried before (up to 0.119.0 it was, met the
+     address bound and raised a Critical `port_conflict`). An assembled
      flow it starts (new, turned on or restarted) also waits while an input its assembly
-     reads of another flow is still to be added or started there. Flows waiting on each other in a
-     cycle, each to take on air the input the next has on air, are settled by rebuilding
-     the first of them in start order from the pushed config, not by putting on air a
-     standby the push does not flag, and so is a flow waiting on itself: the member to go
-     on air in place of its input on air binds that input's address (a new input, or one
-     moved in from another flow), so each waits for the other. The rebuilt flow comes up
+     reads of another flow is still to be added or started there. A flow waiting on
+     itself is settled by rebuilding it from the pushed config: the member to go on air
+     in place of its input on air binds that input's address, as validation judges two
+     inputs of one config (an SRT caller whose `local_addr` pins that port counts), and
+     the push adds it (a new input, one moved in from another flow, or a member it keeps
+     whose new definition, re-pointed there, could not start beside that input), so each
+     waits for the other. Flows waiting on each other in a cycle, each to take on air the
+     input the next has on air, are settled, once every flow waiting on itself has been, by
+     rebuilding the first of them in start order, not by putting on air a standby the push
+     does not flag; a
+     flow that waited only on a flow waiting on itself takes its input on in place, with
+     no restart. The rebuilt flow comes up
      with the member its take waited for on air, flagged `active` in the saved config,
-     even where the push flags no member; its outputs restart. Up to 0.119.0 a new input
+     even where the push flags no member; its outputs restart. An assembled flow is never
+     rebuilt to put a member on air, nor an input it adds on the address of its input on
+     air held back untried: its input on air is no more than its active pointer, moved to
+     a member that runs, as before. Up to 0.119.0 a new input
      on the address of the input on air joined passive while another member went on air
-     in its place, with no restart. What a flow that could not let go leaves waiting
+     in its place, with no restart, and an SRT caller pinned there was put on air with
+     no restart. A member the flow keeps, re-pointed there, still meets the
+     address bound when its new definition is first started, raising a Critical
+     `port_conflict` and a Warning that it was dropped from the running flow, as up to
+     0.119.0, before the rebuild puts it on air. What a flow that could not let go leaves waiting
      raises a Warning `input_held_by_another_flow`. So the input runs on the flow taking
      it on whichever the config lists first. Up to 0.119.0, where that flow came first, a
      port-binding input ran on neither flow, and one binding nothing (an SRT caller) ran
