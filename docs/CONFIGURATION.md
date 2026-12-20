@@ -60,15 +60,20 @@ When the manager sends an `update_config` or `update_flow` command:
      or one binding the address) has let it go at its own turn: the addition, a member's
      new definition re-pointed onto the address, and the flow's start where it is new,
      turned on or restarted wait until then. A flow whose input on air goes waits to take
-     it off air while the member to go on air in its place is waiting so, and an input it
-     adds on the address of the input on air is added once that is off air. An assembled
+     it off air while the member to go on air in its place is waiting so, or binds an
+     address the input on air binds, and an input it adds on the address of the input on
+     air is added once that is off air. An assembled
      flow it starts (new, turned on or restarted) also waits while an input its assembly
      reads of another flow is still to be added or started there. Flows waiting on each other in a
      cycle, each to take on air the input the next has on air, are settled by rebuilding
      the first of them in start order from the pushed config, not by putting on air a
      standby the push does not flag, and so is a flow waiting on itself: the member to go
-     on air in place of its input on air is one another flow still runs, moved onto that
-     input's address, so each waits for the other. What a flow that could not let go leaves waiting
+     on air in place of its input on air binds that input's address (a new input, or one
+     moved in from another flow), so each waits for the other. The rebuilt flow comes up
+     with the member its take waited for on air, flagged `active` in the saved config,
+     even where the push flags no member; its outputs restart. Up to 0.119.0 a new input
+     on the address of the input on air joined passive while another member went on air
+     in its place, with no restart. What a flow that could not let go leaves waiting
      raises a Warning `input_held_by_another_flow`. So the input runs on the flow taking
      it on whichever the config lists first. Up to 0.119.0, where that flow came first, a
      port-binding input ran on neither flow, and one binding nothing (an SRT caller) ran
@@ -77,7 +82,10 @@ When the manager sends an `update_config` or `update_flow` command:
      new definition, as any input the flow takes on, not swapped as an edited member:
      only members the flow listed before and after the push are compared for definition
      edits (`changed_input_definitions`). Up to 0.119.0 such an input restarted the flow
-     taking it on. `update_flow` reconciles one flow and holds nothing back
+     taking it on, which came back with it on air where it was flagged `active` before
+     the push and listed ahead of the flow's own, or where the push took the flow's own
+     input on air away and flagged it. `update_flow` reconciles one flow and holds
+     nothing back
 4. **Tunnels** are compared similarly — only changed tunnels are restarted. Each tunnel the push adds or changes is first held to what `create_tunnel` holds it to (a relay tunnel needs its `tunnel_encryption_key`, a direct one its `tunnel_psk`, both after the node's own are merged back), and a push carrying one that fails is refused whole with `error_code: "validation_error"` before anything is stopped, as `PUT /api/v1/config` refuses it. A tunnel the push leaves as the node holds it is not checked
 5. **Outputs** within a flow are diffed by ID:
    - Removed outputs → hot-removed (other outputs unaffected)
@@ -91,7 +99,7 @@ When the manager sends an `update_config` or `update_flow` command:
 
 **Preserved when the push omits the key**: `monitor`, `upgrades`, `resource_limits`, `logging`, `nmos_registration`, `device_name`, `tuning`. The manager does not manage these node-local blocks, so an absent key means "not mine to touch", not "clear it". Clearing one therefore needs an **explicit empty value** — the manager's Tuning tab sends `"tuning": {}` for exactly this reason. Note the asymmetry: a push that *does* carry one of these keys overwrites it like any other field.
 
-**Never taken from the push**: infrastructure secrets — `server.tls`, `server.auth` and the setup token are cleared from the incoming config (`clear_node_local_secrets`) and re-merged from the node's own `secrets.json` before validation, so a manager cannot disable this node's API authentication. Each output's **`active` flag** on an id the node already has is held to the node's own value (`hold_active_outputs`), since `activate_output` owns it; an id the push adds takes the value it carries. Each flow's **active input** is held to whatever that flow has on air (`hold_active_inputs`: the first input of its new roster that it also listed before the push, flagged `active` then; a flow with none, its input on air removed or nothing activated yet, takes the push's flags); activation belongs to the `activate_input` command, so restoring a config never performs a Take. An input the flow takes on from another flow, where it was on air, or from no flow (`active` defaults to true) is never held active. Up to 0.119.0 the first input the flow listed that was flagged `active` in any flow or in none was held, so such an input listed ahead of the flow's own input on air was saved active while the flow kept its own on air, and the flow's next restart put it on air.
+**Never taken from the push**: infrastructure secrets — `server.tls`, `server.auth` and the setup token are cleared from the incoming config (`clear_node_local_secrets`) and re-merged from the node's own `secrets.json` before validation, so a manager cannot disable this node's API authentication. Each output's **`active` flag** on an id the node already has is held to the node's own value (`hold_active_outputs`), since `activate_output` owns it; an id the push adds takes the value it carries. Each flow's **active input** is held to whatever that flow has on air (`hold_active_inputs`: the first input of its new roster that it also listed before the push, flagged `active` then; a flow with none, its input on air removed or nothing activated yet, takes the push's flags, and where the push takes its input on air away the member that goes on air in its place is then the one flagged `active` in the saved config, whether the push flagged it or not); activation belongs to the `activate_input` command, so restoring a config never performs a Take. An input the flow takes on from another flow, where it was on air, or from no flow (`active` defaults to true) is never held active. Up to 0.119.0 the first input the flow listed that was flagged `active` in any flow or in none was held, so such an input listed ahead of the flow's own input on air was saved active while the flow kept its own on air, and the flow's next restart put it on air.
 
 The `manager` block — connection URL, `node_id`, `node_secret`, `registration_token` — is also never taken from a push, but by a **different mechanism**, and the difference is worth knowing. `clear_node_local_secrets` does *not* clear it, and `SecretsConfig::merge_into` only fills values the push left *absent*, so an explicitly-named `node_secret` would win that merge. What actually protects the block is the apply step: it copies a fixed list of fields out of the pushed config, and `manager` is not on that list — so neither the in-memory config nor `secrets.json` picks up manager credentials from an `update_config`. The only things that write it are registration (which stores the issued `node_id` / `node_secret` and clears the registration token), the explicit `rotate_secret` command, and the manager client settling which secret the manager holds after a rotation (it saves the one the manager accepted, or puts the previous one back when a rotation's acknowledgement never left).
 
