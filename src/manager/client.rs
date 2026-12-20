@@ -7147,11 +7147,22 @@ fn input_set_changed(old: &[String], new: &[String]) -> bool {
 /// genuinely on air rather than on whatever the last config push happened to
 /// say.
 ///
+/// A flow's **incumbent** is the first member of its new roster that the
+/// same flow (by id) listed before the push and that was flagged active
+/// then: what that flow had on air. An input flagged active in another flow,
+/// or in none (`active` defaults to true), is not one, so a push moving an
+/// input on air elsewhere into a flow ahead of the input that flow has on air
+/// leaves the flow's own on air and the moved one passive. Up to 0.119.0 the
+/// first member flagged active anywhere was taken, so such a push saved the
+/// moved input active and the flow's own passive while the runtime kept the
+/// flow's own on air, and the flow's next restart put the moved input on air.
+///
 /// Two deliberate exemptions:
 ///
-/// - **A flow with no incumbent** (brand new, or nothing activated yet) takes
-///   the pushed activation as-is. There is nothing on air to protect, and
-///   refusing would leave the flow unable to start on a chosen input.
+/// - **A flow with no incumbent** (brand new, nothing activated yet, or its
+///   input on air taken away by the push) takes the pushed activation as-is.
+///   There is nothing on air to protect, and refusing would leave the flow
+///   unable to start on a chosen input.
 /// - **Assembled (PID-bus) flows** are left alone entirely. Every member runs
 ///   concurrently there and the `active` flag is unused on that path, so
 ///   rewriting it would be churn with no meaning — the same carve-out
@@ -7168,10 +7179,10 @@ fn hold_active_inputs(old: &AppConfig, new: &mut AppConfig) {
             })
         })
         .filter_map(|flow| {
-            let incumbent = flow
-                .input_ids
-                .iter()
-                .find(|id| old.inputs.iter().any(|i| i.id == **id && i.active))?;
+            let listed_before = &old.flows.iter().find(|f| f.id == flow.id)?.input_ids;
+            let incumbent = flow.input_ids.iter().find(|id| {
+                listed_before.contains(*id) && old.inputs.iter().any(|i| i.id == **id && i.active)
+            })?;
             Some((flow.id.clone(), flow.input_ids.clone(), incumbent.clone()))
         })
         .collect();
@@ -7630,6 +7641,84 @@ mod hold_active_inputs_tests {
         let mut pushed = config(&[("a", true), ("spare", true)], passthrough(&["a"]));
         hold_active_inputs(&on_node, &mut pushed);
         assert_eq!(active_of(&pushed), vec!["a", "spare"]);
+    }
+
+    /// `inputs` as `(id, active)`, `None` leaving `active` out of the JSON
+    /// (it defaults to true), and every flow in `flows`, as `(id, members)`.
+    fn node(inputs: &[(&str, Option<bool>)], flows: &[(&str, &[&str])]) -> AppConfig {
+        let inputs: Vec<serde_json::Value> = inputs
+            .iter()
+            .map(|(id, active)| {
+                let mut input = serde_json::json!({
+                    "id": id, "name": id, "type": "udp", "bind_addr": "0.0.0.0:5000"
+                });
+                if let Some(active) = active {
+                    input["active"] = serde_json::json!(active);
+                }
+                input
+            })
+            .collect();
+        let flows: Vec<serde_json::Value> = flows
+            .iter()
+            .map(|(id, members)| serde_json::json!({"id": id, "name": id, "input_ids": members}))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "server": {"listen_addr": "127.0.0.1", "listen_port": 8080},
+            "inputs": inputs, "outputs": [], "flows": flows
+        }))
+        .expect("fixture")
+    }
+
+    /// An input on air in flow `a` moved to flow `b`, which lists it ahead
+    /// of `y`, its own input on air: `b` has `y` on air, not `x`, so `y`
+    /// stays active and `x` joins passive. Up to 0.119.0 the first member
+    /// flagged active anywhere was taken for `b`'s, so `x` was held active
+    /// and `y` passive while `b` ran on `y`, and `b`'s next restart put `x`
+    /// on air.
+    #[test]
+    fn an_input_on_air_in_another_flow_does_not_take_over() {
+        let on_node = node(
+            &[("x", Some(true)), ("w", Some(false)), ("y", Some(true))],
+            &[("a", &["x", "w"]), ("b", &["y"])],
+        );
+        let mut pushed = node(
+            &[("x", Some(true)), ("w", Some(true)), ("y", Some(true))],
+            &[("a", &["w"]), ("b", &["x", "y"])],
+        );
+        hold_active_inputs(&on_node, &mut pushed);
+        assert_eq!(active_of(&pushed), vec!["w", "y"]);
+    }
+
+    /// Nor does an input of no flow, flagged active or with `active` left
+    /// out, which is true: nothing had it on air.
+    #[test]
+    fn an_input_of_no_flow_does_not_take_over() {
+        for spare in [None, Some(true)] {
+            let on_node = node(&[("spare", spare), ("y", Some(true))], &[("b", &["y"])]);
+            let mut pushed = node(&[("spare", spare), ("y", Some(true))], &[("b", &["spare", "y"])]);
+            hold_active_inputs(&on_node, &mut pushed);
+            assert_eq!(active_of(&pushed), vec!["y"], "spare active: {spare:?}");
+        }
+    }
+
+    /// A flow whose input on air the push takes away has no incumbent, so
+    /// it takes the push's flags, even where it gains an input on air in
+    /// another flow: `a` gives `x` up and takes on `z` from `c`, and the
+    /// push flags `w`. Up to 0.119.0 `z`, on air in `c`, was held active in
+    /// `a` too.
+    #[test]
+    fn a_flow_losing_its_input_on_air_takes_the_pushed_flags() {
+        let on_node = node(
+            &[("x", Some(true)), ("w", Some(false)), ("z", Some(true)), ("c0", Some(false))],
+            &[("a", &["x", "w"]), ("c", &["z", "c0"])],
+        );
+        let mut pushed = node(
+            &[("x", Some(false)), ("w", Some(true)), ("z", Some(false)), ("c0", Some(true))],
+            &[("a", &["z", "w"]), ("c", &["c0"])],
+        );
+        hold_active_inputs(&on_node, &mut pushed);
+        assert_eq!(active_of(&pushed), vec!["w", "c0"]);
     }
 }
 
@@ -12168,6 +12257,153 @@ mod update_config_input_move_tests {
         "Input 'k' removed from flow 'b'",
         "Input 'k' added to flow 'b'",
     ];
+
+    /// What moving `x` from flow `a` to flow `b`, with nothing restarted,
+    /// asks of the engine.
+    const X_MOVED_FROM_A_TO_B: &[&str] =
+        &["Input 'x' removed from flow 'a'", "Input 'x' added to flow 'b'"];
+
+    /// Flow `a`'s input on air `x` moves to flow `b`, which lists it ahead of
+    /// `v`, its own input on air, and, with `edited`, the push moves `x` to
+    /// another port as it does. The push flags `x` active still, as the
+    /// manager's copy of the config has it, and `a`'s standby `w` active in
+    /// its place. `b` keeps `v` on air and saved so, adding `x` as a standby
+    /// with no restart, and `a` puts `w` on air in a Take, whichever flow is
+    /// listed first. Up to 0.119.0 the push held `x` active and `v` passive
+    /// in `b`'s saved flags, `x` having been on air, though in `a`; and with
+    /// `edited`, `b` was restarted for `x` and came back with `x` on air.
+    async fn move_the_input_on_air_ahead_of_another(
+        port: u16,
+        edited: bool,
+        gaining_flow_first: bool,
+    ) {
+        on_a_node(move |mut node| async move {
+            let x_at = if edited { port + 3 } else { port };
+            node.push(
+                &serde_json::json!([
+                    udp("x", port, true),
+                    udp("w", port + 1, false),
+                    udp("v", port + 2, true)
+                ]),
+                serde_json::json!([flow("a", &["x", "w"]), flow("b", &["v"])]),
+            )
+            .await;
+            node.forget_events();
+            let (a_before, b_before) = (
+                node.fm.get_runtime("a").expect("a runs"),
+                node.fm.get_runtime("b").expect("b runs"),
+            );
+            let (a, b) = (flow("a", &["w"]), flow("b", &["x", "v"]));
+            let flows = if gaining_flow_first {
+                serde_json::json!([b, a])
+            } else {
+                serde_json::json!([a, b])
+            };
+            node.push(
+                &serde_json::json!([
+                    udp("x", x_at, true),
+                    udp("w", port + 1, true),
+                    udp("v", port + 2, true)
+                ]),
+                flows,
+            )
+            .await;
+            assert_eq!(
+                lifecycle(&mut node),
+                X_MOVED_FROM_A_TO_B,
+                "x moves, and nothing restarts"
+            );
+            assert!(
+                Arc::ptr_eq(&a_before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert!(
+                Arc::ptr_eq(&b_before, &node.fm.get_runtime("b").expect("b runs")),
+                "b was not restarted"
+            );
+            assert_eq!(node.on_air("b"), "v", "b keeps its own input on air");
+            assert_eq!(
+                node.on_air("a"),
+                "w",
+                "a has on air the member the push flags"
+            );
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.udp_bind("b", "x", x_at).await.as_deref(),
+                Some(category::UDP),
+                "b's x binds its port"
+            );
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", false), ("w", true), ("v", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_on_air_moved_to_a_flow_listed_ahead_leaves_that_flow_s_own_on_air() {
+        move_the_input_on_air_ahead_of_another(29838, false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_on_air_moved_to_a_flow_listed_after_leaves_that_flow_s_own_on_air() {
+        move_the_input_on_air_ahead_of_another(29842, false, false).await;
+    }
+
+    /// As [`move_the_input_on_air_ahead_of_another`], `x` not edited, with a
+    /// change `b` is restarted for: `b` comes back from the pushed config
+    /// with its own `v` on air, not `x`, whichever flow is listed first. Up
+    /// to 0.119.0 the push held `x` active in `b`, so the restart put `x` on
+    /// air in `b`: a Take no one asked for.
+    async fn restart_a_flow_taking_on_an_input_on_air_elsewhere(
+        port: u16,
+        gaining_flow_first: bool,
+    ) {
+        on_a_node(move |node| async move {
+            let inputs = |w_active| {
+                serde_json::json!([
+                    udp("x", port, true),
+                    udp("w", port + 1, w_active),
+                    udp("v", port + 2, true)
+                ])
+            };
+            node.push(
+                &inputs(false),
+                serde_json::json!([flow("a", &["x", "w"]), flow("b", &["v"])]),
+            )
+            .await;
+            let mut b = flow("b", &["x", "v"]);
+            b["content_analysis"] = serde_json::json!({ "lite": true });
+            let a = flow("a", &["w"]);
+            let flows = if gaining_flow_first {
+                serde_json::json!([b, a])
+            } else {
+                serde_json::json!([a, b])
+            };
+            node.push(&inputs(true), flows).await;
+            assert_eq!(node.on_air("b"), "v", "b comes back on its own input");
+            assert_eq!(node.on_air("a"), "w", "a has w on air");
+            assert!(node.runs("b", "x").await, "b runs x");
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", false), ("w", true), ("v", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_restarted_ahead_as_it_takes_on_an_input_on_air_elsewhere_keeps_its_own() {
+        restart_a_flow_taking_on_an_input_on_air_elsewhere(29854, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_restarted_after_as_it_takes_on_an_input_on_air_elsewhere_keeps_its_own() {
+        restart_a_flow_taking_on_an_input_on_air_elsewhere(29665, false).await;
+    }
 }
 
 #[cfg(test)]
@@ -13231,12 +13467,16 @@ mod forced_active_writeback_tests {
 ///
 /// The config's own `active` flag leads, because it is authoritative in exactly
 /// this branch. [`hold_active_inputs`] pins a flow's activation back to the
-/// incumbent only while the incumbent is still a member, and deliberately lets
-/// the pushed value stand for a flow that has none — which is precisely the
-/// flow whose on-air input this roster drops. Choosing by position instead
-/// would put a different source to air than the configuration being applied
-/// asks for, and [`input_set_changed`] records that roster order carries no
-/// runtime meaning at all, so position is not a tie-break anyone chose.
+/// incumbent — the member that flow itself had flagged on air before the push
+/// — only while the incumbent is still a member, and deliberately lets the
+/// pushed value stand for a flow that has none, which is precisely the flow
+/// whose on-air input this roster drops. An input that flow gains while on
+/// air in another flow is not its incumbent, so the flags read here are the
+/// push's (up to 0.119.0 such an input was held active over the member the
+/// push flagged). Choosing by position instead would put a different source
+/// to air than the configuration being applied asks for, and
+/// [`input_set_changed`] records that roster order carries no runtime meaning
+/// at all, so position is not a tie-break anyone chose.
 ///
 /// Ties keep roster order, and the list is complete rather than a single pick:
 /// a candidate can fail to activate (its own addition failed earlier in the
