@@ -66,7 +66,9 @@ When the manager sends an `update_config` or `update_flow` command:
      reads of another flow is still to be added or started there. Flows waiting on each other in a
      cycle, each to take on air the input the next has on air, are settled by rebuilding
      the first of them in start order from the pushed config, not by putting on air a
-     standby the push does not flag. What a flow that could not let go leaves waiting
+     standby the push does not flag, and so is a flow waiting on itself: the member to go
+     on air in place of its input on air is one another flow still runs, moved onto that
+     input's address, so each waits for the other. What a flow that could not let go leaves waiting
      raises a Warning `input_held_by_another_flow`. So the input runs on the flow taking
      it on whichever the config lists first. Up to 0.119.0, where that flow came first, a
      port-binding input ran on neither flow, and one binding nothing (an SRT caller) ran
