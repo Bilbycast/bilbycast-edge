@@ -7711,8 +7711,10 @@ mod hold_active_inputs_tests {
     fn an_input_of_no_flow_does_not_take_over() {
         for spare in [None, Some(true)] {
             let on_node = node(&[("spare", spare), ("y", Some(true))], &[("b", &["y"])]);
-            let mut pushed =
-                node(&[("spare", spare), ("y", Some(true))], &[("b", &["spare", "y"])]);
+            let mut pushed = node(
+                &[("spare", spare), ("y", Some(true))],
+                &[("b", &["spare", "y"])],
+            );
             hold_active_inputs(&on_node, &mut pushed);
             assert_eq!(active_of(&pushed), vec!["y"], "spare active: {spare:?}");
         }
@@ -7726,11 +7728,21 @@ mod hold_active_inputs_tests {
     #[test]
     fn a_flow_losing_its_input_on_air_takes_the_pushed_flags() {
         let on_node = node(
-            &[("x", Some(true)), ("w", Some(false)), ("z", Some(true)), ("c0", Some(false))],
+            &[
+                ("x", Some(true)),
+                ("w", Some(false)),
+                ("z", Some(true)),
+                ("c0", Some(false)),
+            ],
             &[("a", &["x", "w"]), ("c", &["z", "c0"])],
         );
         let mut pushed = node(
-            &[("x", Some(false)), ("w", Some(true)), ("z", Some(false)), ("c0", Some(true))],
+            &[
+                ("x", Some(false)),
+                ("w", Some(true)),
+                ("z", Some(false)),
+                ("c0", Some(true)),
+            ],
             &[("a", &["z", "w"]), ("c", &["c0"])],
         );
         hold_active_inputs(&on_node, &mut pushed);
