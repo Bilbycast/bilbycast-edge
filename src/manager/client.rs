@@ -4350,11 +4350,12 @@ async fn execute_command(
             // where its holder has let go ([`drain_held_back`]). A flow whose
             // input on air goes waits to take it off air while the member to
             // go on air in its place is held back so, or binds the address
-            // of the input on air. Flows waiting on each other so, each to
-            // take on air the input on air in the next, and a flow waiting
-            // so on itself are settled after the last turn by rebuilding the
-            // first of them in start order with the member its take waits
-            // for on air ([`settle_held_back`]). Taken on while the
+            // of the input on air. A flow waiting so on itself, and flows
+            // waiting on each other so, each to take on air the input on air
+            // in the next, are settled after the last turn by rebuilding one
+            // of them with the member its take waits for on air: a flow
+            // waiting on itself first, then the first of a cycle in start
+            // order ([`settle_held_back`]). Taken on while the
             // other flow still ran it, a port-binding input met its own port
             // and ended, and the other flow's removal of it then took the new
             // owner's input publisher out of the registry.
@@ -4555,6 +4556,7 @@ async fn execute_command(
                                     &new_config.inputs,
                                     _webrtc_sessions,
                                     Some(&swaps_held),
+                                    is_assembled(new_flow),
                                 )
                                 .await;
                                 refused_adds.extend(refused);
@@ -7179,11 +7181,7 @@ fn hold_active_inputs(old: &AppConfig, new: &mut AppConfig) {
     let held: Vec<(String, Vec<String>, String)> = new
         .flows
         .iter()
-        .filter(|flow| {
-            !flow.assembly.as_ref().is_some_and(|a| {
-                !matches!(a.kind, crate::config::models::AssemblyKind::Passthrough)
-            })
-        })
+        .filter(|flow| !is_assembled(flow))
         .filter_map(|flow| {
             let listed_before = &old.flows.iter().find(|f| f.id == flow.id)?.input_ids;
             let incumbent = flow.input_ids.iter().find(|id| {
@@ -7211,6 +7209,17 @@ fn hold_active_inputs(old: &AppConfig, new: &mut AppConfig) {
             def.active = on_air;
         }
     }
+}
+
+/// Whether `flow` is assembled (PID-bus, `kind` `spts` or `mpts`): every
+/// member runs at once, and the input on air is no more than the active
+/// pointer, which nothing on the path reads. [`hold_active_inputs`] leaves
+/// such a flow's flags alone for it, and a whole-config push never rebuilds
+/// one to put a member on air ([`reconcile_inputs`], [`settle_held_back`]).
+fn is_assembled(flow: &FlowConfig) -> bool {
+    flow.assembly
+        .as_ref()
+        .is_some_and(|a| !matches!(a.kind, crate::config::models::AssemblyKind::Passthrough))
 }
 
 /// Hold every output's `active` flag across a whole-config push.
@@ -10128,6 +10137,18 @@ mod update_config_input_move_tests {
             }
         }
 
+        /// Whether input `input` met a port bound (a Critical
+        /// `port_conflict`) among the events raised and not read since:
+        /// asked after [`Self::udp_bind`] has read its first bind event.
+        fn met_a_port(&mut self, input: &str) -> bool {
+            while let Ok(e) = self.events.try_recv() {
+                self.unread.push(e);
+            }
+            self.unread.iter().any(|e| {
+                e.category == category::PORT_CONFLICT && e.input_id.as_deref() == Some(input)
+            })
+        }
+
         /// The input flow `flow` has on air.
         fn on_air(&self, flow: &str) -> String {
             let runtime = self.fm.get_runtime(flow).expect("the flow runs");
@@ -12185,9 +12206,12 @@ mod update_config_input_move_tests {
     /// Flow `a` deletes its input on air `x`, takes on `y` from flow `g`,
     /// listed after `a`, flagged, and a new standby `z` on `x`'s port. `a`'s
     /// removal of `x` waits while it holds its addition of `y` back, so `z`,
-    /// meeting `x`'s port bound, waits for that take: once `g` lets `y` go,
-    /// `a` adds it, puts it on air and lets `x` go, and then adds `z`, which
-    /// binds, with no restart and no Warning.
+    /// which binds only once `x` is off air, waits for that take without a
+    /// try: once `g` lets `y` go, `a` adds it, puts it on air and lets `x`
+    /// go, and then adds `z`, which binds at its first try, with no restart
+    /// and no Warning. Up to 0.119.0, and before `z` was deferred without a
+    /// try, `z` was added at `a`'s turn and met `x`'s port bound, a Critical
+    /// `port_conflict`, before it was added again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_addition_on_the_port_of_the_input_going_off_air_waits_for_the_take() {
         on_a_node(|mut node| async move {
@@ -12236,14 +12260,10 @@ mod update_config_input_move_tests {
             );
             assert_eq!(
                 node.udp_bind("a", "z", port).await.as_deref(),
-                Some(category::PORT_CONFLICT),
-                "z met x's port"
-            );
-            assert_eq!(
-                node.udp_bind("a", "z", port).await.as_deref(),
                 Some(category::UDP),
-                "once x is gone, z binds it"
+                "once x is gone, z binds it at its first try"
             );
+            assert!(!node.met_a_port("z"), "z never met x's port");
             assert!(
                 node.raised("Input 'z' could not").is_empty(),
                 "z was not dropped"
@@ -12266,11 +12286,16 @@ mod update_config_input_move_tests {
     }
 
     /// A push that moves no input, and no address an input binds, from one
-    /// running flow to another holds nothing back: flow `a` hands the port
-    /// of its standby `s`, deleted, to a new standby `t` and has its output
+    /// running flow to another, and puts no input on the address of an input
+    /// on air it takes away, holds nothing back: flow `a` hands the port of
+    /// its standby `s`, deleted, to a new standby `t` and has its output
     /// re-pointed, and flow `b`'s standby `k` is re-pointed to a free port.
     /// What the engine is asked to do, in what order, is what 0.119.0 asked
-    /// of it for the same push.
+    /// of it for the same push. A push moving nothing between flows that
+    /// takes a flow's input on air away and adds an input on its address is
+    /// not so: that addition is deferred without a try, and where it is the
+    /// member to go on air the flow waits on itself and is rebuilt
+    /// ([`replace_the_input_on_air_on_its_port`]).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_push_moving_nothing_takes_no_hold() {
         on_a_node(|mut node| async move {
@@ -12594,9 +12619,10 @@ mod update_config_input_move_tests {
     /// What [`move_an_input_onto_the_port_of_the_input_going_off_air`] and
     /// [`replace_the_input_on_air_on_its_port`] find once the push is done:
     /// flow `a` was rebuilt with `on_air` on air, though the push may flag
-    /// nothing, and runs `runs`, the saved config says so, `on_air` met
-    /// `x`'s port (with `met_the_port`) and binds it once `x` is gone, and
-    /// no member was put on air in `x`'s place.
+    /// nothing, and runs `runs`, the saved config says so, `on_air` binds
+    /// `x`'s port at its first try, once `x` is gone, never having met it
+    /// bound (a Critical `port_conflict`), and no member was put on air in
+    /// `x`'s place.
     async fn rebuilt_with_on_air(
         node: &mut Node,
         before: &Arc<crate::engine::flow::FlowRuntime>,
@@ -12604,7 +12630,6 @@ mod update_config_input_move_tests {
         on_air: &str,
         runs: &[&str],
         flags: &[(&str, bool)],
-        met_the_port: bool,
     ) {
         assert!(
             !Arc::ptr_eq(before, &node.fm.get_runtime("a").expect("a runs")),
@@ -12629,18 +12654,12 @@ mod update_config_input_move_tests {
             node.raised("Flow 'a': active input moved").is_empty(),
             "no member was put on air in x's place"
         );
-        if met_the_port {
-            assert_eq!(
-                node.udp_bind("a", on_air, port).await.as_deref(),
-                Some(category::PORT_CONFLICT),
-                "{on_air} met x's port"
-            );
-        }
         assert_eq!(
             node.udp_bind("a", on_air, port).await.as_deref(),
             Some(category::UDP),
-            "{on_air} binds x's port once x is gone"
+            "{on_air} binds x's port at its first try, once x is gone"
         );
+        assert!(!node.met_a_port(on_air), "{on_air} never met x's port");
     }
 
     /// As [`an_addition_on_the_port_of_the_input_going_off_air_waits_for_the_take`],
@@ -12659,15 +12678,17 @@ mod update_config_input_move_tests {
     /// take of `x` off air waits for `y`; added as soon as `g` let it go,
     /// `y` would meet `x`'s port bound and be dropped from the running flow
     /// with a Warning. With `g` listed first, `g` has let `y` go by `a`'s
-    /// turn, and `y`, added, meets `x`'s port bound. Either way the two
-    /// then wait on each other.
+    /// turn, and `a` defers `y` without a try, as binding `x`'s port. Either
+    /// way the two then wait on each other, and `y` never meets `x`'s port
+    /// bound.
     ///
-    /// Before this rule, with `g` listed first `a` put `w` on air in `x`'s
-    /// place, with no restart, and added `y` passive once `x` had gone, and
-    /// with nothing flagged the rebuild with `a` listed first came back with
-    /// nothing on air. Up to 0.119.0 `a` took `y` for an edited member, was
-    /// restarted for it, and came back with `y` on air where the push
-    /// flagged it.
+    /// Before this rule, with `g` listed first `a` added `y`, which met
+    /// `x`'s port bound (a Critical `port_conflict`), put `w` on air in
+    /// `x`'s place, with no restart, and added `y` passive once `x` had
+    /// gone, and with nothing flagged the rebuild with `a` listed first came
+    /// back with nothing on air. Up to 0.119.0 `a` took `y` for an edited
+    /// member, was restarted for it, and came back with `y` on air where the
+    /// push flagged it.
     async fn move_an_input_onto_the_port_of_the_input_going_off_air(
         port: u16,
         a_first: bool,
@@ -12721,7 +12742,6 @@ mod update_config_input_move_tests {
                 "y",
                 &["w", "y"],
                 &[("w", false), ("g0", true), ("y", true)],
-                !a_first,
             )
             .await;
         })
@@ -12734,7 +12754,8 @@ mod update_config_input_move_tests {
     }
 
     /// Before this rule `a` put `w` on air in `x`'s place and added `y`
-    /// passive (the test was `…_after_binds_it` and said so).
+    /// passive (the test was `…_after_binds_it` and said so), `y` having met
+    /// `x`'s port bound.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_input_moved_onto_the_port_of_the_input_going_off_air_after_goes_on_air() {
         move_an_input_onto_the_port_of_the_input_going_off_air(29874, false, true).await;
@@ -12753,11 +12774,13 @@ mod update_config_input_move_tests {
     /// Flow `a` deletes its input on air `x` and takes on a new input `z` on
     /// `x`'s port, to go on air in its place: flagged, listed after the
     /// standby `w` `a` keeps (`standby`), or, with `z_flagged` false, with
-    /// nothing flagged and listed first. `z` meets `x`'s port bound, and `x`
-    /// cannot go before something is on air, so `a` is rebuilt from the
-    /// pushed config once every flow has had its turn, with `z` on air. Up
-    /// to 0.119.0, and before this rule, `a` put `w` on air in `x`'s place,
-    /// with no restart, and added `z` passive once `x` had gone; and with no
+    /// nothing flagged and listed first. `z` binds only once `x` is off air,
+    /// and `x` cannot go before something is on air, so `a` defers `z`
+    /// without a try and is rebuilt from the pushed config once every flow
+    /// has had its turn, with `z` on air, `z` never meeting `x`'s port
+    /// bound. Up to 0.119.0, and before this rule, `z` met `x`'s port bound
+    /// (a Critical `port_conflict`), `a` put `w` on air in `x`'s place, with
+    /// no restart, and added `z` passive once `x` had gone; and with no
     /// standby `a` was restarted at its turn, with nothing on air where the
     /// push flagged nothing.
     async fn replace_the_input_on_air_on_its_port(port: u16, standby: bool, z_flagged: bool) {
@@ -12800,7 +12823,7 @@ mod update_config_input_move_tests {
             } else {
                 (&["z"], &[("z", true)])
             };
-            rebuilt_with_on_air(&mut node, &before, port, "z", runs, flags, true).await;
+            rebuilt_with_on_air(&mut node, &before, port, "z", runs, flags).await;
         })
         .await;
     }
@@ -12825,6 +12848,203 @@ mod update_config_input_move_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unflagged_new_input_replacing_the_only_input_on_air_on_its_port_goes_on_air() {
         replace_the_input_on_air_on_its_port(29517, false, false).await;
+    }
+
+    /// Flow `c`, listed first, deletes its input on air `q` and takes on
+    /// `x`, on air in flow `a`, moved to another port; `a` deletes `x` and
+    /// takes on a new `z` on `x`'s port, flagged. `c`'s take of `q` off air
+    /// waits for `x`, which `a` still runs, and `a`'s take of `x` off air
+    /// waits for `z`, which binds only once `x` is off air: `a` waits on
+    /// itself, which nothing but its rebuild ends, and `c` waits on `a`.
+    /// [`settle_held_back`] rebuilds `a` first, with `z` on air, though `c`
+    /// comes first in start order: `a` lets `x` go, and `c` adds it and puts
+    /// it on air, the pointer moved, with no restart. Taken in start order,
+    /// `c` was rebuilt, off air from its stop until `a`'s rebuild let `x` go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_waiting_on_itself_is_rebuilt_ahead_of_a_flow_waiting_on_it() {
+        on_a_node(|mut node| async move {
+            let port = 29530;
+            node.push(
+                &serde_json::json!([
+                    udp("q", port + 2, true),
+                    udp("x", port, true),
+                    udp("w", port + 1, false)
+                ]),
+                serde_json::json!([flow("c", &["q"]), flow("a", &["x", "w"])]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("a", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            node.forget_events();
+            let (c, a) = (
+                node.fm.get_runtime("c").expect("c runs"),
+                node.fm.get_runtime("a").expect("a runs"),
+            );
+            node.push(
+                &serde_json::json!([
+                    udp("x", port + 3, true),
+                    udp("w", port + 1, false),
+                    udp("z", port, true)
+                ]),
+                serde_json::json!([flow("c", &["x"]), flow("a", &["w", "z"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&c, &node.fm.get_runtime("c").expect("c runs")),
+                "c was not restarted"
+            );
+            assert!(
+                !Arc::ptr_eq(&a, &node.fm.get_runtime("a").expect("a runs")),
+                "a was rebuilt"
+            );
+            assert_eq!(node.on_air("c"), "x", "c has x on air");
+            assert_eq!(node.on_air("a"), "z", "a has z on air");
+            assert!(!node.runs("c", "q").await, "c let q go");
+            assert!(!node.runs("a", "x").await, "a let x go");
+            assert!(node.runs("c", "x").await, "c runs x");
+            assert!(node.runs("a", "w").await, "a runs w");
+            assert_eq!(
+                node.udp_bind("c", "x", port + 3).await.as_deref(),
+                Some(category::UDP),
+                "c's x binds its new port"
+            );
+            assert_eq!(
+                node.udp_bind("a", "z", port).await.as_deref(),
+                Some(category::UDP),
+                "a's z binds x's port at its first try"
+            );
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("x", true), ("w", false), ("z", true)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    /// Flow `a` deletes its input on air `x` for its standby `w`, flagged,
+    /// and takes on a new standby `z` on `x`'s port. `w` goes on air in
+    /// `x`'s place with no restart, and `z`, which binds only once `x` is
+    /// off air, is added after `x` has gone, without a try before: it never
+    /// meets `x`'s port bound. Up to 0.119.0 `z` was added first, met `x`'s
+    /// port bound (a Critical `port_conflict`) and was added again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_on_the_port_of_the_input_going_off_air_meets_no_port_bound() {
+        on_a_node(|mut node| async move {
+            let port = 29550;
+            node.push(
+                &serde_json::json!([udp("x", port, true), udp("w", port + 1, false)]),
+                serde_json::json!([flow("a", &["x", "w"])]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("a", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            node.forget_events();
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &serde_json::json!([udp("w", port + 1, true), udp("z", port, false)]),
+                serde_json::json!([flow("a", &["w", "z"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not restarted"
+            );
+            assert_eq!(node.on_air("a"), "w", "w went on air in x's place");
+            assert!(
+                !node.raised("Flow 'a': active input moved").is_empty(),
+                "the pointer move was reported"
+            );
+            assert!(!node.runs("a", "x").await, "a let x go");
+            assert!(node.runs("a", "z").await, "a runs z");
+            assert_eq!(
+                node.udp_bind("a", "z", port).await.as_deref(),
+                Some(category::UDP),
+                "z binds x's port at its first try, once x is gone"
+            );
+            assert!(!node.met_a_port("z"), "z never met x's port");
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("w", true), ("z", false)]),
+                "the saved config says what is on air"
+            );
+        })
+        .await;
+    }
+
+    /// Flow `a`, assembled from a PID slot on `w`, has its active pointer on
+    /// `x`, a member its assembly does not read, and the push deletes `x`
+    /// and adds `z` on `x`'s port, flagged. On an assembled flow the pointer
+    /// is all the input on air is, so `a` is not rebuilt for `z` to go on
+    /// air in `x`'s place, as a flow that is not assembled is: as before the
+    /// rule, `z` meets `x`'s port bound, the pointer moves to `w`, `x` goes,
+    /// and `z` is added again, with no restart. Rebuilt, `a` cut its program
+    /// for nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_assembled_flow_is_not_rebuilt_for_an_input_on_the_port_of_its_input_on_air() {
+        on_a_node(|mut node| async move {
+            let port = 29540;
+            let assembled = |input_ids: &[&str]| {
+                let mut a = flow("a", input_ids);
+                a["assembly"] = serde_json::json!({
+                    "kind": "spts",
+                    "pcr_source": { "input_id": "w", "pid": 256 },
+                    "programs": [{ "program_number": 1, "pmt_pid": 4096, "streams": [
+                        { "source": { "type": "pid", "input_id": "w", "source_pid": 256 },
+                          "out_pid": 512, "stream_type": 27 }
+                    ]}]
+                });
+                a
+            };
+            node.push(
+                &serde_json::json!([udp("x", port, true), udp("w", port + 1, false)]),
+                serde_json::json!([assembled(&["x", "w"])]),
+            )
+            .await;
+            assert_eq!(node.on_air("a"), "x", "a's pointer is on x");
+            assert_eq!(
+                node.udp_bind("a", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            node.forget_events();
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &serde_json::json!([udp("w", port + 1, false), udp("z", port, true)]),
+                serde_json::json!([assembled(&["w", "z"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs")),
+                "a was not rebuilt"
+            );
+            assert_eq!(node.on_air("a"), "w", "the pointer moved to w");
+            assert!(!node.runs("a", "x").await, "a let x go");
+            assert!(node.runs("a", "w").await, "a runs w");
+            assert!(node.runs("a", "z").await, "a runs z");
+            assert_eq!(
+                node.udp_bind("a", "z", port).await.as_deref(),
+                Some(category::PORT_CONFLICT),
+                "z met x's port"
+            );
+            assert_eq!(
+                node.udp_bind("a", "z", port).await.as_deref(),
+                Some(category::UDP),
+                "once x is gone, z binds it"
+            );
+            assert_eq!(
+                node.flags().await,
+                flags_of(&[("w", true), ("z", false)]),
+                "the saved config says where the pointer is"
+            );
+        })
+        .await;
     }
 }
 
@@ -14114,12 +14334,14 @@ struct HeldAdd {
     swap: bool,
     /// Who held what it needs, when last asked.
     holder: crate::engine::manager::InputHolder,
-    /// It binds the address of the input on air its own flow takes off air:
-    /// made once that flow's [`WaitingTake`] is done. It met the address
-    /// bound, while the take waited or as the member the take is to put on
-    /// air, or it is an input another flow still runs, moved here onto that
-    /// address. Where it is the member the take waits for, the two wait on
-    /// each other, and [`settle_held_back`] rebuilds the flow with it on air.
+    /// It may bind the address of the input on air its own flow takes off
+    /// air: made once that flow's [`WaitingTake`] is done. It was deferred
+    /// while the take waited, having met an address bound or binding that
+    /// input's address (deferred without a try, the member the take is to put
+    /// on air among them), or it is an input another flow still runs, moved
+    /// here onto that address. Where it is the member the take waits for,
+    /// the flow waits on itself, and [`settle_held_back`] rebuilds the flow
+    /// with it on air, ahead of any cycle between flows.
     after_take: bool,
 }
 
@@ -14157,9 +14379,13 @@ struct HeldStart {
 }
 
 /// What a whole-config push holds back while another running flow holds what
-/// it needs (edge#244). A push that moves no input, and no address an input
-/// binds, from one running flow to another holds nothing back: validation
-/// holds each id to one enabled flow and each address to one input.
+/// it needs (edge#244), and within one flow while the member to go on air in
+/// place of its input on air binds that input's address. A push that moves
+/// no input, and no address an input binds, from one running flow to another
+/// holds nothing back for another flow (validation holds each id to one
+/// enabled flow and each address to one input), but a flow whose input on
+/// air goes for a member on its address still waits on itself
+/// ([`HeldAdd::after_take`]).
 #[derive(Default)]
 struct HeldBack {
     adds: Vec<HeldAdd>,
@@ -14311,6 +14537,8 @@ async fn start_or_hold(
 /// air), and it is returned for the caller to record in the saved config
 /// ([`apply_forced_active`]), as a take put on air is. `None` where the
 /// flow did not resolve, or the member is not among those it starts with.
+/// [`settle_held_back`] passes none for an assembled flow ([`is_assembled`]),
+/// whose `active` flags place no more than its pointer.
 async fn rebuild_flow(
     flow_manager: &Arc<FlowManager>,
     webrtc_sessions: &WebrtcRegistry,
@@ -14502,14 +14730,23 @@ async fn drain_held_back(
 }
 
 /// End a whole-config push's reconcile: drain what is held back
-/// ([`drain_held_back`]), and while a take still waits, flows wait on each
-/// other in a cycle (each to take on air the input on air in the next), or a
-/// flow on itself (its take on a member that binds the address of the input
-/// on air it takes off, [`HeldAdd::after_take`]), so rebuild from the pushed
-/// config the one of them first in `start_order` ([`rebuild_flow`]), with
-/// the member its take waits for on air, recorded in `forced_actives` as a
-/// take put on air is, and drain again: the cycle is ended by a rebuild,
-/// never by putting on air another member than the take's.
+/// ([`drain_held_back`]), and while a take still waits, a flow waits on
+/// itself (its take on a member that binds the address of the input on air
+/// it takes off, [`HeldAdd::after_take`]) or flows wait on each other in a
+/// cycle (each to take on air the input on air in the next), so rebuild one
+/// of them from the pushed config ([`rebuild_flow`]), with the member its
+/// take waits for on air, recorded in `forced_actives` as a take put on air
+/// is, and drain again: the wait is ended by a rebuild, never by putting on
+/// air another member than the take's. An assembled flow ([`is_assembled`]),
+/// whose `active` flags place no more than its pointer, is rebuilt on the
+/// push's flags, as before the rule.
+///
+/// A flow waiting on itself is rebuilt first, the first of them in
+/// `start_order`: nothing but its rebuild ends its wait, and a flow waiting
+/// on it, as for the input on air it lets go, then takes that on in place,
+/// with no rebuild. Only once none is left is the flow first in
+/// `start_order` of those still waiting rebuilt, to end a cycle. Taken in
+/// start order alone, a flow waiting on such a flow was rebuilt too.
 ///
 /// What is left then waits on a flow that could not let go (its rebuild
 /// could not be resolved, which raised a Critical): each addition is left
@@ -14528,32 +14765,45 @@ async fn settle_held_back(
     loop {
         drain_held_back(flow_manager, webrtc_sessions, new_config, held, forced_actives, refused_adds)
             .await;
+        let in_start_order = |take: &&WaitingTake| {
+            start_order.iter().position(|id| *id == take.flow_id).unwrap_or(usize::MAX)
+        };
+        let waits_on_itself = |take: &&WaitingTake| {
+            take.candidates.first().is_some_and(|first| {
+                held.adds.iter().any(|add| {
+                    add.after_take && add.flow_id == take.flow_id && add.def.id == *first
+                })
+            })
+        };
         let Some((flow_id, on_air)) = held
             .takes
             .iter()
-            .min_by_key(|take| {
-                start_order.iter().position(|id| *id == take.flow_id).unwrap_or(usize::MAX)
-            })
+            .filter(waits_on_itself)
+            .min_by_key(in_start_order)
+            .or_else(|| held.takes.iter().min_by_key(in_start_order))
             .map(|take| (take.flow_id.clone(), take.candidates.first().cloned()))
         else {
             break;
         };
+        held.takes.retain(|take| take.flow_id != flow_id);
+        let Some(flow) = new_config.flows.iter().find(|f| f.id == flow_id) else {
+            continue;
+        };
+        let on_air = on_air.filter(|_| !is_assembled(flow));
         tracing::warn!(
             "Config diff: a take of an input on air waits on what waits on it — rebuilding flow \
              '{flow_id}' from the pushed configuration, with {on_air:?} on air"
         );
-        held.takes.retain(|take| take.flow_id != flow_id);
-        if let Some(flow) = new_config.flows.iter().find(|f| f.id == flow_id)
-            && let Some(member) = rebuild_flow(
-                flow_manager,
-                webrtc_sessions,
-                new_config,
-                flow,
-                refused_adds,
-                on_air.as_deref(),
-                held,
-            )
-            .await
+        if let Some(member) = rebuild_flow(
+            flow_manager,
+            webrtc_sessions,
+            new_config,
+            flow,
+            refused_adds,
+            on_air.as_deref(),
+            held,
+        )
+        .await
         {
             forced_actives.push((flow_id, member));
         }
@@ -14647,7 +14897,7 @@ async fn diff_inputs(
     input_defs: &[InputDefinition],
     webrtc_sessions: &WebrtcRegistry,
 ) -> InputDiffOutcome {
-    reconcile_inputs(flow_manager, flow_id, new_input_ids, input_defs, webrtc_sessions, None)
+    reconcile_inputs(flow_manager, flow_id, new_input_ids, input_defs, webrtc_sessions, None, false)
         .await
         .0
 }
@@ -14661,20 +14911,31 @@ async fn diff_inputs(
 /// [`HeldAdd`] for [`drain_held_back`] to make once that flow lets it go. And
 /// the removal of the input on air waits, as a [`WaitingTake`], while the
 /// member the push puts on air in its place ([`surviving_active_candidates`]'
-/// first) is held back so, or met the address of the input on air bound
-/// (it binds only once that is off air); the other removals run meanwhile.
-/// An addition that meets its address bound while a take waits is held back
-/// until the take, the input on air being what can hold its address, rather
-/// than retried at once, and so is a held addition binding the address of
-/// the input on air the new roster drops ([`HeldAdd::after_take`]); where
-/// that is the member to go on air, it and the take wait on each other, and
-/// [`settle_held_back`] rebuilds the flow with that member on air, rather
-/// than another member going on air in its place. `hold` names the members
-/// whose new definitions [`replace_edited_inputs`] held back, which are not
-/// added here.
+/// first) is held back so, or binds the address of the input on air (it
+/// binds only once that is off air); the other removals run meanwhile.
+/// An addition binding an address the input on air the new roster drops
+/// binds ([`config::validation::inputs_share_a_bind`], as validation judges
+/// two inputs of one config) is deferred without a try, as if it had met
+/// that address bound: added at once, it would meet it bound and raise a
+/// Critical `port_conflict`. Such an addition, and any addition that meets
+/// its address bound, is retried once the removals have run, or, while a
+/// take waits, held back until the take, the input on air being what can
+/// hold its address; and so is a held addition binding the address of the
+/// input on air ([`HeldAdd::after_take`]). Where that is the member to go on
+/// air, it and the take wait on each other, and [`settle_held_back`]
+/// rebuilds the flow with that member on air, rather than another member
+/// going on air in its place. Not on an `assembled` flow
+/// ([`is_assembled`]), whose input on air is no more than its active
+/// pointer: there an addition is tried at once and the pointer moved, as
+/// before the rule. `hold` names the members whose new definitions
+/// [`replace_edited_inputs`] held back, which are not added here.
 ///
-/// With `hold` `None`, or where no other flow holds anything the flow needs,
-/// this is [`diff_inputs`] exactly.
+/// With `hold` `None` this is [`diff_inputs`] exactly. With it set, where no
+/// other flow holds anything the flow needs and no addition binds the
+/// address of an input on air the new roster drops, it asks of the engine
+/// what [`diff_inputs`] asks.
+///
+/// [`config::validation::inputs_share_a_bind`]: crate::config::validation::inputs_share_a_bind
 async fn reconcile_inputs(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
@@ -14682,6 +14943,7 @@ async fn reconcile_inputs(
     input_defs: &[InputDefinition],
     webrtc_sessions: &WebrtcRegistry,
     hold: Option<&std::collections::HashSet<String>>,
+    assembled: bool,
 ) -> (InputDiffOutcome, Vec<HeldAdd>, Option<WaitingTake>) {
     use std::collections::HashSet;
 
@@ -14719,17 +14981,20 @@ async fn reconcile_inputs(
         new_input_ids,
     );
 
-    // Adds that failed to bind. Retried once after the removal loop has freed
-    // the addresses the outgoing inputs were holding — see the bind-failure arm.
+    // Adds that failed to bind, or bind the address of the input on air going
+    // and were not tried. Retried once after the removal loop has freed the
+    // addresses the outgoing inputs were holding — see the bind-failure arm.
     let mut deferred_adds: Vec<&str> = Vec::new();
     // Adds the engine refused with a code of its own; see `InputDiffOutcome`.
     let mut refused_adds: Vec<RefusedAdd> = Vec::new();
     // Adds another running flow still holds what they need of.
     let mut held: Vec<HeldAdd> = Vec::new();
     // The input on air, where the new roster drops it: it holds its address
-    // until its take is done.
+    // until its take is done. Not on an assembled flow, where it is no more
+    // than the active pointer: an addition there is tried at once, and the
+    // pointer moved to a member that runs, with no rebuild.
     let on_air_going = match (hold, flow_manager.get_runtime(flow_id)) {
-        (Some(_), Some(runtime)) => {
+        (Some(_), Some(runtime)) if !assembled => {
             let on_air = runtime.active_input_tx.borrow().clone();
             let live = runtime.live_inputs.read().await;
             live.iter()
@@ -14787,6 +15052,20 @@ async fn reconcile_inputs(
                 holder,
                 after_take: binds_where_on_air(input_def),
             });
+            continue;
+        }
+        // It binds the address of the input on air going, which that input
+        // lets go only once something else is on air: tried now, it would
+        // meet the address bound and raise a Critical `port_conflict` for
+        // nothing. Deferred without a try, as if it had met it, for the take
+        // below to wait on or the retry after it.
+        if binds_where_on_air(input_def) {
+            tracing::info!(
+                "Config diff: input '{id}' binds an address of input '{}', on air on flow \
+                 '{flow_id}' and being removed — adding it once that is off air",
+                on_air_going.as_ref().map_or("", |going| going.id.as_str()),
+            );
+            deferred_adds.push(id);
             continue;
         }
         match add_one(flow_manager, flow_id, input_def, webrtc_sessions).await {
@@ -14854,11 +15133,12 @@ async fn reconcile_inputs(
             let candidates = surviving_active_candidates(new_input_ids, input_defs, id);
             // The member to go on air is still held elsewhere: wait for it,
             // and carry on with the other removals, which another flow may be
-            // waiting on in its turn. So too where it met the address of the
-            // input on air bound: it binds only once that is off air, which
-            // it is only once something else is on air, so the two wait on
-            // each other and [`settle_held_back`] rebuilds the flow with it
-            // on air, rather than another member going on air in its place.
+            // waiting on in its turn. So too where it binds the address of
+            // the input on air (deferred above, not tried): it binds only
+            // once that is off air, which it is only once something else is
+            // on air, so the two wait on each other and [`settle_held_back`]
+            // rebuilds the flow with it on air, rather than another member
+            // going on air in its place.
             if let Some(swaps) = hold
                 && let Some(&first) = candidates.first()
             {
