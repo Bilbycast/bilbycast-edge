@@ -750,7 +750,7 @@ pub enum SwapOutcome {
 /// invisible to browsers until restart". Surfacing `whip_info` closes
 /// that gap.
 pub struct HotAddedInputInfo {
-    #[allow(dead_code)] // Carried for symmetry + future logging hooks; only whip_info is read today.
+    #[cfg_attr(not(feature = "webrtc"), allow(dead_code))] // Read to log a WHIP registration.
     pub input_id: String,
     #[cfg(feature = "webrtc")]
     pub whip_info: Option<WhipSessionInfo>,

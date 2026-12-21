@@ -8772,7 +8772,7 @@ mod refused_add_tests {
         with_flow(hitless_config(29946), |fm, cfg| async move {
             let c = cfg.read().await.inputs.iter().find(|i| i.id == "c").cloned().expect("c");
             fm.add_input("f1", c.clone()).await.expect("c joins");
-            let refused = retry_deferred_add(&fm, "f1", &c).await.expect_err("the retry is refused");
+            let refused = retry_deferred_add(&fm, "f1", &c, &WebrtcRegistry::default()).await.expect_err("the retry is refused");
             assert!(
                 matches!(refused, RetryFailure::Refused { code: Some("input_already_member"), .. }),
                 "{refused:?}"
@@ -10031,6 +10031,10 @@ mod update_config_input_move_tests {
         events: tokio::sync::mpsc::Receiver<Event>,
         /// Events read and not yet asked for, oldest first.
         unread: Vec<Event>,
+        /// The node's resource state: `resources_critical` gates flow starts.
+        resources: Arc<SystemResourceState>,
+        /// The node's WHIP / WHEP channels.
+        webrtc: WebrtcRegistry,
     }
 
     impl Node {
@@ -10067,7 +10071,7 @@ mod update_config_input_move_tests {
                 &self.cfg,
                 &self.dir.path().join("config.json"),
                 &self.dir.path().join("secrets.json"),
-                &WebrtcRegistry::default(),
+                &self.webrtc,
             )
             .await
         }
@@ -10174,17 +10178,25 @@ mod update_config_input_move_tests {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let (event_sender, events) = crate::manager::events::event_channel();
+        let resources = Arc::new(SystemResourceState::new());
+        #[cfg(feature = "webrtc")]
+        let webrtc: WebrtcRegistry = Some(Arc::new(
+            crate::api::webrtc::registry::WebrtcSessionRegistry::new(),
+        ));
+        #[cfg(not(feature = "webrtc"))]
+        let webrtc: WebrtcRegistry = ();
         let fm = Arc::new(FlowManager::new(
             Arc::new(StatsCollector::new()),
             false,
             event_sender.clone(),
-            Arc::new(SystemResourceState::new()),
-            None,
+            resources.clone(),
+            // Starts are gated once a test raises `resources_critical`.
+            Some(crate::config::models::ResourceLimitAction::GateFlows),
             None,
             #[cfg(all(feature = "display", target_os = "linux"))]
             crate::display::claim_registry::DisplayClaimRegistry::new(),
             #[cfg(feature = "webrtc")]
-            None,
+            webrtc.clone(),
         ));
         let node = Node {
             fm: fm.clone(),
@@ -10193,6 +10205,8 @@ mod update_config_input_move_tests {
             dir: tempfile::tempdir().expect("tempdir"),
             events,
             unread: Vec::new(),
+            resources,
+            webrtc,
         };
         let outcome = tokio::spawn(checks(node)).await;
         fm.stop_all().await;
@@ -12850,6 +12864,104 @@ mod update_config_input_move_tests {
         replace_the_input_on_air_on_its_port(29517, false, false).await;
     }
 
+    /// Flow starts are gated (resources critical under `gate_flows`), so `a`
+    /// cannot be rebuilt: a push replacing its input on air `x` with a new
+    /// `z` on `x`'s port tries `z` at once, which is refused
+    /// `input_resource_critical`, and hands `x`'s place to the standby `w`,
+    /// the flow running on. Deferred to wait on itself, `z` had `a` rebuilt,
+    /// and the gate refused the start: `a` was off air with the push acked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_input_on_the_port_of_the_input_on_air_is_refused_while_starts_are_gated() {
+        on_a_node(|mut node| async move {
+            let port = 29560;
+            node.push(
+                &serde_json::json!([udp("x", port, true), udp("w", port + 1, false)]),
+                serde_json::json!([flow("a", &["x", "w"])]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("a", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.resources
+                .resources_critical
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let err = node
+                .push_answer(
+                    &serde_json::json!([udp("w", port + 1, false), udp("z", port, true)]),
+                    serde_json::json!([flow("a", &["w", "z"])]),
+                )
+                .await
+                .expect_err("z is refused");
+            assert_eq!(
+                err.code.as_deref(),
+                Some("input_resource_critical"),
+                "{err:?}"
+            );
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs on")),
+                "a was not rebuilt"
+            );
+            assert_eq!(node.on_air("a"), "w", "w is on air");
+            assert!(node.runs("a", "w").await, "w runs");
+            assert!(!node.runs("a", "z").await, "z does not run");
+            assert!(!node.runs("a", "x").await, "x is gone");
+        })
+        .await;
+    }
+
+    /// `a` replaces its input on air `x` with a WHIP input `h` pinned to
+    /// `x`'s address and puts the standby `w` on air. `h` waits for `x` to go
+    /// and is added after it, with its channel registered for browsers to
+    /// pair with. Deferred and added on the retry, it was added with no
+    /// channel, so no browser could publish to it until the flow restarted.
+    #[cfg(feature = "webrtc")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whip_input_added_after_the_input_on_air_goes_is_registered() {
+        use crate::api::webrtc::registry::Signalling;
+        on_a_node(|mut node| async move {
+            let port = 29563;
+            node.push(
+                &serde_json::json!([udp("x", port, true), udp("w", port + 1, false)]),
+                serde_json::json!([flow("a", &["x", "w"])]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("a", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            let before = node.fm.get_runtime("a").expect("a runs");
+            node.push(
+                &serde_json::json!([
+                    udp("w", port + 1, true),
+                    {
+                        "id": "h", "name": "h", "type": "webrtc", "active": false,
+                        "bind_addr": format!("127.0.0.1:{port}"),
+                        "bearer_token": "whip-token"
+                    }
+                ]),
+                serde_json::json!([flow("a", &["w", "h"])]),
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs on")),
+                "a was not rebuilt"
+            );
+            assert_eq!(node.on_air("a"), "w", "w is on air");
+            assert!(node.runs("a", "h").await, "h runs");
+            let registry = node.webrtc.as_ref().expect("a registry");
+            assert_eq!(
+                registry.bearer_token(Signalling::Whip, "a").as_deref(),
+                Some("whip-token"),
+                "h's channel is registered"
+            );
+        })
+        .await;
+    }
+
     /// Flow `c`, listed first, deletes its input on air `q` and takes on
     /// `x`, on air in flow `a`, moved to another port; `a` deletes `x` and
     /// takes on a new `z` on `x`'s port, flagged. `c`'s take of `q` off air
@@ -14607,11 +14719,16 @@ async fn make_held_add(
             None
         }
         AddResult::Failed(e) => Some(e.to_string()),
-        AddResult::Deferred => match retry_until_bound(flow_manager, flow_id, &add.def).await {
-            None => None,
-            Some(RetryFailure::Refused { code: Some("input_already_member"), .. }) => None,
-            Some(failure) => Some(failure.message().to_string()),
-        },
+        AddResult::Deferred => {
+            match retry_until_bound(flow_manager, flow_id, &add.def, webrtc_sessions).await {
+                None => None,
+                Some(RetryFailure::Refused {
+                    code: Some("input_already_member"),
+                    ..
+                }) => None,
+                Some(failure) => Some(failure.message().to_string()),
+            }
+        }
     };
     let Some(message) = failed else {
         return;
@@ -14992,9 +15109,12 @@ async fn reconcile_inputs(
     // The input on air, where the new roster drops it: it holds its address
     // until its take is done. Not on an assembled flow, where it is no more
     // than the active pointer: an addition there is tried at once, and the
-    // pointer moved to a member that runs, with no rebuild.
+    // pointer moved to a member that runs, with no rebuild. Nor while flow
+    // starts are gated: the flow could not be rebuilt, so an addition is
+    // tried at once and refused `input_resource_critical`, the flow left on
+    // a member that runs.
     let on_air_going = match (hold, flow_manager.get_runtime(flow_id)) {
-        (Some(_), Some(runtime)) if !assembled => {
+        (Some(_), Some(runtime)) if !assembled && !flow_manager.flow_starts_gated() => {
             let on_air = runtime.active_input_tx.borrow().clone();
             let live = runtime.live_inputs.read().await;
             live.iter()
@@ -15223,7 +15343,7 @@ async fn reconcile_inputs(
                 "Config diff: retrying input '{id}' on flow '{flow_id}' now that the removals \
                  have released their addresses"
             );
-            match retry_until_bound(flow_manager, flow_id, input_def).await {
+            match retry_until_bound(flow_manager, flow_id, input_def, webrtc_sessions).await {
                 None => {
                     tracing::info!(
                         "Config diff: input '{id}' started on retry — the collision was the \
@@ -15335,19 +15455,29 @@ async fn add_one(
         }
         return AddResult::Deferred;
     }
-    // Register WHIP session channel if this hot-added input is a
-    // WHIP server, so browsers can pair without a flow restart.
+    register_hot_added_whip(flow_id, hot_added, webrtc_sessions);
+    AddResult::Added
+}
+
+/// Register the WHIP session channel of an input added to a running flow, if
+/// it is a WHIP server, so browsers can pair without a flow restart.
+fn register_hot_added_whip(
+    flow_id: &str,
+    hot_added: crate::engine::flow::HotAddedInputInfo,
+    webrtc_sessions: &WebrtcRegistry,
+) {
     #[cfg(feature = "webrtc")]
     if let Some((tx, bearer_token)) = hot_added.whip_info
-        && let Some(registry) = webrtc_sessions {
-            registry.register_whip_input(flow_id, tx, bearer_token);
-            tracing::info!(
-                "Registered hot-added WHIP input '{id}' for flow '{flow_id}' (diff path)"
-            );
-        }
+        && let Some(registry) = webrtc_sessions
+    {
+        registry.register_whip_input(flow_id, tx, bearer_token);
+        tracing::info!(
+            "Registered hot-added WHIP input '{}' for flow '{flow_id}' (diff path)",
+            hot_added.input_id,
+        );
+    }
     #[cfg(not(feature = "webrtc"))]
-    let _ = (hot_added, webrtc_sessions);
-    AddResult::Added
+    let _ = (flow_id, hot_added, webrtc_sessions);
 }
 
 /// Put a member the new roster keeps on air in place of `on_air`, which the
@@ -15392,6 +15522,7 @@ async fn retry_until_bound(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
     input_def: &InputDefinition,
+    webrtc_sessions: &WebrtcRegistry,
 ) -> Option<RetryFailure> {
     // `remove_input` returns once the input task has been signalled, not
     // once its socket is closed, so the freed address can still be held
@@ -15406,7 +15537,9 @@ async fn retry_until_bound(
         if attempt > 0 {
             tokio::time::sleep(RETRY_INTERVAL).await;
         }
-        retry_err = retry_deferred_add(flow_manager, flow_id, input_def).await.err();
+        retry_err = retry_deferred_add(flow_manager, flow_id, input_def, webrtc_sessions)
+            .await
+            .err();
         // Only a bind failure is the race the retry waits out: the
         // engine refuses the next attempt as it refused this one.
         if !matches!(retry_err, Some(RetryFailure::BindFailed(_))) {
@@ -15449,20 +15582,25 @@ async fn retry_deferred_add(
     flow_manager: &Arc<FlowManager>,
     flow_id: &str,
     input_def: &InputDefinition,
+    webrtc_sessions: &WebrtcRegistry,
 ) -> Result<(), RetryFailure> {
     let id = input_def.id.as_str();
     let spawn_started_at = std::time::Instant::now();
-    if let Err(refused) = flow_manager.add_input(flow_id, input_def.clone()).await {
-        return Err(RetryFailure::Refused {
-            code: refused
-                .downcast_ref::<crate::engine::flow::InputMembershipError>()
-                .map(|m| m.code),
-            message: refused.to_string(),
-        });
-    }
+    let hot_added = match flow_manager.add_input(flow_id, input_def.clone()).await {
+        Ok(info) => info,
+        Err(refused) => {
+            return Err(RetryFailure::Refused {
+                code: refused
+                    .downcast_ref::<crate::engine::flow::InputMembershipError>()
+                    .map(|m| m.code),
+                message: refused.to_string(),
+            });
+        }
+    };
     let Some(failed) =
         wait_for_first_bind_failure(flow_manager.event_sender(), flow_id, spawn_started_at).await
     else {
+        register_hot_added_whip(flow_id, hot_added, webrtc_sessions);
         return Ok(());
     };
     if let Err(rollback) = flow_manager.roll_back_added_input(flow_id, id).await {

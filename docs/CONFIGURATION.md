@@ -62,13 +62,16 @@ When the manager sends an `update_config` or `update_flow` command:
      turned on or restarted wait until then. A flow whose input on air goes waits to take
      it off air while the member to go on air in its place is waiting so, or binds an
      address the input on air binds, and an input it adds on the address of the input on
-     air is added once that is off air, not tried before (up to 0.119.0 it was, met the
-     address bound and raised a Critical `port_conflict`). An assembled
+     air is added once that is off air, not tried before (up to 0.119.0 a new input there
+     was, met the address bound and raised a Critical `port_conflict`; a moved input
+     redefined there restarted the flow, below). An assembled
      flow it starts (new, turned on or restarted) also waits while an input its assembly
      reads of another flow is still to be added or started there. A flow waiting on
      itself is settled by rebuilding it from the pushed config: the member to go on air
      in place of its input on air binds that input's address, as validation judges two
-     inputs of one config (an SRT caller whose `local_addr` pins that port counts), and
+     inputs of one config (the same protocol and port on that address or a wildcard, so
+     an SRT caller whose `local_addr` pins that port, or a WHIP input whose `bind_addr` is
+     that address, counts, though neither binds it as it starts), and
      the push adds it (a new input, one moved in from another flow, or a member it keeps
      whose new definition, re-pointed there, could not start beside that input), so each
      waits for the other. Flows waiting on each other in a cycle, each to take on air the
@@ -81,10 +84,13 @@ When the manager sends an `update_config` or `update_flow` command:
      even where the push flags no member; its outputs restart. An assembled flow is never
      rebuilt to put a member on air, nor an input it adds on the address of its input on
      air held back untried: its input on air is no more than its active pointer, moved to
-     a member that runs, as before. Up to 0.119.0 a new input
+     a member that runs, as before. Nor, while flow starts are gated (resources critical
+     under `gate_flows`), is any flow rebuilt for it or the addition held back untried: it
+     is tried at once and refused `input_resource_critical`, and another member goes on
+     air, as up to 0.119.0. Up to 0.119.0 a new input
      on the address of the input on air joined passive while another member went on air
-     in its place, with no restart, and an SRT caller pinned there was put on air with
-     no restart. A member the flow keeps, re-pointed there, still meets the
+     in its place, with no restart, and an SRT caller or WHIP input pinned there was put
+     on air with no restart. A member the flow keeps, re-pointed there, still meets the
      address bound when its new definition is first started, raising a Critical
      `port_conflict` and a Warning that it was dropped from the running flow, as up to
      0.119.0, before the rebuild puts it on air. What a flow that could not let go leaves waiting
