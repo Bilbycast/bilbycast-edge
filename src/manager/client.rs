@@ -12912,6 +12912,83 @@ mod update_config_input_move_tests {
         .await;
     }
 
+    /// Flow starts were gated after `a`'s turn: `a` waits on itself, to
+    /// take `x` off air for `z`, which binds `x`'s port, when the push's
+    /// turns end. [`settle_held_back`] hands `x`'s place to the standby `w`
+    /// instead of rebuilding `a`, whose start the gate would refuse, and
+    /// `z`'s addition, made once `x` is off air, is refused
+    /// `input_resource_critical`. The rebuild left `a` down with the push
+    /// acked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_waiting_on_itself_is_not_rebuilt_once_starts_are_gated() {
+        on_a_node(|mut node| async move {
+            let port = 29566;
+            node.push(
+                &serde_json::json!([udp("x", port, true), udp("w", port + 1, false)]),
+                serde_json::json!([flow("a", &["x", "w"])]),
+            )
+            .await;
+            assert_eq!(
+                node.udp_bind("a", "x", port).await.as_deref(),
+                Some(category::UDP),
+                "a's x binds its port"
+            );
+            let before = node.fm.get_runtime("a").expect("a runs");
+            let z: InputDefinition = serde_json::from_value(udp("z", port, true)).expect("z");
+            let mut config = node.cfg.read().await.clone();
+            config.inputs.push(z.clone());
+            config.flows[0].input_ids = vec!["z".to_string(), "w".to_string()];
+            let mut held = HeldBack::default();
+            held.adds.push(HeldAdd {
+                flow_id: "a".to_string(),
+                def: z,
+                swap: false,
+                holder: crate::engine::manager::InputHolder {
+                    flow_id: "a".to_string(),
+                    input_id: "x".to_string(),
+                },
+                after_take: true,
+            });
+            held.takes.push(WaitingTake {
+                flow_id: "a".to_string(),
+                on_air: "x".to_string(),
+                candidates: vec!["z".to_string(), "w".to_string()],
+            });
+            node.resources
+                .resources_critical
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let (mut forced_actives, mut refused_adds) = (Vec::new(), Vec::new());
+            settle_held_back(
+                &node.fm,
+                &node.webrtc,
+                &config,
+                &["a"],
+                &mut held,
+                &mut forced_actives,
+                &mut refused_adds,
+            )
+            .await;
+            assert!(
+                Arc::ptr_eq(&before, &node.fm.get_runtime("a").expect("a runs on")),
+                "a was not rebuilt"
+            );
+            assert_eq!(node.on_air("a"), "w", "w is on air");
+            assert!(!node.runs("a", "x").await, "x is gone");
+            assert!(!node.runs("a", "z").await, "z does not run");
+            assert_eq!(forced_actives, [("a".to_string(), "w".to_string())]);
+            let refused: Vec<_> = refused_adds
+                .iter()
+                .map(|r| (r.input_id.as_str(), r.code))
+                .collect();
+            assert_eq!(refused, [("z", "input_resource_critical")]);
+            assert!(
+                held.adds.is_empty() && held.takes.is_empty(),
+                "nothing left held"
+            );
+        })
+        .await;
+    }
+
     /// `a` replaces its input on air `x` with a WHIP input `h` pinned to
     /// `x`'s address and puts the standby `w` on air. `h` waits for `x` to go
     /// and is added after it, with its channel registered for browsers to
@@ -14892,21 +14969,54 @@ async fn settle_held_back(
                 })
             })
         };
-        let Some((flow_id, on_air)) = held
+        let Some((flow_id, going, candidates, itself)) = held
             .takes
             .iter()
             .filter(waits_on_itself)
             .min_by_key(in_start_order)
-            .or_else(|| held.takes.iter().min_by_key(in_start_order))
-            .map(|take| (take.flow_id.clone(), take.candidates.first().cloned()))
+            .map(|take| (take, true))
+            .or_else(|| {
+                held.takes
+                    .iter()
+                    .min_by_key(in_start_order)
+                    .map(|take| (take, false))
+            })
+            .map(|(take, itself)| {
+                (
+                    take.flow_id.clone(),
+                    take.on_air.clone(),
+                    take.candidates.clone(),
+                    itself,
+                )
+            })
         else {
             break;
         };
         held.takes.retain(|take| take.flow_id != flow_id);
+        // Flow starts gated since the flow's turn: its rebuild would be
+        // refused and leave it down. The input on air is handed to another
+        // member that runs instead, and the addition it waited for, made
+        // once the take is done, is refused `input_resource_critical`, as at
+        // a turn taken while gated. With no other member to hand it to, the
+        // flow is rebuilt, as before the rule.
+        if itself && flow_manager.flow_starts_gated() {
+            let others: Vec<&str> = candidates.iter().skip(1).map(String::as_str).collect();
+            match hand_air_over(flow_manager, &flow_id, &going, &others).await {
+                Ok(Some(survivor)) => {
+                    forced_actives.push((flow_id, survivor));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    "Config diff: flow '{flow_id}' could not take its input '{going}' off air \
+                     while flow starts are gated: {e}"
+                ),
+            }
+        }
         let Some(flow) = new_config.flows.iter().find(|f| f.id == flow_id) else {
             continue;
         };
-        let on_air = on_air.filter(|_| !is_assembled(flow));
+        let on_air = candidates.first().cloned().filter(|_| !is_assembled(flow));
         tracing::warn!(
             "Config diff: a take of an input on air waits on what waits on it — rebuilding flow \
              '{flow_id}' from the pushed configuration, with {on_air:?} on air"

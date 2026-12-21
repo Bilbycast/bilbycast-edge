@@ -84,10 +84,13 @@ When the manager sends an `update_config` or `update_flow` command:
      even where the push flags no member; its outputs restart. An assembled flow is never
      rebuilt to put a member on air, nor an input it adds on the address of its input on
      air held back untried: its input on air is no more than its active pointer, moved to
-     a member that runs, as before. Nor, while flow starts are gated (resources critical
-     under `gate_flows`), is any flow rebuilt for it or the addition held back untried: it
-     is tried at once and refused `input_resource_critical`, and another member goes on
-     air, as up to 0.119.0. Up to 0.119.0 a new input
+     a member that runs, as before. Nor while flow starts are gated (resources critical
+     under `gate_flows`), since the rebuild's start would be refused: the addition is
+     tried (a moved input once its flow lets it go) and refused `input_resource_critical`,
+     and another member the flow keeps goes on air in place of the input on air, as up to
+     0.119.0, whether the gate was on at the flow's turn or came on after it; a flow with
+     no other member, or whose kept member is the one re-pointed there, is still
+     restarted, as up to 0.119.0, a start the gate refuses. Up to 0.119.0 a new input
      on the address of the input on air joined passive while another member went on air
      in its place, with no restart, and an SRT caller or WHIP input pinned there was put
      on air with no restart. A member the flow keeps, re-pointed there, still meets the
