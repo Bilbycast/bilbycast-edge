@@ -6549,10 +6549,10 @@ fn spawn_ts_es_demuxer_consumer(
 /// Resolve a UDP/RTP-family output's `egress_pacing` at spawn time:
 /// explicit operator values pass through; unset (`None` = auto)
 /// resolves via [`EgressPacingMode::resolve_auto`] — `pcr` when the
-/// flow has a bonded input, else `forward` (the historical default; an
-/// output that re-encodes video stays `forward` too, and
-/// `engine::av_quality_watch` warns `egress_pcr_accuracy_exceeded` when
-/// its PCR send jitter shows it needs `pcr`).
+/// flow has a bonded input, else `forward` (the historical default; where
+/// an output that re-encodes video resolves to it, `engine::av_quality_watch`
+/// warns `egress_pcr_accuracy_exceeded` when its PCR send jitter shows it
+/// needs `pcr`).
 /// Records the decision on the output's stats — the label
 /// `OutputStats.egress_pacing_effective` ("auto (pcr)" vs a bare
 /// explicit mode) so the manager UI shows what an auto output actually

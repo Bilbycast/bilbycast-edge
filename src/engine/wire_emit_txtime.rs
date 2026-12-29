@@ -323,8 +323,13 @@ pub fn send_batch_with_txtime(
     ))
 }
 
-/// Send a batch of datagrams to the same destination in a single
-/// `sendmmsg(2)` syscall — no `SCM_TXTIME` cmsg, no kernel-side pacing.
+/// The most messages one `sendmmsg(2)` takes: the kernel sends the first
+/// `UIO_MAXIOV` of a longer vector and returns that count, with no error.
+#[cfg(target_os = "linux")]
+const SENDMMSG_MAX: usize = libc::UIO_MAXIOV as usize;
+
+/// Send a batch of datagrams to the same destination, one `sendmmsg(2)`
+/// syscall per [`SENDMMSG_MAX`] — no `SCM_TXTIME` cmsg, no kernel-side pacing.
 /// Used by the `ClockNanosleep` releaser tier in `engine::wire_emit` to
 /// amortize per-packet send overhead when the channel has multiple
 /// "send NOW" datagrams queued (typically the burst of non-PCR datagrams
@@ -377,18 +382,28 @@ pub fn send_batch_simple(
         mmsgs.push(mh);
     }
 
-    let rc = unsafe {
-        libc::sendmmsg(
-            socket.as_raw_fd(),
-            mmsgs.as_mut_ptr(),
-            mmsgs.len() as libc::c_uint,
-            0,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+    let mut sent = 0;
+    for chunk in mmsgs.chunks_mut(SENDMMSG_MAX) {
+        let rc = unsafe {
+            libc::sendmmsg(
+                socket.as_raw_fd(),
+                chunk.as_mut_ptr(),
+                chunk.len() as libc::c_uint,
+                0,
+            )
+        };
+        if rc < 0 {
+            if sent == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            break;
+        }
+        sent += rc as usize;
+        if (rc as usize) < chunk.len() {
+            break;
+        }
     }
-    Ok(rc as usize)
+    Ok(sent)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -625,5 +640,17 @@ mod tests {
         // CMSG_LEN is sizeof(cmsghdr) + payload_len = 16 + 8 = 24.
         assert_eq!(space, 24);
         assert_eq!(len, 24);
+    }
+
+    /// A batch longer than one `sendmmsg` takes goes out whole. Fails with a
+    /// single call: the kernel sends 1024 and the caller drops the rest.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_batch_past_the_kernels_limit_is_sent_whole() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let batch = vec![&b"x"[..]; 2 * SENDMMSG_MAX + 1];
+        let sent = send_batch_simple(&tx, rx.local_addr().unwrap(), &batch).unwrap();
+        assert_eq!(sent, batch.len());
     }
 }

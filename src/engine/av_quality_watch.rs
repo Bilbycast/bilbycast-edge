@@ -107,8 +107,8 @@ const PCR_PACING_RESIDENCE_CAP_US: u64 = 1_000_000;
 /// The added egress latency `pcr` pacing is expected to settle at, in
 /// ms, from a forward-paced output's worst PCR send-jitter sample. It
 /// starts at the 50 ms preroll. A PCR that arrives later than that (plus
-/// wire_emit's 5 ms late-rebase threshold) snaps the anchor to now, which
-/// *replaces* the preroll rather than adding to it, and the pacer then
+/// wire_emit's 5 ms late-rebase threshold) moves the anchor to its arrival,
+/// which *replaces* the preroll rather than adding to it, and the pacer then
 /// holds that lateness for good. So it settles at the larger of the two,
 /// never their sum, up to the residence cap. On `forward` a PCR's
 /// lateness shows up as its sample, so `max_us` stands in for the worst

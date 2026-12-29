@@ -2595,7 +2595,7 @@ Every datagram carries seven TS packets (1328 bytes with its RTP header) under t
 | `dscp` | integer | No | `46` | DSCP value for QoS marking (RP 2129 C10). Range 0-63. Default 46 = Expedited Forwarding (RFC 4594). |
 | `program_number` | integer | No | `null` | MPTS → SPTS program filter. `null` = full MPTS passthrough; `Some(N)` = forward only program N as a rewritten single-program TS. Applied before FEC, so the receiver's FEC protects the filtered SPTS. Must be `> 0`. See [MPTS → SPTS filtering](#mpts--spts-filtering). |
 | `delay` | object | No | `null` | Output delay for stream synchronization. See [Output delay](#output-delay). Modes: `{"mode":"fixed","ms":N}` and `{"mode":"target_ms","ms":N}` (the same delay: each packet leaves `ms` after the input received it); `{"mode":"target_frames","frames":N,"fallback_ms":M}` (that many video frames at the detected frame rate). |
-| `egress_pacing` | string | No | auto | Egress pacing model for the wire emitter: `"forward"` (emit at input cadence, no re-pacing; lowest latency, recommended for clean upstreams), `"pcr"` (open-loop re-pacing at PCR-implied instants, for SMPTE 2022-7 dual-leg coherence / strict-T-STD receivers / bond-reassembled cadence), `"servo"` (closed-loop release-rate servo for a genuinely bursty unpaced ingress). **Unset = auto**: resolves to `"pcr"` when the flow has a `bonded` input, else `"forward"` (see [Egress pacing auto-resolution](#egress-pacing-auto-resolution)). A bounded residence cap guards against latency runaway in every mode. Manager-configurable; UI gated on the `egress_pacing` capability. An output with `video_encode` stays `"forward"` under auto, and the edge raises `egress_pcr_accuracy_exceeded` when its PCR send jitter is above 30 ms — see [Outputs that re-encode video](#outputs-that-re-encode-video). |
+| `egress_pacing` | string | No | auto | Egress pacing model for the wire emitter: `"forward"` (emit at input cadence, no re-pacing; lowest latency, recommended for clean upstreams), `"pcr"` (open-loop re-pacing at PCR-implied instants, for SMPTE 2022-7 dual-leg coherence / strict-T-STD receivers / bond-reassembled cadence), `"servo"` (closed-loop release-rate servo for a genuinely bursty unpaced ingress). **Unset = auto**: resolves to `"pcr"` when the flow has a `bonded` input, else `"forward"` (see [Egress pacing auto-resolution](#egress-pacing-auto-resolution)). A bounded residence cap guards against latency runaway in every mode. Manager-configurable; UI gated on the `egress_pacing` capability. An output with `video_encode` follows the same rule, and the edge raises `egress_pcr_accuracy_exceeded` when its PCR send jitter is above 30 ms — see [Outputs that re-encode video](#outputs-that-re-encode-video). |
 | `cbr_pad_to_kbps` | integer | No | `null` | Pad the output to a constant wire bitrate (kbps) by injecting PID `0x1FFF` NULL packets between the transcoder pipeline and the wire emitter, so the rate is stable regardless of the encoder's natural VBR output — for downstream multiplexers and legacy receivers that expect CBR. Range **1000–1000000**. When the output declares `audio_encode.bitrate_kbps` and/or `video_encode.bitrate_kbps`, the target must exceed their sum by at least **5 %**: a target at or below the encoder budget would never inject a single NULL, so it is rejected at save time rather than silently doing nothing. **Incompatible with `epoch_lock`** — see [Epoch-locked egress](#epoch-locked-egress-cross-node-alignment). |
 | `egress_buffer_ms` | integer | No | `null` | Servo de-jitter cushion (ms of content). **Only valid with `egress_pacing: "servo"`** — rejected otherwise. Seeds and holds ~this much content in the egress queue, absorbing arrival jitter at the cost of that latency. Range 20-2000. `null` = no cushion (servo rate-trims only). |
 | `epoch_lock` | object | No | `null` | Epoch-locked egress — release this output's datagrams on a **group-shared timeline** so independent nodes forwarding the same feed emit the same content at the same wall instant. See [Epoch-locked egress](#epoch-locked-egress-cross-node-alignment). |
@@ -2713,28 +2713,37 @@ The fix the warning names is `egress_pacing: "pcr"`, which releases each
 packet at its PCR-implied instant. What it costs and assumes:
 
 - **Latency.** About 50 ms (the pacer's preroll) to begin with. A
-  transcode stall that makes a PCR more than 5 ms later than that takes
-  a late re-anchor, which replaces the preroll rather than adding to it.
-  The pacer then replays the backlog the stall left at the PCR rate, so
-  the stall is kept as latency for good: latency grows to the longest
-  stall seen (and 50 ms more when the stall leaves the pacer no PCR for
-  200 ms, since it then re-anchors with a fresh preroll). The 200 ms
-  lookahead does not bound it — the pacer checks that against the moment
-  it takes each datagram off its queue, and the backlog waits in the
-  queue. Only the 1000 ms residence cap does: past it the queue is shed
-  (`egress_shed`) and pacing re-anchors. That includes the **encoder's
-  open** when the output restarts, which switching to `"pcr"` does: the
-  PCR carriers that went out ahead of it are paced, the stream behind
-  the open queues, and an encoder whose open takes most of a second
+  transcode stall that makes a PCR arrive more than 5 ms later than that
+  moves the timeline to the PCR's arrival, which replaces the preroll
+  rather than adding to it. The pacer then replays the backlog the stall
+  left at the PCR rate, so the stall is kept as latency for good: latency
+  grows to the longest stall seen (and 50 ms more when the stall leaves
+  the pacer no PCR for 200 ms, since it then re-anchors with a fresh
+  preroll). The 200 ms lookahead does not bound it — the pacer checks that
+  against the moment it takes each datagram off its queue, and the backlog
+  waits in the queue. Only the 1000 ms residence cap does: past it the
+  queue is shed (`egress_shed`) and pacing re-anchors. That includes the
+  **encoder's open** when the output restarts, which switching to `"pcr"`
+  does: the PCR carriers that went out ahead of it are paced, the stream
+  behind the open queues, and an encoder whose open takes most of a second
   (some hardware encoders) can leave the output close to 1 s late. The
   warning's `estimated_added_latency_ms` is the larger of 50 ms and the
   measured worst sample, and a floor: each sample sees one PCR interval,
   so an encoder that falls behind over several PCRs reads short; the
   sampler discards a gap over 500 ms; and the restart's encoder open is
   not in it. A once-per-epoch lowering of the transcode PCR offset
-  (`ts_pcr_remux`) is kept as latency too, up to about 200 ms (that one
-  is a forward PCR step, which the lookahead does clamp), because the
-  pacer ignores the discontinuity.
+  (`ts_pcr_remux`) is kept as latency too: it is a forward PCR step, and
+  the pacer ignores the discontinuity flag. A step of up to about 200 ms
+  is kept in full; a longer one is cut to that by the lookahead where few
+  datagrams lie between the two PCRs. Only one over 500 ms restarts the
+  timeline instead. So Takes back and forth between inputs whose PCRs are
+  about 200 to 500 ms apart add up until the residence cap sheds.
+- **Up to v0.119.0 it shed.** On most outputs that re-encode video those
+  releases kept the pacer's own lateness as well as the encoder's: latency
+  climbed about 60 ms/s to the residence cap, which dropped about 1 s of
+  programme every 15-19 s (edge#209). Upgrade before choosing `"pcr"`, and
+  before leaving `egress_pacing` unset on an output that re-encodes video
+  on a flow with a `bonded` input.
 - **Long stalls cost latency, not jitter.** Each new longest stall puts
   one late PCR on the wire when it happens; after that the pacer holds
   the latency and smooths every shorter stall. So stalls up to the
@@ -2745,9 +2754,8 @@ packet at its PCR-implied instant. What it costs and assumes:
   An MPTS output's sampler covers one program's PCR only.
 - **It is open-loop.** `"pcr"` follows the source's clock, so a live source
   fast against the host grows the egress queue at its offset (about 108
-  ms/h at 30 ppm) until the 1000 ms residence cap sheds it, and a large
-  VBR I-frame tail costing more than 5 ms on every GOP steps the latency
-  once per GOP until the same cap sheds. Watch `OutputStats.latency`
+  ms/h at 30 ppm) until the 1000 ms residence cap sheds it. Watch
+  `OutputStats.latency`
   (flat on a healthy `pcr` output) and `egress_shed`, not only the p99 —
   see the pacing rules under [Architecture](wire-pacing.md#architecture)
   in wire-pacing.md and its `rebase=` diag counter.
@@ -2758,8 +2766,9 @@ packet at its PCR-implied instant. What it costs and assumes:
   the pacer, so a receiver that de-jitters on it sees the re-paced spread.
 - **The advice assumes the `clock_nanosleep_fifo` tier**
   (`OutputStats.wire_pacing_tier`, also in the warning's details); a
-  wire thread without SCHED_FIFO can add its own late re-anchors on a
-  busy transcoding host.
+  wire thread without SCHED_FIFO wakes late on a busy transcoding host,
+  which puts PCRs on the wire late and those behind them out in short
+  catch-up bursts.
 
 `pcr_trust` measures at the edge's own socket, so network PDV only adds to
 it: the warning's absence is not proof of tier 2 at the receiver. The
@@ -2791,7 +2800,7 @@ Sends raw MPEG-TS over UDP without RTP headers. Datagrams are TS-aligned (7×188
 | `dscp` | integer | No | `46` | DSCP value for QoS marking. Range 0-63. |
 | `program_number` | integer | No | `null` | MPTS → SPTS program filter. `null` = full MPTS passthrough; `Some(N)` = forward only program N as a rewritten single-program TS. Must be `> 0`. See [MPTS → SPTS filtering](#mpts--spts-filtering). |
 | `delay` | object | No | `null` | Output delay for stream synchronization (same modes as RTP output). Incompatible with `transport_mode: "audio_302m"`. |
-| `egress_pacing` | string | No | auto | Egress pacing model for the wire emitter: `"forward"` (emit at input cadence, no re-pacing; lowest latency, recommended for clean upstreams), `"pcr"` (open-loop re-pacing at PCR-implied instants, for SMPTE 2022-7 dual-leg coherence / strict-T-STD receivers / bond-reassembled cadence), `"servo"` (closed-loop release-rate servo for a genuinely bursty unpaced ingress). **Unset = auto**: resolves to `"pcr"` when the flow has a `bonded` input, else `"forward"` (see [Egress pacing auto-resolution](#egress-pacing-auto-resolution)). A bounded residence cap guards against latency runaway in every mode. Manager-configurable; UI gated on the `egress_pacing` capability. An output with `video_encode` stays `"forward"` under auto, and the edge raises `egress_pcr_accuracy_exceeded` when its PCR send jitter is above 30 ms — see [Outputs that re-encode video](#outputs-that-re-encode-video). |
+| `egress_pacing` | string | No | auto | Egress pacing model for the wire emitter: `"forward"` (emit at input cadence, no re-pacing; lowest latency, recommended for clean upstreams), `"pcr"` (open-loop re-pacing at PCR-implied instants, for SMPTE 2022-7 dual-leg coherence / strict-T-STD receivers / bond-reassembled cadence), `"servo"` (closed-loop release-rate servo for a genuinely bursty unpaced ingress). **Unset = auto**: resolves to `"pcr"` when the flow has a `bonded` input, else `"forward"` (see [Egress pacing auto-resolution](#egress-pacing-auto-resolution)). A bounded residence cap guards against latency runaway in every mode. Manager-configurable; UI gated on the `egress_pacing` capability. An output with `video_encode` follows the same rule, and the edge raises `egress_pcr_accuracy_exceeded` when its PCR send jitter is above 30 ms — see [Outputs that re-encode video](#outputs-that-re-encode-video). |
 | `cbr_pad_to_kbps` | integer | No | `null` | Pad the output to a constant wire bitrate (kbps) by injecting PID `0x1FFF` NULL packets between the transcoder pipeline and the wire emitter, so the rate is stable regardless of the encoder's natural VBR output — for downstream multiplexers and legacy receivers that expect CBR. Range **1000–1000000**. When the output declares `audio_encode.bitrate_kbps` and/or `video_encode.bitrate_kbps`, the target must exceed their sum by at least **5 %**: a target at or below the encoder budget would never inject a single NULL, so it is rejected at save time rather than silently doing nothing. **Incompatible with `epoch_lock`** — see [Epoch-locked egress](#epoch-locked-egress-cross-node-alignment). |
 | `egress_buffer_ms` | integer | No | `null` | Servo de-jitter cushion (ms of content). **Only valid with `egress_pacing: "servo"`** — rejected otherwise. Seeds and holds ~this much content in the egress queue, absorbing arrival jitter at the cost of that latency. Range 20-2000. `null` = no cushion (servo rate-trims only). |
 | `epoch_lock` | object | No | `null` | Epoch-locked egress — release this output's datagrams on a **group-shared timeline** so independent nodes forwarding the same feed emit the same content at the same wall instant. See [Epoch-locked egress](#epoch-locked-egress-cross-node-alignment). |

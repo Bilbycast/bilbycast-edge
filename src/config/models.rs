@@ -3791,7 +3791,7 @@ pub struct RtpOutputConfig {
     /// `forward` (emit at input cadence — the default every other
     /// output should keep unless it has a genuinely bursty unpaced
     /// ingress or a strict-T-STD receiver). An output with
-    /// `video_encode` stays `forward` under auto too; the edge warns
+    /// `video_encode` follows the same rule; on `forward` the edge warns
     /// `egress_pcr_accuracy_exceeded` when its PCR send jitter says it
     /// needs `pcr`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3826,9 +3826,9 @@ pub struct RtpOutputConfig {
 ///   an output that re-encodes video, whose packets leave as the
 ///   transcode chain emits them: its PCR send jitter then follows the
 ///   encoder's bursts and stalls (`pcr_trust` p99 measured from about 11 ms
-///   to over 400 ms on the test rig, depending on source and encoder). Auto keeps such an output
-///   on `forward`; `engine::av_quality_watch` raises
-///   `egress_pcr_accuracy_exceeded` when its p99 passes 30 ms.
+///   to over 400 ms on the test rig, depending on source and encoder). Auto treats such an
+///   output like any other; `engine::av_quality_watch` raises
+///   `egress_pcr_accuracy_exceeded` when its p99 passes 30 ms on `forward`.
 /// - **`pcr`**: open-loop PCR-delta re-pacing — emit each packet at its
 ///   PCR-implied wall instant. For 2022-7 dual-leg coherence, a
 ///   strict-T-STD receiver that can't ride input burst cadence, or a
@@ -4171,7 +4171,7 @@ pub struct UdpOutputConfig {
     /// `forward` (emit at input cadence — the default every other
     /// output should keep unless it has a genuinely bursty unpaced
     /// ingress or a strict-T-STD receiver). An output with
-    /// `video_encode` stays `forward` under auto too; the edge warns
+    /// `video_encode` follows the same rule; on `forward` the edge warns
     /// `egress_pcr_accuracy_exceeded` when its PCR send jitter says it
     /// needs `pcr`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

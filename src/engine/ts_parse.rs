@@ -202,6 +202,43 @@ pub fn first_pcr_in_ts_buffer_pid(data: &[u8], filter_pid: Option<u16>) -> Optio
     None
 }
 
+/// The PCRs one datagram carries on one PID, in 27 MHz ticks. `first` and
+/// `last` are the same sample when it carries one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcrSpan {
+    pub pid: u16,
+    pub first: u64,
+    pub last: u64,
+}
+
+/// The first and last PCR in a raw TS buffer on `filter_pid`, or on the PID
+/// of the first PCR-bearing packet when it is `None` (see
+/// [`first_pcr_in_ts_buffer_pid`] for why a caller locks onto one PID).
+///
+/// A datagram holds more than one wherever fewer than a datagram's worth of
+/// packets separate two PCRs, which is routine on a video re-encode: its
+/// chain sends every input PCR as a packet of its own, and between two coded
+/// frames little else.
+pub fn pcr_span_in_ts_buffer_pid(data: &[u8], filter_pid: Option<u16>) -> Option<PcrSpan> {
+    let mut span: Option<PcrSpan> = None;
+    for pkt in data.chunks_exact(TS_PACKET_SIZE) {
+        if pkt[0] != TS_SYNC_BYTE {
+            continue;
+        }
+        let Some(pcr) = extract_pcr(pkt) else { continue };
+        let pid = ts_pid(pkt);
+        match &mut span {
+            Some(s) if s.pid == pid => s.last = pcr,
+            Some(_) => {}
+            None if filter_pid.is_none_or(|f| f == pid) => {
+                span = Some(PcrSpan { pid, first: pcr, last: pcr });
+            }
+            None => {}
+        }
+    }
+    span
+}
+
 /// Extract a 33-bit PTS from a PUSI-marked TS packet that begins a PES
 /// payload. Returns `None` when the packet is not a PES, the
 /// `PTS_DTS_flags` bits don't indicate PTS present, or the packet is too
@@ -2483,6 +2520,47 @@ mod psi_crc_offset_tests {
                     assert!(off + 4 <= TS_PACKET_SIZE, "write past the packet");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_pcr_span_covers_one_pid_and_is_locked_by_the_first() {
+        let pkt = |pid: u16, pcr: Option<u64>| {
+            let mut p = [0xFFu8; TS_PACKET_SIZE];
+            p[0] = TS_SYNC_BYTE;
+            p[1] = (pid >> 8) as u8;
+            p[2] = pid as u8;
+            p[3] = 0x10;
+            if let Some(pcr) = pcr {
+                p[3] = 0x20;
+                p[4] = 183;
+                p[5] = 0x10;
+                p[6..12].copy_from_slice(&[0, 0, 0, 0, 0x7E, 0]);
+                p[9] = (pcr / 600) as u8; // base bits 1-8: steps of 600 ticks
+            }
+            p
+        };
+        let buf = [
+            pkt(0x31, None),
+            pkt(0x31, Some(600)),
+            pkt(0x32, Some(60_000)),
+            pkt(0x31, Some(1_200)),
+            pkt(0x31, None),
+            pkt(0x31, Some(1_800)),
+        ]
+        .concat();
+        let span = |pid, first, last| Some(PcrSpan { pid, first, last });
+        assert_eq!(pcr_span_in_ts_buffer_pid(&buf, None), span(0x31, 600, 1_800));
+        assert_eq!(pcr_span_in_ts_buffer_pid(&buf, Some(0x32)), span(0x32, 60_000, 60_000));
+        assert_eq!(pcr_span_in_ts_buffer_pid(&buf, Some(0x33)), None);
+        assert_eq!(pcr_span_in_ts_buffer_pid(&buf[..188], None), None);
+        assert_eq!(pcr_span_in_ts_buffer_pid(&[], None), None);
+        for pid in [None, Some(0x31), Some(0x32), Some(0x33)] {
+            assert_eq!(
+                pcr_span_in_ts_buffer_pid(&buf, pid).map(|s| (s.first, s.pid)),
+                first_pcr_in_ts_buffer_pid(&buf, pid),
+                "same first PCR"
+            );
         }
     }
 }
