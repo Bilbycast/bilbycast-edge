@@ -20,7 +20,7 @@ ignore = [
     "RUSTSEC-2025-0134",
     # chrono — unmaintained; its maintainer soft-deprecated it
     # (chronotope/chrono#1768) and filed the advisory himself. Not a CVE, no
-    # patched release. Required by the edge and by sigstore (0.15.1, the
-    # latest). TODO: move the edge to jiff, then drop once sigstore does too.
+    # patched release. Only the edge's own code uses it. TODO: move that to
+    # jiff, then drop.
     "RUSTSEC-2026-0543",
 ]

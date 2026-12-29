@@ -5471,7 +5471,7 @@ mod whip_client_tests {
         use std::sync::Mutex;
         use std::sync::atomic::AtomicUsize;
         // What `main` installs before any TLS client is built.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let posts = Arc::new(AtomicUsize::new(0));
         let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
         let app = axum::Router::new()
@@ -5580,7 +5580,7 @@ mod whip_client_tests {
         use super::super::webrtc::session::{SessionConfig, SessionEvent, WebrtcSession};
         use std::sync::Mutex;
         use std::sync::atomic::AtomicUsize;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let posts = Arc::new(AtomicUsize::new(0));
         let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
         let app = axum::Router::new()

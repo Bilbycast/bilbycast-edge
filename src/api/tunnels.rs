@@ -253,7 +253,7 @@ pub(crate) mod tests {
     /// end-to-end key alike — and the tunnel runs on the edit.
     #[tokio::test]
     async fn an_upsert_without_the_secrets_keeps_them() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let id = uuid::Uuid::new_v4().to_string();
@@ -290,7 +290,7 @@ pub(crate) mod tests {
     /// refused 400 with the tunnel still running as it was.
     #[tokio::test]
     async fn a_direct_upsert_with_no_psk_to_keep_leaves_the_tunnel_running() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let id = uuid::Uuid::new_v4().to_string();

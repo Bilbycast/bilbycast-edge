@@ -1028,7 +1028,7 @@ mod tests {
     async fn a_peer_that_never_answers_the_tls_handshake_is_given_up_on() {
         // `main` installs the process-wide rustls provider; a test process has
         // none, and the `wss://` dial below needs one to build its config.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

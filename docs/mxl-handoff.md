@@ -56,9 +56,9 @@ find ~/Development/bilbycast/bilbycast-edge/target -name 'libmxl.so*' \
 Expected output looks like:
 
 ```
-.../target/debug/build/mxl-sys-<hash>/out/lib/libmxl.so
-.../target/debug/build/mxl-sys-<hash>/out/lib/libmxl.so.1
-.../target/debug/build/mxl-sys-<hash>/out/lib/libmxl.so.1.0.1
+.../target/debug/build/mxl-sys/<hash>/out/lib/libmxl.so
+.../target/debug/build/mxl-sys/<hash>/out/lib/libmxl.so.1
+.../target/debug/build/mxl-sys/<hash>/out/lib/libmxl.so.1.0.1
 ```
 
 Pick one of the two options below:

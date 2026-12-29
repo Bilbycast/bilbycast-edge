@@ -445,8 +445,7 @@ async fn real_main() -> anyhow::Result<()> {
         .init();
 
     // Install rustls crypto provider (required by rustls 0.23+ for QUIC tunnels)
-    rustls::crypto::ring::default_provider()
-        .install_default()
+    util::tls::install_crypto_provider()
         .expect("Failed to install rustls CryptoProvider");
 
     // Initialize monotonic clock

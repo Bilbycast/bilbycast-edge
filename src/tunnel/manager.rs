@@ -1732,7 +1732,7 @@ mod shutdown_close_tests {
     /// So is a direct peer.
     #[tokio::test]
     async fn a_stopping_edge_tells_its_direct_peer() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let any = "127.0.0.1:0".parse().unwrap();
         let peer = quic::make_server_endpoint(any, ALPN_DIRECT, None, None).unwrap();
         // Where the egress side listens for what it sends into the tunnel.

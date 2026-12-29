@@ -2975,7 +2975,7 @@ mod tests {
         use tokio_util::sync::CancellationToken;
 
         // What `main` installs before any TLS client is built.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let posts = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new().route(
             "/whep",
@@ -3162,7 +3162,7 @@ mod tests {
         ];
 
         // What `main` installs before any TLS client is built.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let posts = Arc::new(AtomicUsize::new(0));
         let deletes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let first_picture = Arc::new(std::sync::Mutex::new(None));

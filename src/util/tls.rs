@@ -16,6 +16,60 @@
 
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
+use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
+
+/// The TLS crypto provider the edge's own connections use: ring.
+///
+/// rustls 0.23.48 deprecates it for having no post-quantum key exchange, and
+/// recommends aws-lc-rs. Moving changes what every tunnel, bond leg and
+/// manager link puts on the wire (a post-quantum key share makes the
+/// ClientHello about 1.2 KB larger), so it is a change to make for itself,
+/// with the relay.
+#[allow(deprecated)]
+pub fn crypto_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Make [`crypto_provider`] the process default, which the crates that build
+/// their own TLS configs (reqwest, tokio-tungstenite, axum-server) read. `Err`
+/// where one is installed already.
+pub fn install_crypto_provider() -> Result<(), Arc<CryptoProvider>> {
+    crypto_provider().install_default()
+}
+
+/// A client config on [`crypto_provider`] with rustls's default protocol
+/// versions: what `ClientConfig::builder()`, deprecated in rustls 0.23.49,
+/// gave with that provider installed.
+pub fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
+}
+
+/// [`client_config_builder`] for a server.
+pub fn server_config_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
+}
+
+/// The webpki verifier over `roots`, checking signatures with [`crypto_provider`].
+pub fn webpki_verifier(
+    roots: rustls::RootCertStore,
+) -> Result<Arc<rustls::client::WebPkiServerVerifier>, rustls::client::VerifierBuilderError> {
+    rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(crypto_provider())).build()
+}
+
+/// A self-signed certificate for `names` on a P-256 key. rcgen picks the key by
+/// default, and 0.14.12 moved that from P-256 to P-384, which an
+/// older client that lists the signatures it takes may not accept.
+pub fn self_signed_cert(names: Vec<String>) -> Result<rcgen::CertifiedKey<rcgen::KeyPair>, rcgen::Error> {
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let cert = rcgen::CertificateParams::new(names)?.self_signed(&signing_key)?;
+    Ok(rcgen::CertifiedKey { cert, signing_key })
+}
+
 /// Compute the SHA-256 fingerprint of a DER-encoded certificate.
 ///
 /// Returns colon-separated hex, lowercase — e.g. `"ab:cd:ef:01:23:..."`.
@@ -94,7 +148,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -192,21 +246,20 @@ pub fn build_rustls_config(trust: &TlsTrust) -> Result<Option<rustls::ClientConf
     if let Some(ref fp) = trust.fingerprint {
         let canonical = canonicalise_fingerprint(fp).map_err(|e| format!("cert_fingerprint: {e}"))?;
         let root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store))
-            .build()
+        let inner = webpki_verifier(root_store)
             .map_err(|e| format!("Failed to build certificate verifier: {e}"))?;
         let verifier = PinnedCertVerifier {
             expected_fingerprint: canonical,
             inner,
         };
-        let cfg = rustls::ClientConfig::builder()
+        let cfg = client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
         return Ok(Some(cfg));
     }
     if trust.accept_self_signed {
-        let cfg = rustls::ClientConfig::builder()
+        let cfg = client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
             .with_no_client_auth();

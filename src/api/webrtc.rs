@@ -23,11 +23,11 @@
 pub mod handlers {
     use std::collections::HashMap;
 
-    use axum::body::Body;
     use axum::extract::{Extension, Path, Request, State};
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::middleware::Next;
     use axum::response::{IntoResponse, Response};
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
     use subtle::ConstantTimeEq;
 
     use super::registry::{AdmissionChanged, Signalling};
@@ -35,6 +35,23 @@ pub mod handlers {
 
     /// The longest reason a refused offer's 400 carries in its body.
     const REFUSAL_BODY_MAX: usize = 256;
+
+    /// The `201 Created` of an accepted offer. The flow id is percent-encoded
+    /// into `Location`: it may hold any character, and a header value takes
+    /// ASCII only.
+    pub(crate) fn session_created(surface: &str, flow_id: &str, session_id: &str, answer_sdp: String) -> Response {
+        const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+        let flow_id = utf8_percent_encode(flow_id, SEGMENT);
+        (
+            StatusCode::CREATED,
+            [
+                (header::CONTENT_TYPE, "application/sdp".to_string()),
+                (header::LOCATION, format!("/api/v1/flows/{flow_id}/{surface}/{session_id}")),
+            ],
+            answer_sdp,
+        )
+            .into_response()
+    }
 
     /// The response to a WHIP / WHEP offer that could not be answered. An
     /// offer at fault (`session::offer_was_at_fault`: it did not parse, str0m
@@ -156,14 +173,7 @@ pub mod handlers {
             Err(e) => return Ok(offer_failed("WHIP", &flow_id, &e)),
         };
 
-        let location = format!("/api/v1/flows/{}/whip/{}", flow_id, session_id);
-
-        Ok(Response::builder()
-            .status(StatusCode::CREATED)
-            .header(header::CONTENT_TYPE, "application/sdp")
-            .header(header::LOCATION, location)
-            .body(Body::from(answer_sdp))
-            .unwrap())
+        Ok(session_created("whip", &flow_id, &session_id, answer_sdp))
     }
 
     /// DELETE /api/v1/flows/{flow_id}/whip/{session_id} — Teardown WHIP session.
@@ -211,14 +221,7 @@ pub mod handlers {
             Err(e) => return Ok(offer_failed("WHEP", &flow_id, &e)),
         };
 
-        let location = format!("/api/v1/flows/{}/whep/{}", flow_id, session_id);
-
-        Ok(Response::builder()
-            .status(StatusCode::CREATED)
-            .header(header::CONTENT_TYPE, "application/sdp")
-            .header(header::LOCATION, location)
-            .body(Body::from(answer_sdp))
-            .unwrap())
+        Ok(session_created("whep", &flow_id, &session_id, answer_sdp))
     }
 
     /// DELETE /api/v1/flows/{flow_id}/whep/{session_id} — Teardown WHEP session.
@@ -516,7 +519,7 @@ pub mod registry {
 
 #[cfg(all(test, feature = "webrtc"))]
 mod tests {
-    use super::handlers::offer_failed;
+    use super::handlers::{offer_failed, session_created};
     use super::registry::WebrtcSessionRegistry;
     use axum::http::StatusCode;
     use std::sync::Arc;
@@ -527,6 +530,22 @@ mod tests {
     async fn body(resp: axum::response::Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A flow made over the edge's own REST API may be named in any script, and
+    /// `http` refuses a header value that is not ASCII.
+    #[tokio::test]
+    async fn an_accepted_offer_names_its_session_whatever_the_flow_id_holds() {
+        for (flow_id, segment) in [("flow-1_a.b", "flow-1_a.b"), ("studio-é 2", "studio-%C3%A9%202")] {
+            let resp = session_created("whip", flow_id, "s1", "v=0\r\n".into());
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                resp.headers()[axum::http::header::LOCATION],
+                format!("/api/v1/flows/{segment}/whip/s1").as_str()
+            );
+            assert_eq!(resp.headers()[axum::http::header::CONTENT_TYPE], "application/sdp");
+            assert_eq!(body(resp).await, "v=0\r\n");
+        }
     }
 
     /// An offer the WHEP output could not answer for its own fault — it does

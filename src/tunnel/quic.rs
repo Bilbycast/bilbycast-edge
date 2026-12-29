@@ -102,7 +102,7 @@ pub fn refused(e: &anyhow::Error) -> bool {
 /// Uses a permissive TLS verifier since relay servers typically use self-signed
 /// certificates. The ALPN protocol is set based on the connection mode.
 pub fn make_client_endpoint(alpn: &[u8]) -> anyhow::Result<Endpoint> {
-    let crypto = rustls::ClientConfig::builder()
+    let crypto = crate::util::tls::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
         .with_no_client_auth();
@@ -167,7 +167,7 @@ pub fn make_server_endpoint(
         }
         _ => {
             // Generate self-signed cert
-            let cert = rcgen::generate_simple_self_signed(vec!["bilbycast-edge".into()])?;
+            let cert = crate::util::tls::self_signed_cert(vec!["bilbycast-edge".into()])?;
             let cert_der = rustls::pki_types::CertificateDer::from(cert.cert);
             let key_der = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
                 .map_err(|e| anyhow::anyhow!("Invalid key DER: {e}"))?;
@@ -175,7 +175,7 @@ pub fn make_server_endpoint(
         }
     };
 
-    let mut server_crypto = rustls::ServerConfig::builder()
+    let mut server_crypto = crate::util::tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
     server_crypto.alpn_protocols = vec![alpn.to_vec()];
@@ -277,7 +277,7 @@ mod close_tests {
     /// `_exit`. The peer hears it then, not at its 25 s idle timeout.
     #[test]
     fn the_close_is_sent_before_close_returns() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         // The peer lives on: a runtime of its own.
         let peer = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let server = peer
@@ -324,7 +324,7 @@ mod close_tests {
     /// A connection is held for as long as its tunnel keeps it.
     #[tokio::test]
     async fn a_connection_is_held_while_it_is_kept() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let server = make_server_endpoint("127.0.0.1:0".parse().unwrap(), ALPN_RELAY, None, None).unwrap();
         let addr = server.local_addr().unwrap();
         tokio::spawn(async move {

@@ -102,9 +102,7 @@ fn build_client(verify_tls: bool, fingerprint: Option<&str>) -> anyhow::Result<r
     if let Some(fp) = fingerprint.filter(|s| !s.trim().is_empty()) {
         // Pin on SHA-256 — accept any cert that matches (RutOS is self-signed,
         // so CA-chain validation is meaningless; the pin is the trust anchor).
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()?
+        let tls = crate::util::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(FingerprintVerifier::new(fp)))
             .with_no_client_auth();
@@ -504,7 +502,7 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::util::tls::crypto_provider().signature_verification_algorithms,
         )
     }
 
@@ -518,12 +516,12 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::util::tls::crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::util::tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

@@ -158,7 +158,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_already_gone_is_released() {
         use axum::http::StatusCode;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::util::tls::install_crypto_provider();
         let app = axum::Router::new()
             .route("/whep/ok", axum::routing::delete(|| async { StatusCode::OK }))
             .route("/whep/gone", axum::routing::delete(|| async { StatusCode::NOT_FOUND }))

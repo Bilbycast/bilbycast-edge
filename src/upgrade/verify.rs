@@ -34,7 +34,7 @@
 //! 5. Verify the signature is valid over the manifest bytes using the
 //!    pubkey embedded in the cert.
 //!
-//! Implementation note: sigstore-rs 0.15 keeps its chain / Rekor
+//! Implementation note: sigstore-rs 0.16 keeps its chain / Rekor
 //! verifiers `pub(crate)`, so the checks above are performed in-tree
 //! against the crate's public primitives (`SigstoreTrustRoot::{fulcio_certs,
 //! rekor_keys}`, `CosignVerificationKey`). `verify_manifest_bundle` is the
@@ -276,7 +276,7 @@ fn identity_matches_allowlist(claims: &CertIdentity, allowed: &[AllowedSigner]) 
 /// * X.509 parsing via `x509-cert`, our own direct dependency — sigstore-rs
 ///   does NOT re-export it, so this is not a redundant dep to "simplify"
 ///   away. It moves in lockstep with sigstore's own requirement (0.3 for
-///   sigstore 0.15); see the lockstep note in Cargo.toml.
+///   sigstore 0.16); see the lockstep note in Cargo.toml.
 /// * sigstore's `CosignVerificationKey` for every signature check, on its
 ///   aws-lc-rs backend (the `rustls-tls` feature).
 ///

@@ -1514,7 +1514,7 @@ pub(super) mod stand_in {
 
     impl StandIn {
         pub(crate) fn start() -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = crate::util::tls::install_crypto_provider();
             let any = "127.0.0.1:0".parse().unwrap();
             let endpoint = quic::make_server_endpoint(any, ALPN_RELAY, None, None).unwrap();
             let addr = endpoint.local_addr().unwrap().to_string();

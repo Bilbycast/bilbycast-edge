@@ -40,11 +40,9 @@ ignore = [
     # (rustsec/advisory-db#3214, opened 2026-09-14, held until jiff 1.0
     # shipped, published 2026-11-17). Not a vulnerability, and there is no
     # patched release: every version is affected. The advisory points at jiff
-    # or time. The edge uses chrono directly, and sigstore requires it
-    # unconditionally (0.15.1, the latest), so moving our own code off it
-    # would not yet take it out of the graph.
-    # TODO: move the edge's date/time code to jiff, then drop this ignore
-    # once sigstore no longer pulls chrono in.
+    # or time. Only the edge's own code uses it: sigstore moved to jiff in
+    # 0.16.
+    # TODO: move the edge's date/time code to jiff, then drop this ignore.
     "RUSTSEC-2026-0543",
 ]
 

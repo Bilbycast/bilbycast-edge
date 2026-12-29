@@ -186,7 +186,7 @@ IPv6 link-local address). The record would lose its conflict probe to
 that responder at every start and go out as `<name>-2.local.`. A rename
 can still happen between records for the same host that name different
 addresses: two edges on one host whose APIs listen on different
-addresses, or edges on two hosts of the same name on one link. The one
+addresses, or edges on two hosts of the same name in one subnet. The one
 that probes second, which depends on the order they start, loses:
 `mdns-sd` renames its host (`<name>-bilbycast-2.local.`) and the edge
 logs a warning naming the new name, once per name. Two edges on one

@@ -86,18 +86,18 @@ axum = { version = "0.8.9", features = ["ws"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
 # Logging
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 # CLI
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 
 # Time
-chrono = "0.4.45"
+chrono = { version = "0.4.46", features = ["serde"] }
 
 # Concurrency
 # PINNED to a release candidate on purpose, and the version number is
@@ -136,23 +136,23 @@ arc-swap = "1.9"
 bytes = "1.12.2"
 
 # Socket config
-socket2 = "0.6.5"
-libc = "0.2.191"
+socket2 = "0.6.7"
+libc = "0.2.192"
 
 # Network interface enumeration (used by util::network_interfaces to populate
 # HealthPayload.network_interfaces — name, IPv4/IPv6, MAC, MTU, loopback).
 # Pure Rust, cross-platform, MIT — no new C deps. Linux-only fields (link
 # speed, operstate) are read directly from /sys/class/net/<iface>/.
-if-addrs = "0.15"
+if-addrs = "0.16"
 
 # Random
-rand = "0.10.4"
+rand = "0.10.5"
 
 # Pure-Rust audio sample rate conversion (used by the per-output PCM
 # transcode stage in `engine::audio_transcode` to bridge mismatched
 # ST 2110-30 / -31 / rtp_audio formats and feed the SMPTE 302M-over-SRT
 # pipeline). No C deps.
-rubato = "5.1.0"
+rubato = "5.2.0"
 
 # ── AAC backend ─────────────────────────────────────────────────────────
 # Default: fdk-aac (C library via FFI). Supports AAC-LC, HE-AAC v1/v2,
@@ -261,14 +261,14 @@ decklink-rs = { path = "../bilbycast-decklink-rs/decklink-rs", optional = true }
 rga-rs = { path = "../bilbycast-rga-rs/rga-rs", optional = true }
 
 # System resource monitoring (CPU, RAM)
-sysinfo = "0.40.4"
+sysinfo = "0.40.5"
 
 # Error handling
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 
 # Auth (JWT / HMAC-SHA256)
 hmac = "0.13.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 base64 = "0.23.1"
 serde_urlencoded = "0.7.1"
 subtle = "2.6"
@@ -285,7 +285,7 @@ aes = "0.9"
 ctr = "0.10"
 
 # UUID for flow IDs
-uuid = { version = "1.29.3", features = ["v4", "v5", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "v5", "serde"] }
 
 # WebSocket client for manager connection
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
@@ -312,15 +312,16 @@ percent-encoding = "2.3.2"
 #                       netlink-proto ^0.14.1, netlink-sys ^0.9, nix ^0.31.3)
 # Bump ours only in lockstep with rtnetlink's requirement, never ahead of it.
 #
-# netlink-packet-route / -core 1.0.0-rc2 (2026-11-15) are HELD: rtnetlink
-# 0.24.0, the latest published, requires netlink-packet-route ^0.34 and
-# netlink-packet-core ^0.9, which no 1.0 prerelease satisfies, so naming the rc
-# here would resolve two netlink-packet-route copies and break the type
-# unification above (E0308). Move only when a PUBLISHED rtnetlink requires 1.0,
-# and re-audit is_intact / del_* / gc_reserved then: upstream rtnetlink main
-# makes request streams fallible ("adapt to fallible netlink-proto request
-# streams"), and netlink-proto 1.0.0-rc1 surfaces connection errors in the
-# handle and changes how packed datagrams are split.
+# netlink-packet-route 1.0.0-rc3 and netlink-packet-core 1.0.0 are HELD:
+# rtnetlink 0.24.0, the latest STABLE release, requires netlink-packet-route
+# ^0.34 and netlink-packet-core ^0.9, so naming 1.0 beside it would resolve two
+# netlink-packet-route copies and break the type unification above (E0308). The
+# prereleases do agree (rtnetlink 1.0.0-rc2, 2026-12-18, requires 1.0) and fix
+# nothing bond_routing needs. Move both together at a stable rtnetlink 1.0, and
+# re-audit is_intact / del_* / gc_reserved then: request streams become
+# fallible, `RouteMessageBuilder::new()` no longer names the main table, the
+# static protocol and the unicast type (the kernel refuses the IPv4 route
+# without them), and the address add, the route replace and `IpVersion` change.
 #
 # Moving rtnetlink 0.21 -> 0.23 drags THREE more 0.x majors that we never name
 # in this manifest: netlink-packet-core 0.8.2 -> 0.9.0, netlink-proto
@@ -340,8 +341,9 @@ percent-encoding = "2.3.2"
 # a new RouteAttribute::NewDestinationAddress, vxlan / erspan options,
 # TTL_PROPAGATE values, CAN, tc) touch nothing we name. RouteMessage,
 # RouteHeader, RuleMessage, RuleHeader and RuleAction are unchanged, and so are
-# the only attribute variants we name, RouteAttribute::Table(u32) and
-# RuleAttribute::Priority(u32); both enums are #[non_exhaustive] and matched
+# the only attribute variants we name, RouteAttribute::Table(u32),
+# RuleAttribute::Priority(u32), RuleAttribute::Table(u32) and
+# RuleAttribute::Source(IpAddr); both enums are #[non_exhaustive] and matched
 # with a wildcard. The zerocopy rewrite is nonetheless the one thing to watch: it
 # rewrote the parse path that feeds `route_table()` and `rule_priority()`, and a
 # regression there would be SILENT (a healthy leg reported dead by `is_intact`,
@@ -431,11 +433,11 @@ bonding-protocol = { path = "../bilbycast-bonding/bonding-protocol" }
 # QUIC transport for IP tunneling (relay and direct modes)
 quinn = "0.11.12"
 # rustls and rustls-pemfile are always needed (tunnel subsystem uses QUIC/TLS)
-rustls = { version = "0.23.46", features = ["ring"] }
+rustls = { version = "0.23.49", features = ["ring"] }
 # AEAD encryption for end-to-end tunnel encryption (ChaCha20-Poly1305)
 ring = "0.17.14"
 rustls-pemfile = "2.2.0"
-rcgen = "0.14.10"
+rcgen = "0.14.12"
 
 # EBU R128 loudness + true-peak measurement for the Audio Full
 # content-analysis tier. Pure-Rust (Sebastian Dröge's port of libebur128);
@@ -469,21 +471,21 @@ tar = "0.4"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 semver = { version = "1.0", features = ["serde"] }
 fs2 = "0.4"
-# sigstore 0.15 selects its crypto backend by TLS feature and refuses to
+# sigstore 0.16 selects its crypto backend by TLS feature and refuses to
 # compile with neither: `rustls-tls` = aws-lc-rs (already linked via rustls and
 # tough), the backend 0.14 hard-wired. Never `native-tls`: it moves signature
 # verification to OpenSSL and links system libssl — and because Cargo features
-# unify, any crate in the graph that turns it on (a plain `sigstore = "0.15"`
+# unify, any crate in the graph that turns it on (a plain `sigstore = "0.16"`
 # does, through sigstore's defaults) silently moves this verifier to OpenSSL
 # too. `cached-client` is off: it only caches the cosign OCI registry client,
 # which we never compile.
-sigstore = { version = "0.15.1", default-features = false, features = ["sigstore-trust-root", "rustls-tls"] }
-# Lockstep with sigstore: 0.15 requires x509-cert ^0.3. A different minor here
+sigstore = { version = "0.16.0", default-features = false, features = ["sigstore-trust-root", "rustls-tls"] }
+# Lockstep with sigstore: 0.16 requires x509-cert ^0.3. A different minor here
 # would resolve a second X.509 parser into the upgrade-signature verification
 # path, and it would compile silently, because we hand sigstore raw
 # SPKI/signature bytes, never a shared type. Move the two together, never this
 # one ahead of sigstore.
-x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
+x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
 
 [features]
 # `display` is in the default feature set: every Linux release variant
@@ -973,7 +975,7 @@ default-features = false
 features = ["openssl"]
 
 [dependencies.reqwest]
-version = "0.13.5"
+version = "0.13.6"
 default-features = false
 # Used by:
 #  - WebRTC WHIP client signaling (feature-gated imports inside engine::webrtc)
@@ -1047,14 +1049,24 @@ features = ["rustls", "stream", "http2"]
 #     serialises a '^' in a URL path as %5E, so an `rtsp_url` containing one
 #     now goes out percent-encoded in DESCRIBE / SETUP.
 #
+# 0.4.23 (2026-12-30): dependencies, features and MSRV unchanged; two H.265
+# fixes that reach what we publish.
+#   * A prefix SEI no longer ends an access unit. A camera that sends each one
+#     in its own marked packet (TP-Link Tapo C560WS) had it published as a
+#     frame of its own: parameter sets and an SEI with no picture, on a
+#     repeated PTS and with random_access_indicator set.
+#   * An SPS whose sub-layer profile and level flags differ is parsed in step.
+#     It was read 8 bits out per such sub-layer, and in band that is a
+#     depacketize error, i.e. a session teardown.
+#
 # NOT verified on a real camera. RTSP ingest wants a live run before a release.
-version = "0.4.22"
+version = "0.4.23"
 
 # Pure-Rust mDNS-SD service registration for NMOS IS-04 discovery
 # (`_nmos-node._tcp`). Best-effort: registration is gated at runtime so
 # environments without multicast on the chosen interface degrade cleanly.
 [dependencies.mdns-sd]
-version = "0.22.0"
+version = "0.23.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -1103,12 +1115,14 @@ alsa = { version = "0.12", optional = true }
 # get_property in util::cellular swallows its error into a default, so a
 # conversion regression blanks telemetry without an error; 6.1.0 already
 # shipped an API break in a minor, so check modem telemetry against `mmcli`
-# after any zbus move. Checked on 6.5.0 (2026-11-23) against a live
+# after any zbus move. Checked on 6.11.0 (2026-12-30) against a live
 # ModemManager with a Quectel RG520N-EB: registration state, access tech,
 # operator, PLMN, SIM slot, band and the LTE `a{sv}` signal dict (RSRP / RSRQ /
 # SINR / RSSI) all read, and the signal figures matched `mmcli --signal-get`.
 # The reconnect path (system bus or ModemManager restarted) was not exercised.
-zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "tracing"] }
+# 6.9 is a floor: RUSTSEC-2026-0724, one message with an unknown header field
+# ends the connection, on a bus that forwards such a field.
+zbus = { version = "6.11", default-features = false, features = ["tokio", "proxy", "tracing"] }
 
 # ---------------------------------------------------------------------------
 # BILBYCAST PATCH: vendored `is` 0.12.1, patched in two places so an ICE

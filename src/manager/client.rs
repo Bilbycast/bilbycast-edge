@@ -121,7 +121,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::util::tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -378,7 +378,7 @@ async fn connect_to_manager(url: String, config: ManagerConfig) -> Result<Manage
              attacks. Do NOT use this in production."
         );
         // Build a rustls ClientConfig that accepts any certificate
-        let tls_config = rustls::ClientConfig::builder()
+        let tls_config = crate::util::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(InsecureCertVerifier))
             .with_no_client_auth();
@@ -389,8 +389,7 @@ async fn connect_to_manager(url: String, config: ManagerConfig) -> Result<Manage
         let root_store = rustls::RootCertStore::from_iter(
             webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
         );
-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store))
-            .build()
+        let inner = crate::util::tls::webpki_verifier(root_store)
             .map_err(|e| {
                 LinkError::new(LinkLoss::Settings, format!("Failed to build certificate verifier: {e}"))
             })?;
@@ -398,7 +397,7 @@ async fn connect_to_manager(url: String, config: ManagerConfig) -> Result<Manage
             expected_fingerprint: fingerprint.clone(),
             inner,
         };
-        let tls_config = rustls::ClientConfig::builder()
+        let tls_config = crate::util::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -16118,7 +16117,7 @@ mod create_tunnel_psk_tests {
     impl Node {
         /// A node holding and running `tunnel`.
         async fn running(tunnel: TunnelConfig) -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = crate::util::tls::install_crypto_provider();
             let (event_sender, rx) = crate::manager::events::event_channel();
             Box::leak(Box::new(rx));
             let fm = Arc::new(FlowManager::new(

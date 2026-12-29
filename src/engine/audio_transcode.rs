@@ -2200,8 +2200,8 @@ fn sinc_params_for(quality: SrcQuality) -> SincInterpolationParameters {
     match quality {
         // rubato 4 made `f_cutoff` an `Option<f32>` where `None` asks the
         // crate to derive a cutoff from `sinc_len`. Keep the explicit values
-        // so the filter response — and therefore the audio — is bit-for-bit
-        // what it was on rubato 2.
+        // so the filter response is what it was on rubato 2; the samples differ
+        // from it only in f32 rounding, as later releases sum in another order.
         SrcQuality::High => SincInterpolationParameters {
             sinc_len: 256,
             f_cutoff: Some(0.95),
