@@ -1100,7 +1100,7 @@ impl TimestampFrameRate {
     /// Frames over span of the windows held.
     fn reported(&self) -> Option<f64> {
         let (ticks, frames) = self.windows.iter().fold((0, 0), |(t, f), &(wt, wf)| (t + wt, f + wf));
-        (ticks > 0).then(|| frames as f64 * 90_000.0 / ticks as f64)
+        (ticks > 0).then_some(frames as f64 * 90_000.0 / ticks as f64)
     }
 }
 
