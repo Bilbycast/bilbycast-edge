@@ -583,6 +583,13 @@ mod rtmps_tests {
         e.chain().find_map(|c| c.downcast_ref::<RtmpConnectError>()).map(|e| e.kind)
     }
 
+    /// Why `url` was refused. A plain RTMP handshake with a server that
+    /// answers none would wait for ever.
+    async fn refusal(url: &str) -> anyhow::Error {
+        let connect = RtmpClient::connect(url, "sesame");
+        tokio::time::timeout(3 * TLS_HANDSHAKE_TIMEOUT, connect).await.expect("no TLS deadline").err().unwrap()
+    }
+
     #[tokio::test]
     async fn an_rtmps_publish_is_encrypted_end_to_end() {
         let (port, cert, wire, mut media) = rtmps_server().await;
@@ -603,6 +610,18 @@ mod rtmps_tests {
         for clear in [&b"sesame"[..], b"live", b"rtmps://", b"publish", &tag[5..37]] {
             assert!(!holds(&wire, clear), "{:?} crossed the wire in clear", String::from_utf8_lossy(clear));
         }
+    }
+
+    #[tokio::test]
+    async fn a_flush_sends_what_the_stream_holds_back() {
+        // Held back every time, as TLS does where the socket is full.
+        let (near, mut far) = tokio::io::duplex(4096);
+        let stream = Box::new(tokio::io::BufWriter::new(near));
+        let mut client = RtmpClient { writer: ChunkWriter::new(), reader: ChunkReader::new(), stream, stream_id: 1 };
+        client.send_audio(&[0xAF; 8], 20).await.unwrap();
+        client.flush().await.unwrap();
+        let sent = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, far.read(&mut [0; 64])).await;
+        assert_eq!(sent.expect("the tag was not sent").unwrap(), 20, "a 12-byte chunk header and the tag");
     }
 
     #[tokio::test]
@@ -629,7 +648,7 @@ mod rtmps_tests {
             let _ = tcp.read_to_end(&mut Vec::new()).await;
         })
         .await;
-        let e = RtmpClient::connect(&format!("rtmps://localhost:{port}/live"), "sesame").await.err().unwrap();
+        let e = refusal(&format!("rtmps://localhost:{port}/live")).await;
         assert_eq!(kind(&e), Some(RtmpFailureKind::TlsFailed), "{e:#}");
         assert_eq!(wire.lock().unwrap()[0], 0x16);
         assert!(!holds(&wire, b"sesame"));
@@ -643,7 +662,7 @@ mod rtmps_tests {
         })
         .await;
         let begun = tokio::time::Instant::now();
-        let e = RtmpClient::connect(&format!("rtmps://127.0.0.1:{port}/live"), "sesame").await.err().unwrap();
+        let e = refusal(&format!("rtmps://127.0.0.1:{port}/live")).await;
         assert_eq!(kind(&e), Some(RtmpFailureKind::TlsFailed), "{e:#}");
         assert!(format!("{e:#}").contains("no answer in 10 s"), "{e:#}");
         assert!(begun.elapsed() < 2 * TLS_HANDSHAKE_TIMEOUT);
