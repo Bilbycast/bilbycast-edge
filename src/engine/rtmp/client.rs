@@ -306,6 +306,11 @@ impl RtmpClient {
         self.flush().await
     }
 
+    /// Whether the server has ended the publish, as the next send will say.
+    pub fn is_over(&self) -> bool {
+        !self.ended.is_empty()
+    }
+
     /// Send one message, unless the server has ended the publish or ends it
     /// meanwhile. It is said here and not before, so an output with nothing to
     /// send does not connect again each time a server hangs up on it for that.

@@ -5519,7 +5519,8 @@ pub struct RtmpOutputConfig {
     /// Reconnect delay in seconds after connection failure (default: 5).
     #[serde(default = "default_reconnect_delay")]
     pub reconnect_delay_secs: u64,
-    /// Maximum reconnection attempts. None = unlimited.
+    /// Maximum reconnection attempts in a row. None = unlimited. One whose
+    /// publish has not run for 10 s has failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_reconnect_attempts: Option<u32>,
     /// MPEG-TS program_number to extract elementary streams from when the

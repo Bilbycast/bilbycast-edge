@@ -160,6 +160,11 @@ struct VideoActive {
     stats: Arc<VideoEncodeStats>,
 }
 
+/// How long a publish runs before it has ended the run of failures ahead of
+/// it: the backoff, `max_reconnect_attempts` and the alarm then start over. A
+/// server may start a publish and refuse it a moment later.
+const PUBLISH_LASTS: Duration = Duration::from_secs(10);
+
 /// How long a stopped output's publish loop has to end by itself.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
@@ -204,25 +209,19 @@ pub fn spawn_rtmp_output(
             redact_dest_url(&config.dest_url),
         );
 
+        // Attempts since a publish last ran for `PUBLISH_LASTS`.
         let mut attempt = 0u32;
-        // Dedup key for the operator-facing failure alarm: `Some(error_code)`
-        // while we are in a down-episode, `None` when connected/healthy. A new
-        // failure event is emitted only when the classified `error_code`
-        // changes — so an unreachable receiver (or a bad stream key) raises one
+        // Dedup key for the operator-facing failure alarm: `Some` while we are
+        // in a down-episode, `None` when connected/healthy. It holds the
+        // `error_code`, and whether the alarm was for a publish that had
+        // started. A new failure event is emitted only when the classified
+        // `error_code` changes, or for a publish lost under an alarm that the
+        // server could not be reached — so an unreachable receiver (or a bad stream key) raises one
         // alarm, not one per reconnect-backoff tick. Cleared (with a "connected"
-        // recovery event) on the next successful connect. See
+        // recovery event) once a publish has run for `PUBLISH_LASTS`. See
         // `classify_rtmp_failure` for the taxonomy.
-        let mut signalled_code: Option<&'static str> = None;
-        // What has been said about the audio track the demuxer is on: kept
-        // across reconnects, so a dropped connection does not repeat it.
-        let mut audio_watch = AudioTrackWatch::new(
-            config.audio_encode.as_ref().and_then(|a| a.source_audio_pid),
-            aac_output_can_publish,
-        );
-        // How long a PCE-signalled source has been held back for want of a
-        // frame carrying its layout — also kept across reconnects, so the
-        // Warning is said once per wait, not once per connection.
-        let mut layout_wait = LayoutWait::default();
+        let mut signalled: Option<(&'static str, bool)> = None;
+        let mut source_audio = SourceAudio::new(&config);
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -271,23 +270,6 @@ pub fn spawn_rtmp_output(
                         config.id,
                         redact_dest_url(&config.dest_url),
                     );
-                    // If we had been alarming, clear it with a recovery event
-                    // so the operator's alarm resolves.
-                    if signalled_code.take().is_some() {
-                        event_sender.send(rtmp_output_event(
-                            EventSeverity::Info,
-                            "rtmp_output_connected",
-                            format!(
-                                "RTMP output '{}' connected to {}",
-                                config.id,
-                                redact_dest_url(&config.dest_url),
-                            ),
-                            &config,
-                            &flow_id,
-                            serde_json::json!({}),
-                        ));
-                    }
-                    attempt = 0; // reset on successful connect
                     c
                 }
                 Err(e) => {
@@ -301,7 +283,7 @@ pub fn spawn_rtmp_output(
                     // manager event at all; the output just sat in the derived
                     // "waiting" state, indistinguishable from "no input yet".
                     let (severity, code, reason, server_code) = classify_rtmp_failure(&e);
-                    if signalled_code != Some(code) {
+                    if signalled.is_none_or(|(said, _)| said != code) {
                         let mut details = serde_json::json!({ "detail": format!("{:#}", e) });
                         if let Some(sc) = server_code {
                             details["server_code"] = serde_json::Value::String(sc);
@@ -314,7 +296,7 @@ pub fn spawn_rtmp_output(
                             &flow_id,
                             details,
                         ));
-                        signalled_code = Some(code);
+                        signalled = Some((code, false));
                     }
                     // Bug #10 fix: exponential backoff (1, 2, 4, 8, 16 s,
                     // capped at max(reconnect_delay_secs, 30 s)). The old
@@ -330,13 +312,35 @@ pub fn spawn_rtmp_output(
                 }
             };
 
+            // Reset on connect, these had an output connect about once a
+            // second for good to a server that refuses the publish after it.
+            let lasted = |server_there: bool| {
+                attempt = 0;
+                // If we had been alarming, clear it with a recovery event
+                // so the operator's alarm resolves.
+                if server_there && signalled.take().is_some() {
+                    event_sender.send(rtmp_output_event(
+                        EventSeverity::Info,
+                        "rtmp_output_connected",
+                        format!(
+                            "RTMP output '{}' connected to {}",
+                            config.id,
+                            redact_dest_url(&config.dest_url),
+                        ),
+                        &config,
+                        &flow_id,
+                        serde_json::json!({}),
+                    ));
+                }
+            };
+
             // Run the publish loop. It ends by itself when cancelled, unless
             // it is held in a send to a server that has stopped reading.
             let published = tokio::select! {
                 published = publish_loop(
                     &config, &mut client, &mut rx, &output_stats, &cancel,
-                    compressed_audio_input, &flow_id, &event_sender, &mut audio_watch,
-                    &mut layout_wait,
+                    compressed_audio_input, &flow_id, &event_sender, &mut source_audio,
+                    lasted,
                 ) => published,
                 _ = async {
                     cancel.cancelled().await;
@@ -357,16 +361,16 @@ pub fn spawn_rtmp_output(
                 Err(e) => {
                     drop(client);
                     tracing::warn!("RTMP output '{}': publish error: {:#}", config.id, e);
-                    // A mid-stream disconnect after a healthy connection. Shares
-                    // the `rtmp_connect_failed` dedup bucket with the transport
+                    // A disconnect after the publish started. Shares the
+                    // `rtmp_connect_failed` dedup bucket with the transport
                     // reconnect failures that follow, so the operator sees one
                     // "connection lost" alarm, not a "lost" + "can't reconnect"
-                    // pair. The recovery event fires when it reconnects.
-                    let code = "rtmp_connect_failed";
-                    if signalled_code != Some(code) {
+                    // pair. The recovery event fires once a publish lasts.
+                    let lost = Some(("rtmp_connect_failed", true));
+                    if signalled != lost {
                         event_sender.send(rtmp_output_event(
                             EventSeverity::Warning,
-                            code,
+                            "rtmp_connect_failed",
                             format!(
                                 "RTMP output '{}' lost its connection to {}",
                                 config.id, redact_dest_url(&config.dest_url),
@@ -375,7 +379,7 @@ pub fn spawn_rtmp_output(
                             &flow_id,
                             serde_json::json!({ "detail": format!("{:#}", e) }),
                         ));
-                        signalled_code = Some(code);
+                        signalled = lost;
                     }
                     let backoff = rtmp_reconnect_backoff(
                         attempt,
@@ -388,7 +392,27 @@ pub fn spawn_rtmp_output(
     })
 }
 
-/// Main publish loop: demux TS → build FLV tags → send via RTMP.
+/// What has been said about the source's audio: kept across reconnects, so a
+/// dropped connection does not repeat it.
+struct SourceAudio {
+    /// The audio track the demuxer is on.
+    track: AudioTrackWatch,
+    /// How long a PCE-signalled source has been held back for want of a frame
+    /// carrying its layout: its Warning is said once per wait.
+    layout: LayoutWait,
+}
+
+impl SourceAudio {
+    fn new(config: &RtmpOutputConfig) -> Self {
+        let pinned = config.audio_encode.as_ref().and_then(|a| a.source_audio_pid);
+        Self { track: AudioTrackWatch::new(pinned, aac_output_can_publish), layout: LayoutWait::default() }
+    }
+}
+
+/// Main publish loop: demux TS → build FLV tags → send via RTMP. Calls `lasted`
+/// once it has run for [`PUBLISH_LASTS`], with whether the server is still
+/// there: one may hang up on an output for having nothing to send, which says
+/// so only once it has.
 /// Returns Ok(()) when cancelled, Err on connection/send failure.
 async fn publish_loop(
     config: &RtmpOutputConfig,
@@ -399,13 +423,16 @@ async fn publish_loop(
     compressed_audio_input: bool,
     flow_id: &str,
     event_sender: &EventSender,
-    audio_watch: &mut AudioTrackWatch,
-    layout_wait: &mut LayoutWait,
+    SourceAudio { track, layout }: &mut SourceAudio,
+    lasted: impl FnOnce(bool),
 ) -> anyhow::Result<()> {
+    let mut lasted = Some(lasted);
+    let lasting = tokio::time::sleep(PUBLISH_LASTS);
+    tokio::pin!(lasting);
     // The audio track `audio_encode.source_audio_pid` names, when it is one
     // this output can publish; the first it publishes as configured
     // otherwise, then the first it could publish, or the first audio track
-    // when there is none (`audio_watch` says so).
+    // when there is none (`track` says so).
     let mut demuxer = aac_output_demuxer(config.program_number, config.audio_encode.as_ref());
     let mut passthrough = PassthroughVideo::default();
     // What the last AAC sequence header announced on this connection:
@@ -492,6 +519,12 @@ async fn publish_loop(
                 client.answer(ping).await?;
                 continue;
             }
+            _ = &mut lasting, if lasted.is_some() => {
+                if let Some(lasted) = lasted.take() {
+                    lasted(!client.is_over());
+                }
+                continue;
+            }
             result = rx.recv() => {
                 match result {
                     Ok(pkt) => pkt,
@@ -527,7 +560,7 @@ async fn publish_loop(
 
         // Demux TS into elementary stream frames
         let frames = demuxer.demux(ts_data);
-        poll_audio_track(audio_watch, &demuxer, config, flow_id, event_sender);
+        poll_audio_track(track, &demuxer, config, flow_id, event_sender);
 
         for frame in frames {
             match frame {
@@ -644,7 +677,7 @@ async fn publish_loop(
                     // passed through or re-encoded alike: neither a header
                     // nor a decoder can be built without it.
                     if !matches!(encoder_state, EncoderState::Failed)
-                        && hold_for_layout(&demuxer, layout_wait, config, flow_id, event_sender)
+                        && hold_for_layout(&demuxer, layout, config, flow_id, event_sender)
                     {
                         continue;
                     }
@@ -5648,13 +5681,9 @@ pub(super) mod flv_wire_tests {
         drop(tx);
         // Returns once the channel is drained and closed. The input can
         // carry TS audio (it only matters with `audio_encode`).
-        let mut audio_watch = AudioTrackWatch::new(
-            config.audio_encode.as_ref().and_then(|a| a.source_audio_pid),
-            aac_output_can_publish,
-        );
         publish_loop(
             &config, &mut client, &mut rx, &stats, &CancellationToken::new(), true, "f", &events,
-            &mut audio_watch, &mut LayoutWait::default(),
+            &mut SourceAudio::new(&config), |_| {},
         )
         .await
         .expect("publish_loop");
@@ -7294,9 +7323,15 @@ mod silent_server_tests {
 
     /// An output publishing to `server`.
     fn output_to(server: &TcpListener) -> Output {
+        output_giving_up_after(None, server)
+    }
+
+    /// An output publishing to `server`, of this `max_reconnect_attempts`.
+    fn output_giving_up_after(max: Option<u32>, server: &TcpListener) -> Output {
         let port = server.local_addr().unwrap().port();
         let config: RtmpOutputConfig = serde_json::from_value(serde_json::json!({
             "id": "o", "name": "o", "dest_url": format!("rtmp://127.0.0.1:{port}/live"), "stream_key": "k",
+            "max_reconnect_attempts": max,
         }))
         .unwrap();
         let (tx, _) = broadcast::channel(1 << 16);
@@ -7318,41 +7353,200 @@ mod silent_server_tests {
     async fn answer(level: &str, code: &str) -> Vec<u8> {
         let mut said = vec![0; 1 + 1536 + 1536];
         said[0] = 3;
-        let status = Amf0Value::Object(vec![
-            ("level".into(), Amf0Value::String(level.into())),
-            ("code".into(), Amf0Value::String(code.into())),
-        ]);
         for reply in [
             vec![Amf0Value::String("_result".into()), Amf0Value::Number(1.0)],
             vec![Amf0Value::String("_result".into()), Amf0Value::Number(4.0), Amf0Value::Null, Amf0Value::Number(1.0)],
-            vec![Amf0Value::String("onStatus".into()), Amf0Value::Number(0.0), Amf0Value::Null, status],
         ] {
-            let reply = encode_values(&reply);
-            ChunkWriter::new().write_message(&mut said, 3, msg_type::COMMAND_AMF0, 0, 0, &reply).await.unwrap();
+            said.extend(command(&reply).await);
         }
+        said.extend(status(level, code).await);
         said
     }
 
-    /// 40 key pictures of 1 MB: more than a connection holds unread.
-    fn send_40_mb(tx: &broadcast::Sender<RtpPacket>) {
-        let mut idr = vec![0x5A; 1 << 20];
+    /// An `onStatus` from the server.
+    async fn status(level: &str, code: &str) -> Vec<u8> {
+        let info = Amf0Value::Object(vec![
+            ("level".into(), Amf0Value::String(level.into())),
+            ("code".into(), Amf0Value::String(code.into())),
+        ]);
+        command(&[Amf0Value::String("onStatus".into()), Amf0Value::Number(0.0), Amf0Value::Null, info]).await
+    }
+
+    async fn command(values: &[Amf0Value]) -> Vec<u8> {
+        let mut said = Vec::new();
+        let values = encode_values(values);
+        ChunkWriter::new().write_message(&mut said, 3, msg_type::COMMAND_AMF0, 0, 0, &values).await.unwrap();
+        said
+    }
+
+    /// Key pictures of `bytes` each, 25 a second.
+    fn pictures(bytes: usize) -> impl Iterator<Item = RtpPacket> {
+        let mut idr = vec![0x5A; bytes];
         idr[..3].copy_from_slice(&[0x65, 0x88, 0x84]);
         let picture = annex_b(&[&[0x67, 0x42, 0xC0, 0x1E, 0xDA], &[0x68, 0xCE, 0x3C, 0x80], &idr]);
         let mut mux = TsMuxer::new();
-        for k in 0..40u64 {
-            let data = Bytes::from(mux.mux_video(&picture, k * 3_600, k * 3_600, true).concat());
-            let packet = RtpPacket {
-                data,
-                sequence_number: k as u16,
-                rtp_timestamp: 0,
-                recv_time_us: 0,
-                is_raw_ts: true,
-                upstream_seq: None,
-                upstream_leg_id: None,
-                sender_timestamp_us: None,
-            };
-            tx.send(packet).unwrap();
+        (0u64..).map(move |k| RtpPacket {
+            data: Bytes::from(mux.mux_video(&picture, k * 3_600, k * 3_600, true).concat()),
+            sequence_number: k as u16,
+            rtp_timestamp: 0,
+            recv_time_us: 0,
+            is_raw_ts: true,
+            upstream_seq: None,
+            upstream_leg_id: None,
+            sender_timestamp_us: None,
+        })
+    }
+
+    /// 40 pictures of 1 MB: more than a connection holds unread.
+    fn send_40_mb(tx: &broadcast::Sender<RtpPacket>) {
+        for picture in pictures(1 << 20).take(40) {
+            tx.send(picture).unwrap();
         }
+    }
+
+    /// A source running until it is aborted.
+    fn run_source(tx: &broadcast::Sender<RtpPacket>) -> JoinHandle<()> {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            for picture in pictures(1_000) {
+                let _ = tx.send(picture);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+    }
+
+    /// The output's next connection, and when it came. Its publish has started:
+    /// the clock moves on only once the output has nothing left to do.
+    async fn publish_to(server: &TcpListener) -> (TcpStream, tokio::time::Instant) {
+        let next = tokio::time::timeout(Duration::from_secs(120), server.accept()).await;
+        let (mut peer, _) = next.expect("the output does not connect").unwrap();
+        let came = tokio::time::Instant::now();
+        peer.write_all(&whole_answer().await).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (peer, came)
+    }
+
+    /// The next event's `error_code`, and its message and `detail`.
+    async fn raised(output: &mut Output) -> (String, String) {
+        let next = tokio::time::timeout(Duration::from_secs(120), output.events.recv()).await;
+        let event = next.expect("no event").unwrap();
+        let details = event.details.unwrap();
+        let text = |name: &str| details[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), format!("{}: {}", event.message, text("detail")))
+    }
+
+    /// SRS does this before 5.0.212, and 6.0 before 6.0.123: it asks whether the
+    /// key may publish once it has said that the publish has started. Up to 0.119.0 the output then
+    /// connected again each second for good, with a recovery and an alarm each
+    /// time, whatever its `max_reconnect_attempts`.
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_refused_once_it_has_started_is_a_failed_attempt() {
+        for refusal in [Some("NetStream.Publish.Denied"), None] {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut output = output_giving_up_after(Some(3), &server);
+            let source = run_source(&output.tx);
+            let (mut came, mut held) = (Vec::new(), Vec::new());
+            for _ in 0..4 {
+                let (mut peer, at) = publish_to(&server).await;
+                came.push(at);
+                // Refused in words on a connection left open, or hung up on.
+                if let Some(code) = refusal {
+                    peer.write_all(&status("error", code).await).await.unwrap();
+                    held.push(peer);
+                }
+            }
+            let waits: Vec<_> = came.windows(2).map(|two| (two[1] - two[0]).as_secs()).collect();
+            assert_eq!(waits, [1, 2, 4]);
+            let (code, said) = raised(&mut output).await;
+            assert_eq!(code, "rtmp_connect_failed");
+            assert!(said.contains("lost its connection"), "no publish started: {said}");
+            assert!(said.ends_with(refusal.unwrap_or_default()), "{said}");
+            assert_eq!(raised(&mut output).await.0, "rtmp_output_gave_up");
+            output.task.await.unwrap();
+            assert!(output.events.try_recv().is_err());
+            source.abort();
+        }
+    }
+
+    /// The attempts and the alarm start over, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_that_lasts_ends_a_run_of_failures() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_giving_up_after(Some(1), &server);
+        run_source(&output.tx);
+        drop(publish_to(&server).await);
+        for _ in 0..3 {
+            assert_eq!(raised(&mut output).await.0, "rtmp_connect_failed");
+            let (lasting, began) = publish_to(&server).await;
+            assert_eq!(raised(&mut output).await.0, "rtmp_output_connected");
+            assert_eq!(began.elapsed().as_secs(), PUBLISH_LASTS.as_secs());
+            drop(lasting);
+            // The first attempt of the next run fails too, and is not said.
+            drop(publish_to(&server).await);
+        }
+    }
+
+    /// A server that hangs up on an output with nothing to send has not
+    /// recovered, and may have done it for that: it is no failed attempt.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_publish_the_server_ended_neither_recovers_nor_counts() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_giving_up_after(Some(1), &server);
+        let source = run_source(&output.tx);
+        drop(publish_to(&server).await);
+        assert_eq!(raised(&mut output).await.0, "rtmp_connect_failed");
+        source.abort();
+        let (peer, _) = publish_to(&server).await;
+        // What the source left queued goes out first.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(peer);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(output.events.try_recv().is_err(), "a recovery from a server that is gone");
+        let resumed = tokio::time::Instant::now();
+        run_source(&output.tx);
+        let (_peer, at) = publish_to(&server).await;
+        assert_eq!((at - resumed).as_secs(), 1);
+        assert_eq!(raised(&mut output).await.0, "rtmp_output_connected");
+    }
+
+    /// Nor is a server out of reach said again once a refusal has been.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_said_under_an_alarm_for_a_server_out_of_reach() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_to(&server);
+        run_source(&output.tx);
+        for first in [true, false] {
+            drop(server.accept().await.unwrap());
+            let (mut peer, _) = publish_to(&server).await;
+            peer.write_all(&status("error", "NetStream.Publish.Denied").await).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if first {
+                let (code, said) = raised(&mut output).await;
+                assert_eq!(code, "rtmp_connect_failed");
+                assert!(said.contains("could not reach"), "{said}");
+                let (code, said) = raised(&mut output).await;
+                assert_eq!(code, "rtmp_connect_failed");
+                assert!(said.ends_with("NetStream.Publish.Denied"), "{said}");
+            }
+            assert!(output.events.try_recv().is_err());
+        }
+    }
+
+    /// A server that takes the publish and then reads none of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_the_server_never_reads_is_a_failed_attempt() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_giving_up_after(Some(1), &server);
+        // Each more than a connection ever holds: room made a moment after it
+        // first fills lets no send through while the clock runs ahead.
+        for picture in pictures(16 << 20).take(5) {
+            output.tx.send(picture).unwrap();
+        }
+        let _unread = [publish_to(&server).await, publish_to(&server).await];
+        let (code, said) = raised(&mut output).await;
+        assert_eq!(code, "rtmp_connect_failed");
+        assert!(said.ends_with("no answer in 30 s"), "{said}");
+        assert_eq!(raised(&mut output).await.0, "rtmp_output_gave_up");
     }
 
     /// On tokio's clock, which jumps to the next deadline once both sides wait.
