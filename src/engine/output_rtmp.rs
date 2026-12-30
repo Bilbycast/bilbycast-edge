@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
 use tokio::sync::broadcast;
@@ -159,6 +160,9 @@ struct VideoActive {
     stats: Arc<VideoEncodeStats>,
 }
 
+/// How long a stopped output's publish loop has to end by itself.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
 /// Spawn an async task that consumes RTP packets from the broadcast channel,
 /// demuxes H.264/AAC from the MPEG-TS payload, and publishes to an RTMP server.
 ///
@@ -252,8 +256,15 @@ pub fn spawn_rtmp_output(
                 );
             }
 
-            // Connect to RTMP server
-            let mut client = match RtmpClient::connect(&config.dest_url, &config.stream_key).await {
+            // Connect to RTMP server. A stop drops the attempt, which closes
+            // its connection: a session it went on to set up would publish
+            // for an output that is gone.
+            let connected = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                connected = RtmpClient::connect(&config.dest_url, &config.stream_key) => connected,
+            };
+            let mut client = match connected {
                 Ok(c) => {
                     tracing::info!(
                         "RTMP output '{}': connected to {}",
@@ -319,22 +330,32 @@ pub fn spawn_rtmp_output(
                 }
             };
 
-            // Run the publish loop
-            let err = publish_loop(
-                &config, &mut client, &mut rx, &output_stats, &cancel,
-                compressed_audio_input, &flow_id, &event_sender, &mut audio_watch,
-                &mut layout_wait,
-            ).await;
+            // Run the publish loop. It ends by itself when cancelled, unless
+            // it is held in a send to a server that has stopped reading.
+            let published = tokio::select! {
+                published = publish_loop(
+                    &config, &mut client, &mut rx, &output_stats, &cancel,
+                    compressed_audio_input, &flow_id, &event_sender, &mut audio_watch,
+                    &mut layout_wait,
+                ) => published,
+                _ = async {
+                    cancel.cancelled().await;
+                    tokio::time::sleep(STOP_GRACE).await;
+                } => {
+                    tracing::info!("RTMP output '{}' cancelled, in the middle of a send", config.id);
+                    break;
+                }
+            };
 
-            let _ = client.close().await;
-
-            match err {
+            match published {
                 Ok(()) => {
                     // Cancelled
+                    client.close().await;
                     tracing::info!("RTMP output '{}' cancelled", config.id);
                     break;
                 }
                 Err(e) => {
+                    drop(client);
                     tracing::warn!("RTMP output '{}': publish error: {:#}", config.id, e);
                     // A mid-stream disconnect after a healthy connection. Shares
                     // the `rtmp_connect_failed` dedup bucket with the transport
@@ -5633,7 +5654,7 @@ pub(super) mod flv_wire_tests {
         )
         .await
         .expect("publish_loop");
-        client.close().await.unwrap();
+        client.close().await;
         let tags = tags_read(media_rx).await;
         cancel.cancel();
         let raised = std::iter::from_fn(|| events_rx.try_recv().ok()).collect();
@@ -7080,7 +7101,7 @@ pub(super) mod flv_wire_tests {
             }
             emit_silence_if_needed(&cfg, &mut client, &mut st, &mut sent, &stats, &mut tl).await.unwrap();
         }
-        client.close().await.unwrap();
+        client.close().await;
         let tags = tags_read(media_rx).await;
         cancel.cancel();
         let n = assert_raw_aac(&tags, (2, 3, 2), 1_024);
@@ -7244,6 +7265,132 @@ pub(super) mod flv_wire_tests {
         let bodies: Vec<&[u8]> = audio[1..].iter().map(|t| &t.data[2..]).collect();
         assert!(bodies.len() >= 19, "{} AAC frames", bodies.len());
         assert!(bodies.iter().zip(&frames).all(|(b, f)| *b == &f[7..]), "the AAC track's frames, in order");
+    }
+}
+
+/// A server that takes the connection and then falls silent.
+#[cfg(test)]
+mod silent_server_tests {
+    use super::flv_wire_tests::annex_b;
+    use super::*;
+    use crate::engine::rtmp::amf0::{Amf0Value, encode_values};
+    use crate::engine::rtmp::chunk::{ChunkWriter, msg_type};
+    use crate::engine::rtmp::ts_mux::TsMuxer;
+    use bytes::Bytes;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    struct Output {
+        tx: broadcast::Sender<RtpPacket>,
+        events: mpsc::Receiver<Event>,
+        cancel: CancellationToken,
+        task: JoinHandle<()>,
+    }
+
+    /// An output publishing to `server`.
+    fn output_to(server: &TcpListener) -> Output {
+        let port = server.local_addr().unwrap().port();
+        let config: RtmpOutputConfig = serde_json::from_value(serde_json::json!({
+            "id": "o", "name": "o", "dest_url": format!("rtmp://127.0.0.1:{port}/live"), "stream_key": "k",
+        }))
+        .unwrap();
+        let (tx, _) = broadcast::channel(1 << 16);
+        let (event_sender, events) = crate::manager::events::event_channel();
+        let cancel = CancellationToken::new();
+        let stats = Arc::new(OutputStatsAccumulator::new("o".into(), "o".into(), "rtmp".into()));
+        let task = spawn_rtmp_output(config, &tx, stats, cancel.clone(), true, "f".into(), event_sender);
+        Output { tx, events, cancel, task }
+    }
+
+    /// Everything a server says to a publisher it accepts, from its handshake
+    /// to the word that the publish has started. The client reads it as it
+    /// comes to it, so a server can say it all at once.
+    async fn whole_answer() -> Vec<u8> {
+        let mut said = vec![0; 1 + 1536 + 1536];
+        said[0] = 3;
+        let status = Amf0Value::Object(vec![("code".into(), Amf0Value::String("NetStream.Publish.Start".into()))]);
+        for reply in [
+            vec![Amf0Value::String("_result".into()), Amf0Value::Number(1.0)],
+            vec![Amf0Value::String("_result".into()), Amf0Value::Number(4.0), Amf0Value::Null, Amf0Value::Number(1.0)],
+            vec![Amf0Value::String("onStatus".into()), Amf0Value::Number(0.0), Amf0Value::Null, status],
+        ] {
+            let reply = encode_values(&reply);
+            ChunkWriter::new().write_message(&mut said, 3, msg_type::COMMAND_AMF0, 0, 0, &reply).await.unwrap();
+        }
+        said
+    }
+
+    /// 40 key pictures of 1 MB: more than a connection holds unread.
+    fn send_40_mb(tx: &broadcast::Sender<RtpPacket>) {
+        let mut idr = vec![0x5A; 1 << 20];
+        idr[..3].copy_from_slice(&[0x65, 0x88, 0x84]);
+        let picture = annex_b(&[&[0x67, 0x42, 0xC0, 0x1E, 0xDA], &[0x68, 0xCE, 0x3C, 0x80], &idr]);
+        let mut mux = TsMuxer::new();
+        for k in 0..40u64 {
+            let data = Bytes::from(mux.mux_video(&picture, k * 3_600, k * 3_600, true).concat());
+            let packet = RtpPacket {
+                data,
+                sequence_number: k as u16,
+                rtp_timestamp: 0,
+                recv_time_us: 0,
+                is_raw_ts: true,
+                upstream_seq: None,
+                upstream_leg_id: None,
+                sender_timestamp_us: None,
+            };
+            tx.send(packet).unwrap();
+        }
+    }
+
+    /// On tokio's clock, which jumps to the next deadline once both sides wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_raises_one_alarm() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_to(&server);
+        let event = output.events.recv().await.unwrap();
+        assert_eq!(event.severity, EventSeverity::Warning);
+        let details = event.details.unwrap();
+        assert_eq!(details["error_code"], "rtmp_connect_failed");
+        assert!(details["detail"].as_str().unwrap().ends_with("no answer in 30 s"), "{details}");
+        // The attempts after it are not alarms of their own.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(output.events.try_recv().is_err());
+        output.cancel.cancel();
+        output.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_output_stopped_while_it_connects_ends_at_once() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let output = output_to(&server);
+        let (mut peer, _) = server.accept().await.unwrap();
+        peer.read_exact(&mut [0; 1 + 1536]).await.unwrap();
+        output.cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), output.task).await.expect("still connecting").unwrap();
+        // An answer that comes now starts no publish.
+        let _ = peer.write_all(&whole_answer().await).await;
+        assert!(peer.read_to_end(&mut Vec::new()).await.unwrap_or(0) == 0, "it went on to publish");
+    }
+
+    /// The server stops reading while the output has a picture to send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_output_stopped_in_the_middle_of_a_send_ends_soon() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let output = output_to(&server);
+        let (mut peer, _) = server.accept().await.unwrap();
+        peer.write_all(&whole_answer().await).await.unwrap();
+        send_40_mb(&output.tx);
+        // Held in a send once nothing more leaves the queue.
+        let mut queued = usize::MAX;
+        while output.tx.len() != queued {
+            queued = output.tx.len();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(queued > 0, "the server's end took all 40 MB unread");
+        output.cancel.cancel();
+        let ended = tokio::time::timeout(3 * STOP_GRACE, output.task).await;
+        ended.expect("the send held the output").unwrap();
     }
 }
 

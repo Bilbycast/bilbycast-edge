@@ -407,7 +407,7 @@ pub(super) async fn dial_manager(
 /// Order `addrs` for [`connect_first`]: the families interleaved, starting
 /// with the family of the first address the resolver returned (RFC 8305
 /// §4). The resolver's own order within each family is kept.
-fn happy_eyeballs_order(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+pub(crate) fn happy_eyeballs_order(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     let Some(first) = addrs.first() else {
         return Vec::new();
     };
@@ -433,7 +433,7 @@ fn happy_eyeballs_order(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// and a short per-address cut would only hurt lossy links, where the third
 /// or fourth SYN is the one that lands. `connect` is a parameter so the
 /// tests can stand in an address that never answers.
-async fn connect_first<C, F, T>(ordered: &[SocketAddr], mut connect: C) -> io::Result<(SocketAddr, T)>
+pub(crate) async fn connect_first<C, F, T>(ordered: &[SocketAddr], mut connect: C) -> io::Result<(SocketAddr, T)>
 where
     C: FnMut(SocketAddr) -> F,
     F: Future<Output = io::Result<T>>,

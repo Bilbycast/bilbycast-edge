@@ -11,6 +11,8 @@
 //! is sent until the server has proved its certificate, and nothing falls back
 //! to plain RTMP.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, BytesMut};
 use rustls::RootCertStore;
@@ -19,16 +21,33 @@ use tokio::net::TcpStream;
 
 use super::amf0::{self, Amf0Value};
 use super::chunk::{ChunkReader, ChunkWriter, msg_type, DESIRED_CHUNK_SIZE};
+use crate::manager::link::{connect_first, happy_eyeballs_order};
+
+/// How long the server has to take the connection, then to set up the session
+/// on it, then to take each message it is sent. One that falls silent would
+/// hold the output for ever, with nothing to tell it from a slow one.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long [`RtmpClient::close`] waits for the server to take its goodbye.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long the server has to finish the TLS handshake of an `rtmps://` URL. A
 /// plain RTMP server takes the opening for the start of its own handshake and
 /// waits for the rest without a word.
 #[cfg(feature = "tls")]
-const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a session runs over: a TCP connection, or TLS on one.
 trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+
+/// `step`, unless the server has kept it waiting for [`SERVER_TIMEOUT`].
+async fn in_time<T>(step: impl Future<Output = Result<T>>) -> Result<T> {
+    match tokio::time::timeout(SERVER_TIMEOUT, step).await {
+        Ok(done) => done,
+        Err(_) => bail!("no answer in {} s", SERVER_TIMEOUT.as_secs()),
+    }
+}
 
 /// An RTMP client session connected to a server in publish mode.
 pub struct RtmpClient {
@@ -97,6 +116,13 @@ impl std::fmt::Display for RtmpConnectError {
 
 impl std::error::Error for RtmpConnectError {}
 
+/// A TCP connection to `host`. Its addresses are raced, so one that never
+/// answers leaves time for the others.
+pub(crate) async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+    Ok(connect_first(&happy_eyeballs_order(&addrs), TcpStream::connect).await?.1)
+}
+
 impl RtmpClient {
     /// Connect to an RTMP server, perform handshake, and enter publish mode.
     ///
@@ -115,7 +141,7 @@ impl RtmpClient {
 
         tracing::debug!("RTMP client connecting to {}:{} app='{}'", host, port, app);
 
-        let tcp = TcpStream::connect(format!("{host}:{port}"))
+        let tcp = in_time(async { Ok(dial(&host, port).await?) })
             .await
             .with_context(|| format!("RTMP: failed to connect to {host}:{port}"))?;
         tcp.set_nodelay(true).ok();
@@ -133,36 +159,44 @@ impl RtmpClient {
             stream,
             stream_id: 0,
         };
+        in_time(client.start_publish(app, tc_url, stream_key))
+            .await
+            .with_context(|| format!("RTMP: no session with {host}:{port}"))?;
+        Ok(client)
+    }
 
+    /// Set the session up on a fresh connection, from the RTMP handshake to
+    /// the server's word that the publish has started.
+    async fn start_publish(&mut self, app: String, tc_url: String, stream_key: &str) -> Result<()> {
         // 1. Handshake
-        client_handshake(&mut client.stream).await?;
+        client_handshake(&mut self.stream).await?;
         tracing::debug!("RTMP handshake complete");
 
         // 2. Set Chunk Size
-        client.writer.write_set_chunk_size(&mut client.stream, DESIRED_CHUNK_SIZE).await?;
+        self.writer.write_set_chunk_size(&mut self.stream, DESIRED_CHUNK_SIZE).await?;
 
         // 3. Send Window Ack Size
         let mut buf = BytesMut::with_capacity(4);
         buf.put_u32(2_500_000);
-        client.writer.write_message(&mut client.stream, 2, msg_type::WINDOW_ACK_SIZE, 0, 0, &buf).await?;
-        client.stream.flush().await?;
+        self.writer.write_message(&mut self.stream, 2, msg_type::WINDOW_ACK_SIZE, 0, 0, &buf).await?;
+        self.stream.flush().await?;
 
         // 4. Send connect
         let connect_payload = amf0::encode_values(&[
             Amf0Value::String("connect".into()),
             Amf0Value::Number(1.0), // txId
             Amf0Value::Object(vec![
-                ("app".into(), Amf0Value::String(app.clone())),
+                ("app".into(), Amf0Value::String(app)),
                 ("type".into(), Amf0Value::String("nonprivate".into())),
                 ("flashVer".into(), Amf0Value::String("FMLE/3.0 (compatible; bilbycast-edge)".into())),
                 ("tcUrl".into(), Amf0Value::String(tc_url)),
             ]),
         ]);
-        client.writer.write_message(&mut client.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &connect_payload).await?;
-        client.stream.flush().await?;
+        self.writer.write_message(&mut self.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &connect_payload).await?;
+        self.stream.flush().await?;
 
         // 5. Read until _result for connect
-        client.wait_for_result(1.0).await
+        self.wait_for_result(1.0).await
             .context("RTMP: connect rejected by server")?;
         tracing::debug!("RTMP connect accepted");
 
@@ -173,7 +207,7 @@ impl RtmpClient {
             Amf0Value::Null,
             Amf0Value::String(stream_key.into()),
         ]);
-        client.writer.write_message(&mut client.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await?;
+        self.writer.write_message(&mut self.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await?;
 
         // 7. FCPublish
         let payload = amf0::encode_values(&[
@@ -182,7 +216,7 @@ impl RtmpClient {
             Amf0Value::Null,
             Amf0Value::String(stream_key.into()),
         ]);
-        client.writer.write_message(&mut client.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await?;
+        self.writer.write_message(&mut self.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await?;
 
         // 8. createStream
         let payload = amf0::encode_values(&[
@@ -190,13 +224,13 @@ impl RtmpClient {
             Amf0Value::Number(4.0),
             Amf0Value::Null,
         ]);
-        client.writer.write_message(&mut client.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await?;
-        client.stream.flush().await?;
+        self.writer.write_message(&mut self.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await?;
+        self.stream.flush().await?;
 
         // 9. Read _result for createStream to get stream_id
-        let stream_id = client.wait_for_create_stream_result(4.0).await
+        let stream_id = self.wait_for_create_stream_result(4.0).await
             .context("RTMP: createStream failed")?;
-        client.stream_id = stream_id;
+        self.stream_id = stream_id;
         tracing::debug!("RTMP createStream: stream_id={}", stream_id);
 
         // 10. publish
@@ -207,38 +241,49 @@ impl RtmpClient {
             Amf0Value::String(stream_key.into()),
             Amf0Value::String("live".into()),
         ]);
-        client.writer.write_message(&mut client.stream, 3, msg_type::COMMAND_AMF0, stream_id, 0, &payload).await?;
-        client.stream.flush().await?;
+        self.writer.write_message(&mut self.stream, 3, msg_type::COMMAND_AMF0, stream_id, 0, &payload).await?;
+        self.stream.flush().await?;
 
         // 11. Wait for onStatus NetStream.Publish.Start
-        client.wait_for_publish_start().await
+        self.wait_for_publish_start().await
             .context("RTMP: publish rejected by server")?;
         tracing::info!("RTMP publish started on stream_id={}", stream_id);
 
-        Ok(client)
+        Ok(())
     }
 
-    /// Send a video tag (FLV format) to the server.
+    /// Send a video tag (FLV format) to the server. A send that fails, or is
+    /// dropped before it ends, can leave half a message on the wire: the
+    /// session is then over, and is dropped rather than closed.
     pub async fn send_video(&mut self, data: &[u8], timestamp_ms: u32) -> Result<()> {
-        self.writer
-            .write_message(&mut self.stream, 5, msg_type::VIDEO, self.stream_id, timestamp_ms, data)
-            .await
+        in_time(self.writer.write_message(
+            &mut self.stream, 5, msg_type::VIDEO, self.stream_id, timestamp_ms, data,
+        ))
+        .await
+        .context("RTMP: the server is not taking video")
     }
 
-    /// Send an audio tag (FLV format) to the server.
+    /// Send an audio tag (FLV format) to the server, as [`send_video`](Self::send_video).
     pub async fn send_audio(&mut self, data: &[u8], timestamp_ms: u32) -> Result<()> {
-        self.writer
-            .write_message(&mut self.stream, 4, msg_type::AUDIO, self.stream_id, timestamp_ms, data)
-            .await
+        in_time(self.writer.write_message(
+            &mut self.stream, 4, msg_type::AUDIO, self.stream_id, timestamp_ms, data,
+        ))
+        .await
+        .context("RTMP: the server is not taking audio")
     }
 
     /// Flush the underlying stream: TLS may hold the end of a tag until then.
     pub async fn flush(&mut self) -> Result<()> {
-        self.stream.flush().await.context("RTMP flush failed")
+        in_time(async { Ok(self.stream.flush().await?) }).await.context("RTMP flush failed")
     }
 
-    /// Gracefully close the publish session.
-    pub async fn close(&mut self) -> Result<()> {
+    /// Gracefully close the publish session, or give up on a server that does
+    /// not take the goodbye.
+    pub async fn close(&mut self) {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.end_publish()).await;
+    }
+
+    async fn end_publish(&mut self) {
         let payload = amf0::encode_values(&[
             Amf0Value::String("FCUnpublish".into()),
             Amf0Value::Number(6.0),
@@ -255,7 +300,6 @@ impl RtmpClient {
         let _ = self.writer.write_message(&mut self.stream, 3, msg_type::COMMAND_AMF0, 0, 0, &payload).await;
         let _ = self.stream.flush().await;
         let _ = self.stream.shutdown().await;
-        Ok(())
     }
 
     /// Read messages until we get a _result matching the given txId.
@@ -510,6 +554,49 @@ mod tests {
         assert!(parse_rtmp_url("rtmp://[::1/live").is_err());
         assert!(parse_rtmp_url("http://example.com/live").is_err());
     }
+
+    /// A publishing client, and the server's end of its connection, which
+    /// holds 4 KB the server has not read. Used on tokio's clock, which jumps
+    /// to the next deadline once both sides wait.
+    fn publishing() -> (RtmpClient, tokio::io::DuplexStream) {
+        let (near, far) = tokio::io::duplex(4096);
+        let client = RtmpClient {
+            writer: ChunkWriter::new(),
+            reader: ChunkReader::new(),
+            stream: Box::new(near),
+            stream_id: 1,
+        };
+        (client, far)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_stops_reading_is_given_up_on() {
+        let (mut client, _far) = publishing();
+        let begun = tokio::time::Instant::now();
+        let e = client.send_video(&[0; 100_000], 0).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "RTMP: the server is not taking video: no answer in 30 s");
+        assert_eq!(begun.elapsed().as_secs(), SERVER_TIMEOUT.as_secs());
+        // Nor is it waited for at the end.
+        client.close().await;
+        assert_eq!(begun.elapsed().as_secs(), (SERVER_TIMEOUT + CLOSE_TIMEOUT).as_secs());
+    }
+
+    /// The time runs for each message, not for the session.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_reads_slowly_is_kept() {
+        let (mut client, mut far) = publishing();
+        tokio::spawn(async move {
+            while far.read(&mut [0; 4096]).await.is_ok_and(|n| n > 0) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let begun = tokio::time::Instant::now();
+        for k in 0..4 {
+            client.send_video(&[0; 80_000], k).await.unwrap();
+            client.send_audio(&[0; 8], k).await.unwrap();
+        }
+        assert!(begun.elapsed() > 2 * SERVER_TIMEOUT, "{:?}", begun.elapsed());
+    }
 }
 
 #[cfg(all(test, feature = "tls"))]
@@ -583,11 +670,9 @@ mod rtmps_tests {
         e.chain().find_map(|c| c.downcast_ref::<RtmpConnectError>()).map(|e| e.kind)
     }
 
-    /// Why `url` was refused. A plain RTMP handshake with a server that
-    /// answers none would wait for ever.
+    /// Why `url` was refused.
     async fn refusal(url: &str) -> anyhow::Error {
-        let connect = RtmpClient::connect(url, "sesame");
-        tokio::time::timeout(3 * TLS_HANDSHAKE_TIMEOUT, connect).await.expect("no TLS deadline").err().unwrap()
+        RtmpClient::connect(url, "sesame").await.err().unwrap()
     }
 
     #[tokio::test]
@@ -603,7 +688,7 @@ mod rtmps_tests {
             RtmpMediaMessage::Video { data, timestamp_ms } => assert!(data == tag && timestamp_ms == 40),
             _ => panic!("the first message is the video tag"),
         }
-        client.close().await.unwrap();
+        client.close().await;
 
         assert_eq!(wire.lock().unwrap()[..2], [0x16, 3], "the first bytes are a TLS handshake");
         assert!(wire.lock().unwrap().len() > tag.len());

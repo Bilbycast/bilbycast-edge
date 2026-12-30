@@ -13,7 +13,7 @@ pub mod client;
 pub mod config;
 pub mod events;
 pub mod link_state;
-mod link;
+pub(crate) mod link;
 
 pub use config::ManagerConfig;
 pub use events::event_channel;

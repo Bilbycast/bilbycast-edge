@@ -3200,9 +3200,7 @@ impl FlowRuntime {
             // cancel within 5s, abort — a naive `timeout(..., handle)` moves the
             // JoinHandle into the timeout future and silently detaches the task on
             // elapse, leaving it running forever as an orphan (still sending
-            // packets, no longer tracked) — e.g. an RTMP task stuck in a TLS
-            // handshake or reconnect wait would stay alive after remove_output
-            // returned.
+            // packets, no longer tracked).
             let mut handle = output_rt.handle;
             tokio::select! {
                 _ = &mut handle => {}

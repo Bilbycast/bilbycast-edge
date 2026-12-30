@@ -560,14 +560,14 @@ async fn test_udp_send_socket(dest_addr: &str, protocol: &str) -> TestResult {
 /// Test a TCP connection to where an RTMP output would publish. No further:
 /// a server may take a session with nothing published in it for a failed one.
 async fn test_rtmp_server(dest_url: &str) -> TestResult {
+    use super::rtmp::client;
     let start = Instant::now();
-    let (host, port, ..) = match super::rtmp::client::parse_rtmp_url(dest_url) {
+    let (host, port, ..) = match client::parse_rtmp_url(dest_url) {
         Ok(parsed) => parsed,
         Err(e) => return TestResult::err(format!("{e:#}"), start.elapsed()),
     };
     let unchecked = if dest_url.starts_with("rtmps://") { "; TLS and the certificate were not checked" } else { "" };
-    let connect = tokio::net::TcpStream::connect((host.as_str(), port));
-    match tokio::time::timeout(Duration::from_secs(5), connect).await {
+    match tokio::time::timeout(Duration::from_secs(5), client::dial(&host, port)).await {
         Ok(Ok(_stream)) => TestResult::ok(
             "reachable",
             format!("RTMP server at {host}:{port} is reachable (TCP connected{unchecked})"),
