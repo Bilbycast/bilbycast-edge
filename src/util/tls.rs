@@ -19,16 +19,18 @@ use std::sync::Arc;
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 
-/// The TLS crypto provider the edge's own connections use: ring.
+/// The TLS crypto provider the edge's own connections use: aws-lc-rs, whose
+/// first choice of key exchange is X25519MLKEM768, X25519 and the post-quantum
+/// ML-KEM together. A link recorded today then stays closed to whoever can
+/// break elliptic curves later, once its other end offers the same. An edge
+/// or relay from before the move (#251) meets this one on an elliptic curve
+/// alone, one round trip later where the older one dials; a manager that
+/// terminates its own TLS offered it already.
 ///
-/// rustls 0.23.48 deprecates it for having no post-quantum key exchange, and
-/// recommends aws-lc-rs. Moving changes what every tunnel, bond leg and
-/// manager link puts on the wire (a post-quantum key share makes the
-/// ClientHello about 1.2 KB larger), so it is a change to make for itself,
-/// with the relay.
-#[allow(deprecated)]
+/// Its key share makes a ClientHello about 1.2 KB larger than ring's was, so a
+/// QUIC client's first flight is two datagrams, where one held it.
 pub fn crypto_provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Make [`crypto_provider`] the process default, which the crates that build
@@ -44,14 +46,14 @@ pub fn install_crypto_provider() -> Result<(), Arc<CryptoProvider>> {
 pub fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
     ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
+        .expect("aws-lc-rs supports the default protocol versions")
 }
 
 /// [`client_config_builder`] for a server.
 pub fn server_config_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
     ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
+        .expect("aws-lc-rs supports the default protocol versions")
 }
 
 /// The webpki verifier over `roots`, checking signatures with [`crypto_provider`].
@@ -312,6 +314,57 @@ mod tests {
         assert!(canonicalise_fingerprint("ab:cd").is_err()); // too short
         // 65 hex chars (one too many)
         assert!(canonicalise_fingerprint(&"a".repeat(65)).is_err());
+    }
+
+    /// The key exchange a client and a server on these providers settle on, and how.
+    fn key_exchange(client: CryptoProvider, server: CryptoProvider) -> (rustls::NamedGroup, rustls::HandshakeKind) {
+        let own = self_signed_cert(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(own.signing_key.serialize_der().into());
+        let server = ServerConfig::builder_with_provider(Arc::new(server))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![own.cert.der().clone()], key)
+            .unwrap();
+        let client = ClientConfig::builder_with_provider(Arc::new(client))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap()).unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            server.read_tls(&mut &wire[..]).unwrap();
+            server.process_new_packets().unwrap();
+            wire.clear();
+            server.write_tls(&mut wire).unwrap();
+            client.read_tls(&mut &wire[..]).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        (client.negotiated_key_exchange_group().unwrap().name(), client.handshake_kind().unwrap())
+    }
+
+    #[test]
+    fn the_key_exchange_is_post_quantum_where_both_ends_offer_it() {
+        // What a peer from before the move to aws-lc-rs offers.
+        let older = || {
+            let mut provider = crypto_provider();
+            provider.kx_groups = vec![
+                rustls::crypto::aws_lc_rs::kx_group::X25519,
+                rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+            ];
+            provider
+        };
+        use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest};
+        use rustls::NamedGroup::{X25519MLKEM768, secp384r1};
+        assert_eq!(key_exchange(crypto_provider(), crypto_provider()), (X25519MLKEM768, Full));
+        assert_eq!(key_exchange(crypto_provider(), older()), (secp384r1, Full));
+        // Its first key share is for X25519.
+        assert_eq!(key_exchange(older(), crypto_provider()), (secp384r1, FullWithHelloRetryRequest));
     }
 
     #[test]

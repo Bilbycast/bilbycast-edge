@@ -436,7 +436,7 @@ treat TS payloads as opaque bytes or maintain independent state.
   ▼
   ┌────────────────────────────────────────┐
   │  Layer 1: TLS (default on)              │
-  │  rustls + ring crypto                  │
+  │  rustls + aws-lc-rs crypto             │
   └────────────┬───────────────────────────┘
                ▼
   ┌────────────────────────────────────────┐

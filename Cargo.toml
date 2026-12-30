@@ -431,13 +431,18 @@ bonding-transport = { path = "../bilbycast-bonding/bonding-transport", default-f
 bonding-protocol = { path = "../bilbycast-bonding/bonding-protocol" }
 
 # QUIC transport for IP tunneling (relay and direct modes)
-quinn = "0.11.12"
+#
+# TLS is on aws-lc-rs, rustls's default, for its post-quantum key exchange
+# (`util::tls::crypto_provider`, #251). quinn turns rustls's `ring`
+# provider on by default and rcgen signs with ring by default, so each names its
+# features.
+quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
 # rustls and rustls-pemfile are always needed (tunnel subsystem uses QUIC/TLS)
-rustls = { version = "0.23.49", features = ["ring"] }
+rustls = "0.23.49"
 # AEAD encryption for end-to-end tunnel encryption (ChaCha20-Poly1305)
 ring = "0.17.14"
 rustls-pemfile = "2.2.0"
-rcgen = "0.14.12"
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
 
 # EBU R128 loudness + true-peak measurement for the Audio Full
 # content-analysis tier. Pure-Rust (Sebastian Dröge's port of libebur128);
