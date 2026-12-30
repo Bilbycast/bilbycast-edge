@@ -101,6 +101,8 @@ pub const MAX_PREPUBLISH_MSG_LEN: usize = 256 * 1024;
 pub mod msg_type {
     /// Set Chunk Size (protocol control, chunk stream 2).
     pub const SET_CHUNK_SIZE: u8 = 1;
+    /// User Control (protocol control): pings and their answers, among others.
+    pub const USER_CONTROL: u8 = 4;
     /// Window Acknowledgement Size.
     pub const WINDOW_ACK_SIZE: u8 = 5;
     /// Set Peer Bandwidth.
@@ -522,9 +524,9 @@ impl ChunkReader {
 
 /// Serialise one RTMP message into `fmt 0` + `fmt 3` chunks. Test-only mirror
 /// of [`ChunkWriter::write_message`] that produces bytes instead of driving an
-/// async writer, shared with the RTMP server's tests.
+/// async writer, shared with the tests of the RTMP server, client and output.
 #[cfg(test)]
-pub(super) fn test_chunk_message(
+pub(in crate::engine) fn test_chunk_message(
     cs_id: u8,
     msg_type: u8,
     payload: &[u8],

@@ -488,6 +488,10 @@ async fn publish_loop(
                 client.flush().await?;
                 continue;
             }
+            Some(ping) = client.ping() => {
+                client.answer(ping).await?;
+                continue;
+            }
             result = rx.recv() => {
                 match result {
                     Ok(pkt) => pkt,
@@ -7274,11 +7278,11 @@ mod silent_server_tests {
     use super::flv_wire_tests::annex_b;
     use super::*;
     use crate::engine::rtmp::amf0::{Amf0Value, encode_values};
-    use crate::engine::rtmp::chunk::{ChunkWriter, msg_type};
+    use crate::engine::rtmp::chunk::{ChunkReader, ChunkWriter, msg_type, test_chunk_message};
     use crate::engine::rtmp::ts_mux::TsMuxer;
     use bytes::Bytes;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
 
     struct Output {
@@ -7371,6 +7375,45 @@ mod silent_server_tests {
         // An answer that comes now starts no publish.
         let _ = peer.write_all(&whole_answer().await).await;
         assert!(peer.read_to_end(&mut Vec::new()).await.unwrap_or(0) == 0, "it went on to publish");
+    }
+
+    /// The next message of `msg_type` the output sends.
+    async fn sent(reader: &mut ChunkReader, peer: &mut TcpStream, msg_type: u8) -> Vec<u8> {
+        loop {
+            let msg = reader.read_message(peer).await.unwrap();
+            if msg.msg_type == msg_type {
+                return msg.payload;
+            }
+        }
+    }
+
+    /// 16 MB from the server before it reads any media: up to 0.119.0 the
+    /// connection held 3 to 4 MB, and the server then hung in the write. A ping
+    /// is answered with no media to send, and a server that then hangs up is
+    /// an alarm once there is some, not before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publishing_output_hears_the_server() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_to(&server);
+        let (mut peer, _) = server.accept().await.unwrap();
+        peer.write_all(&whole_answer().await).await.unwrap();
+        peer.read_exact(&mut [0; 1 + 1536 + 1536]).await.unwrap();
+        let said = test_chunk_message(3, msg_type::DATA_AMF0, &[0; 1 << 20], 128).repeat(16);
+        let said = tokio::time::timeout(Duration::from_secs(20), peer.write_all(&said)).await;
+        said.expect("the output does not read the server").unwrap();
+        peer.write_all(&test_chunk_message(2, msg_type::USER_CONTROL, &[0, 6, 9, 8, 7, 6], 128)).await.unwrap();
+        let mut reader = ChunkReader::new();
+        let answer = tokio::time::timeout(Duration::from_secs(20), sent(&mut reader, &mut peer, msg_type::USER_CONTROL)).await;
+        assert_eq!(answer.expect("the ping is not answered"), [0, 7, 9, 8, 7, 6]);
+
+        drop(peer);
+        assert!(tokio::time::timeout(Duration::from_millis(500), output.events.recv()).await.is_err());
+        send_40_mb(&output.tx);
+        let details = output.events.recv().await.unwrap().details.unwrap();
+        assert_eq!(details["error_code"], "rtmp_connect_failed");
+        assert!(details["detail"].as_str().unwrap().ends_with("the server closed the connection"), "{details}");
+        output.cancel.cancel();
+        output.task.await.unwrap();
     }
 
     /// The server stops reading while the output has a picture to send.
