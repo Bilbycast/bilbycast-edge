@@ -1074,6 +1074,8 @@ tempfile = "3.27.0"
 # session through minutes of keepalive, silence and write stalls in
 # milliseconds. Tests only, and it adds no crate.
 tokio = { version = "1.52", features = ["test-util"] }
+# `io::InspectReader`: the RTMPS tests read what crosses the wire.
+tokio-util = { version = "0.7.20", features = ["io"] }
 
 # NVIDIA NVML — live NVENC / NVDEC utilization for the resource-budget
 # block on the manager UI. Optional; gated on the `hardware-monitor-nvml`

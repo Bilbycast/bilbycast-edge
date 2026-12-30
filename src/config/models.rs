@@ -5488,8 +5488,8 @@ pub enum BondSchedulerKind {
 /// RTMP/RTMPS output configuration for publishing to streaming platforms.
 ///
 /// Demuxes H.264/HEVC and AAC from the MPEG-2 TS stream, muxes into FLV, and
-/// publishes via the RTMP protocol. Supports RTMPS (RTMP over TLS) via
-/// `rustls`. H.264 uses classic FLV `CodecID=7`; HEVC rides over
+/// publishes via the RTMP protocol. `rtmps://` is RTMP over TLS (`rustls`), to
+/// a server with a publicly trusted certificate. H.264 uses classic FLV `CodecID=7`; HEVC rides over
 /// [Enhanced RTMP v2](https://veovera.org/docs/enhanced/enhanced-rtmp-v2)
 /// with FourCC `hvc1` — receivers must understand E-RTMP for HEVC output.
 ///
@@ -5511,7 +5511,8 @@ pub struct RtmpOutputConfig {
     /// Phase 2 switchboard feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// RTMP destination URL, e.g. "rtmp://live.twitch.tv/app" or "rtmps://a.rtmps.youtube.com/live2"
+    /// RTMP destination URL, e.g. "rtmp://live.twitch.tv/app" or "rtmps://a.rtmps.youtube.com/live2".
+    /// Port 1935 (443 for `rtmps`) unless it names one.
     pub dest_url: String,
     /// Stream key for authentication.
     pub stream_key: String,

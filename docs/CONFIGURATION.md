@@ -726,7 +726,8 @@ Sends raw MPEG-TS over UDP without RTP headers. Datagrams are TS-aligned (7×188
 
 ### RTMP Output (`"type": "rtmp"`)
 
-H.264/AAC only. Supports RTMPS (TLS) via `rtmps://` URLs. Audio is
+H.264/AAC only. An `rtmps://` URL publishes over TLS, on port 443 unless it
+names one, to a server whose certificate a public authority signed. Audio is
 passthrough by default; the optional `audio_encode` block runs the
 input AAC through the Phase B in-process encoder (fdk-aac) so the operator
 can normalise bitrate / sample rate / channel count or upgrade to

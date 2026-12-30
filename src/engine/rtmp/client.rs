@@ -6,27 +6,43 @@
 //! Performs the client-side RTMP handshake, `connect`, `createStream`,
 //! and `publish` commands. Once publishing, provides methods to send
 //! FLV-wrapped H.264 video and AAC audio tags.
+//!
+//! `rtmps://` is RTMP inside TLS from the first byte. Nothing of the session
+//! is sent until the server has proved its certificate, and nothing falls back
+//! to plain RTMP.
 
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::RootCertStore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::amf0::{self, Amf0Value};
 use super::chunk::{ChunkReader, ChunkWriter, msg_type, DESIRED_CHUNK_SIZE};
 
+/// How long the server has to finish the TLS handshake of an `rtmps://` URL. A
+/// plain RTMP server takes the opening for the start of its own handshake and
+/// waits for the rest without a word.
+#[cfg(feature = "tls")]
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a session runs over: a TCP connection, or TLS on one.
+trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+
 /// An RTMP client session connected to a server in publish mode.
 pub struct RtmpClient {
     writer: ChunkWriter,
     reader: ChunkReader,
-    stream: TcpStream,
+    stream: Box<dyn Transport>,
     stream_id: u32,
 }
 
 /// Why an RTMP connect/publish attempt failed, when the *server actively
-/// rejected* it (as opposed to a transport-level failure like an
-/// unreachable host, a reset, or a timeout — those stay plain `anyhow`
-/// errors and the caller treats them as a generic connect failure).
+/// rejected* it or TLS could not be set up with it (as opposed to a
+/// transport-level failure like an unreachable host, a reset, or a timeout —
+/// those stay plain `anyhow` errors and the caller treats them as a generic
+/// connect failure).
 ///
 /// This is inserted into the `anyhow` error chain at the rejection sites
 /// so the output task can tell an actionable config problem (a bad or
@@ -43,8 +59,9 @@ pub struct RtmpConnectError {
     pub server_code: Option<String>,
 }
 
-/// The two server-rejection classes [`RtmpConnectError`] distinguishes.
+/// The failures [`RtmpConnectError`] distinguishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "tls"), expect(dead_code, reason = "two are found by a TLS handshake"))]
 pub enum RtmpFailureKind {
     /// The server rejected the `publish` command. Overwhelmingly this is a
     /// wrong / expired stream key, but it also covers a key already in use
@@ -54,6 +71,12 @@ pub enum RtmpFailureKind {
     /// The server rejected the `connect` command (app not found / denied) —
     /// typically a wrong destination URL or app path.
     ConnectRejected,
+    /// `rtmps://`: the server's certificate did not stand up (expired, for
+    /// another host, from no public authority). Nothing was sent to it.
+    CertificateRefused,
+    /// `rtmps://`: no TLS session came up for any other reason, most often a
+    /// server that takes plain RTMP on that port.
+    TlsFailed,
 }
 
 impl std::fmt::Display for RtmpConnectError {
@@ -61,6 +84,8 @@ impl std::fmt::Display for RtmpConnectError {
         match self.kind {
             RtmpFailureKind::PublishRejected => write!(f, "stream key rejected")?,
             RtmpFailureKind::ConnectRejected => write!(f, "connect rejected")?,
+            RtmpFailureKind::CertificateRefused => write!(f, "server certificate refused")?,
+            RtmpFailureKind::TlsFailed => write!(f, "no TLS session")?,
         }
         if let Some(code) = &self.server_code {
             write!(f, ": {code}")?;
@@ -76,16 +101,30 @@ impl RtmpClient {
     ///
     /// `url` should be the full RTMP URL including app path, e.g.
     /// `rtmp://live.twitch.tv/app/stream_key` or `rtmp://host:1935/live`.
-    /// `stream_key` is sent in the `publish` command.
+    /// `stream_key` is sent in the `publish` command. An `rtmps://` server
+    /// needs a certificate for the URL's host from a public authority.
     pub async fn connect(url: &str, stream_key: &str) -> Result<Self> {
+        let public = || RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Self::connect_trusting(url, stream_key, public).await
+    }
+
+    /// [`connect`](Self::connect), trusting the authorities `roots` gives.
+    async fn connect_trusting(url: &str, stream_key: &str, roots: impl FnOnce() -> RootCertStore) -> Result<Self> {
         let (host, port, app, tc_url) = parse_rtmp_url(url)?;
 
         tracing::debug!("RTMP client connecting to {}:{} app='{}'", host, port, app);
 
-        let stream = TcpStream::connect(format!("{host}:{port}"))
+        let tcp = TcpStream::connect(format!("{host}:{port}"))
             .await
             .with_context(|| format!("RTMP: failed to connect to {host}:{port}"))?;
-        stream.set_nodelay(true).ok();
+        tcp.set_nodelay(true).ok();
+        let stream: Box<dyn Transport> = if url.starts_with(RTMPS) {
+            start_tls(tcp, &host, roots())
+                .await
+                .with_context(|| format!("RTMPS: TLS with {host}:{port} failed"))?
+        } else {
+            Box::new(tcp)
+        };
 
         let mut client = Self {
             writer: ChunkWriter::new(),
@@ -192,7 +231,7 @@ impl RtmpClient {
             .await
     }
 
-    /// Flush the underlying TCP stream.
+    /// Flush the underlying stream: TLS may hold the end of a tag until then.
     pub async fn flush(&mut self) -> Result<()> {
         self.stream.flush().await.context("RTMP flush failed")
     }
@@ -302,13 +341,47 @@ impl RtmpClient {
     }
 }
 
+/// Start TLS on `tcp` with a server that proves to be `host` under `roots`.
+#[cfg(feature = "tls")]
+async fn start_tls(tcp: TcpStream, host: &str, roots: RootCertStore) -> Result<Box<dyn Transport>> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
+    let config = crate::util::tls::client_config_builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let failed = |kind| RtmpConnectError { kind, server_code: None };
+    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(name, tcp)).await {
+        Ok(Ok(tls)) => Ok(Box::new(tls)),
+        Ok(Err(e)) => {
+            let refused = e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref())
+                .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
+            let kind = if refused { RtmpFailureKind::CertificateRefused } else { RtmpFailureKind::TlsFailed };
+            Err(anyhow::Error::from(failed(kind)).context(e))
+        }
+        Err(_) => Err(anyhow::Error::from(failed(RtmpFailureKind::TlsFailed))
+            .context(format!("no answer in {} s", TLS_HANDSHAKE_TIMEOUT.as_secs()))),
+    }
+}
+
+/// A build without TLS sends nothing to an `rtmps://` server.
+#[cfg(not(feature = "tls"))]
+async fn start_tls(_tcp: TcpStream, _host: &str, _roots: RootCertStore) -> Result<Box<dyn Transport>> {
+    bail!("this build has no TLS (cargo feature `tls`)")
+}
+
+/// The scheme of RTMP over TLS.
+const RTMPS: &str = "rtmps://";
+
 /// Parse an RTMP URL into (host, port, app, tcUrl).
 ///
-/// Supports: `rtmp://host[:port]/app[/extra]`. IPv6 hosts must be bracketed
+/// Supports: `rtmp[s]://host[:port]/app[/extra]`, on port 1935, or 443 for
+/// `rtmps`, where the URL names none. IPv6 hosts must be bracketed
 /// per RFC 3986 (`rtmp://[::1]:1935/live`). The stream key is NOT extracted
 /// from the URL here — it's a separate parameter.
 fn parse_rtmp_url(url: &str) -> Result<(String, u16, String, String)> {
-    if !url.starts_with("rtmp://") && !url.starts_with("rtmps://") {
+    if !url.starts_with("rtmp://") && !url.starts_with(RTMPS) {
         anyhow::bail!("RTMP URL must start with rtmp:// or rtmps://");
     }
     let parsed = ::url::Url::parse(url).context("invalid RTMP URL")?;
@@ -320,7 +393,7 @@ fn parse_rtmp_url(url: &str) -> Result<(String, u16, String, String)> {
         ::url::Host::Ipv4(ip) => (ip.to_string(), false),
         ::url::Host::Ipv6(ip) => (ip.to_string(), true),
     };
-    let port = parsed.port().unwrap_or(1935);
+    let port = parsed.port().unwrap_or(if url.starts_with(RTMPS) { 443 } else { 1935 });
     let app = parsed
         .path_segments()
         .and_then(|mut segs| segs.next())
@@ -338,7 +411,7 @@ fn parse_rtmp_url(url: &str) -> Result<(String, u16, String, String)> {
 }
 
 /// Perform the client-side RTMP handshake (C0/C1/C2).
-async fn client_handshake(stream: &mut TcpStream) -> Result<()> {
+async fn client_handshake(stream: &mut impl Transport) -> Result<()> {
     // Send C0 (version 3) + C1 (1536 bytes)
     let mut c0c1 = vec![0u8; 1 + 1536];
     c0c1[0] = 3; // RTMP version
@@ -424,8 +497,154 @@ mod tests {
     }
 
     #[test]
+    fn rtmps_goes_to_443_unless_the_url_names_a_port() {
+        let (_, port, app, tc_url) = parse_rtmp_url("rtmps://a.rtmps.youtube.com/live2").unwrap();
+        assert_eq!((port, app.as_str()), (443, "live2"));
+        assert_eq!(tc_url, "rtmps://a.rtmps.youtube.com:443/live2");
+        assert_eq!(parse_rtmp_url("rtmps://host:1936/live").unwrap().1, 1936);
+    }
+
+    #[test]
     fn test_parse_rtmp_url_rejects_malformed() {
         assert!(parse_rtmp_url("rtmp://[::1/live").is_err());
         assert!(parse_rtmp_url("http://example.com/live").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+mod rtmps_tests {
+    use super::*;
+    use crate::engine::rtmp::server::{PublishMessage, RtmpMediaMessage, handle_rtmp_client};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_util::io::InspectReader;
+    use tokio_util::sync::CancellationToken;
+
+    /// Every byte the server read off its socket.
+    type Wire = Arc<Mutex<Vec<u8>>>;
+
+    /// A server on a free port that hands its one connection, recorded, to `serve`.
+    async fn server<F, S>(serve: S) -> (u16, Wire)
+    where
+        S: FnOnce(InspectReader<TcpStream, Box<dyn FnMut(&[u8]) + Send>>, std::net::SocketAddr) -> F + Send + 'static,
+        F: Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let wire = Wire::default();
+        let seen = wire.clone();
+        tokio::spawn(async move {
+            let (tcp, addr) = listener.accept().await.unwrap();
+            let record = Box::new(move |read: &[u8]| seen.lock().unwrap().extend_from_slice(read));
+            serve(InspectReader::new(tcp, record), addr).await
+        });
+        (port, wire)
+    }
+
+    /// An RTMPS server for `localhost`: its port, its certificate, what
+    /// crossed the wire, and the media published to `live` with `sesame`.
+    async fn rtmps_server() -> (u16, CertificateDer<'static>, Wire, mpsc::Receiver<PublishMessage>) {
+        let own = crate::util::tls::self_signed_cert(vec!["localhost".into()]).unwrap();
+        let cert = own.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(own.signing_key.serialize_der().into());
+        let config = crate::util::tls::server_config_builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let (media_tx, media_rx) = mpsc::channel(16);
+        let (port, wire) = server(move |tcp, addr| async move {
+            // A client that refuses the certificate hangs up here.
+            let Ok(tls) = tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(tcp).await else { return };
+            assert_eq!(tls.get_ref().1.server_name(), Some("localhost"));
+            let publishing = Arc::new(AtomicBool::new(false));
+            let _ = handle_rtmp_client(tls, addr, "live", Some("sesame"), media_tx, publishing, CancellationToken::new()).await;
+        })
+        .await;
+        (port, cert, wire, media_rx)
+    }
+
+    fn only(cert: CertificateDer<'static>) -> impl FnOnce() -> RootCertStore {
+        move || {
+            let mut roots = RootCertStore::empty();
+            roots.add(cert).unwrap();
+            roots
+        }
+    }
+
+    fn holds(wire: &Wire, text: &[u8]) -> bool {
+        wire.lock().unwrap().windows(text.len()).any(|w| w == text)
+    }
+
+    fn kind(e: &anyhow::Error) -> Option<RtmpFailureKind> {
+        e.chain().find_map(|c| c.downcast_ref::<RtmpConnectError>()).map(|e| e.kind)
+    }
+
+    #[tokio::test]
+    async fn an_rtmps_publish_is_encrypted_end_to_end() {
+        let (port, cert, wire, mut media) = rtmps_server().await;
+        let url = format!("rtmps://localhost:{port}/live");
+        let mut client = RtmpClient::connect_trusting(&url, "sesame", only(cert)).await.unwrap();
+        // A key frame of 100 KB: several TLS records, and more than one write.
+        let tag: Vec<u8> = [0x17, 1, 0, 0, 0].into_iter().chain((0..100_000).map(|i| i as u8)).collect();
+        client.send_video(&tag, 40).await.unwrap();
+        client.flush().await.unwrap();
+        match media.recv().await.unwrap().1 {
+            RtmpMediaMessage::Video { data, timestamp_ms } => assert!(data == tag && timestamp_ms == 40),
+            _ => panic!("the first message is the video tag"),
+        }
+        client.close().await.unwrap();
+
+        assert_eq!(wire.lock().unwrap()[..2], [0x16, 3], "the first bytes are a TLS handshake");
+        assert!(wire.lock().unwrap().len() > tag.len());
+        for clear in [&b"sesame"[..], b"live", b"rtmps://", b"publish", &tag[5..37]] {
+            assert!(!holds(&wire, clear), "{:?} crossed the wire in clear", String::from_utf8_lossy(clear));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_prove_its_name_is_sent_nothing() {
+        // From no public authority, as `connect` judges it.
+        let (port, _, wire, _media) = rtmps_server().await;
+        let untrusted = RtmpClient::connect(&format!("rtmps://localhost:{port}/live"), "sesame").await.err().unwrap();
+        // Trusted, but for another host.
+        let (port, cert, other_wire, _media) = rtmps_server().await;
+        let url = format!("rtmps://127.0.0.1:{port}/live");
+        let misnamed = RtmpClient::connect_trusting(&url, "sesame", only(cert)).await.err().unwrap();
+        for (e, wire) in [(untrusted, wire), (misnamed, other_wire)] {
+            assert_eq!(kind(&e), Some(RtmpFailureKind::CertificateRefused), "{e:#}");
+            assert!(!holds(&wire, b"sesame"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_answers_without_tls_gets_no_plain_session() {
+        let (port, wire) = server(|mut tcp, _| async move {
+            // S0 and the start of S1, as a plain RTMP server answers.
+            let _ = tcp.read(&mut [0; 4096]).await;
+            let _ = tcp.write_all(&[3; 64]).await;
+            let _ = tcp.read_to_end(&mut Vec::new()).await;
+        })
+        .await;
+        let e = RtmpClient::connect(&format!("rtmps://localhost:{port}/live"), "sesame").await.err().unwrap();
+        assert_eq!(kind(&e), Some(RtmpFailureKind::TlsFailed), "{e:#}");
+        assert_eq!(wire.lock().unwrap()[0], 0x16);
+        assert!(!holds(&wire, b"sesame"));
+    }
+
+    /// On tokio's clock, which jumps to the deadline once both sides wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_waits_for_the_rest_of_a_plain_handshake_is_given_up_on() {
+        let (port, _) = server(|mut tcp, _| async move {
+            let _ = tcp.read_to_end(&mut Vec::new()).await;
+        })
+        .await;
+        let begun = tokio::time::Instant::now();
+        let e = RtmpClient::connect(&format!("rtmps://127.0.0.1:{port}/live"), "sesame").await.err().unwrap();
+        assert_eq!(kind(&e), Some(RtmpFailureKind::TlsFailed), "{e:#}");
+        assert!(format!("{e:#}").contains("no answer in 10 s"), "{e:#}");
+        assert!(begun.elapsed() < 2 * TLS_HANDSHAKE_TIMEOUT);
     }
 }

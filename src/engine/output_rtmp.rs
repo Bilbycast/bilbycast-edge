@@ -3363,8 +3363,9 @@ pub(crate) fn rtmp_reconnect_backoff(
 /// bad/expired/duplicate key with a generic publish rejection (or just drops
 /// the socket). So we surface the two cases we *can* positively distinguish —
 /// a publish rejection (`RtmpFailureKind::PublishRejected`, the stream-key
-/// case) and a connect rejection (wrong URL/app) — from everything else, which
-/// is a transport-level "couldn't reach the server". The typed
+/// case) and a connect rejection (wrong URL/app) — and an `rtmps://` server
+/// whose certificate is refused or that sets up no TLS, from everything else,
+/// which is a transport-level "couldn't reach the server". The typed
 /// [`RtmpConnectError`] is recovered by walking the `anyhow` chain, so the
 /// classification survives the `.context(...)` wrapping applied in
 /// `RtmpClient::connect`.
@@ -3404,6 +3405,23 @@ fn classify_rtmp_failure(
                             .to_string(),
                     },
                     rc.server_code.clone(),
+                ),
+                RtmpFailureKind::CertificateRefused => (
+                    EventSeverity::Critical,
+                    "rtmp_certificate_refused",
+                    "the server's certificate was refused, so nothing was sent to it — it must \
+                     be in date, issued for the host in the destination URL, and signed by a \
+                     public certificate authority"
+                        .to_string(),
+                    None,
+                ),
+                RtmpFailureKind::TlsFailed => (
+                    EventSeverity::Warning,
+                    "rtmp_tls_failed",
+                    "the server set up no TLS connection, so nothing was sent to it — if it \
+                     takes plain RTMP on this port, use an rtmp:// URL"
+                        .to_string(),
+                    None,
                 ),
             };
         }
@@ -7867,6 +7885,23 @@ pub(crate) mod tests {
         let (sev, code, _reason, _sc) = classify_rtmp_failure(&err);
         assert_eq!(sev, EventSeverity::Critical);
         assert_eq!(code, "rtmp_connect_rejected");
+    }
+
+    /// `rtmps://`: a refused certificate needs the operator, a TLS session
+    /// that did not come up may be the network, and names the way out for a
+    /// server that has no TLS.
+    #[test]
+    fn classify_tls_failures_apart_from_an_unreachable_server() {
+        let classify = |kind| {
+            let err = anyhow::Error::from(RtmpConnectError { kind, server_code: None }).context("RTMPS: TLS with h:443 failed");
+            classify_rtmp_failure(&err)
+        };
+        let (sev, code, reason, _) = classify(RtmpFailureKind::CertificateRefused);
+        assert_eq!((sev, code), (EventSeverity::Critical, "rtmp_certificate_refused"));
+        assert!(reason.contains("certificate"), "{reason}");
+        let (sev, code, reason, _) = classify(RtmpFailureKind::TlsFailed);
+        assert_eq!((sev, code), (EventSeverity::Warning, "rtmp_tls_failed"));
+        assert!(reason.contains("use an rtmp:// URL"), "{reason}");
     }
 
     /// The event carries the flow + output scope and the (secret-free)

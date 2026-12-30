@@ -211,7 +211,7 @@ bilbycast-edge is a media gateway supporting multiple transport protocols for pr
 
 ### RTMP/RTMPS
 - **Direction:** Input (publish) and Output (publish)
-- **Transport:** TCP (RTMP) or TLS over TCP (RTMPS)
+- **Transport:** TCP (RTMP); TLS over TCP (RTMPS) on the output only
 - **Use case:** Delivering to Twitch, YouTube Live, Facebook Live; ingesting from OBS, Wirecast, ffmpeg
 - **Features:**
   - Pure Rust RTMP protocol implementation (handshake, chunking, AMF0)
@@ -231,7 +231,8 @@ bilbycast-edge is a media gateway supporting multiple transport protocols for pr
   - **Optional companion `transcode` block:** channel shuffle / sample-rate conversion applied to the decoded PCM before re-encoding. See [transcoding.md](transcoding.md#transcode--channel-shuffle--sample-rate-conversion).
 - **Limitations:**
   - VP9 / AV1 not supported via RTMP (H.264 + HEVC video, AAC audio only).
-  - RTMPS (TLS) uses the `tls` feature (enabled by default).
+  - RTMPS uses the `tls` feature (enabled by default; a build without it sends nothing to an `rtmps://` URL). The server's certificate must be valid for the URL's host and come from a public certificate authority, or the output raises `rtmp_certificate_refused` and sends nothing. The port is 443 unless the URL names one. There is no fallback to plain RTMP: a server that sets up no TLS within 10 s raises `rtmp_tls_failed`. Releases up to 0.119.0 opened a plain TCP connection for `rtmps://` too, on port 1935 by default.
+  - An RTMP input takes plain RTMP only.
   - Single-program by spec — only one program can be published per output.
 
 ### CMAF / CMAF-LL

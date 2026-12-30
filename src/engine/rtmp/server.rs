@@ -214,7 +214,7 @@ pub async fn run_rtmp_server(
 }
 
 /// Handle a single RTMP client connection.
-async fn handle_rtmp_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
+pub(super) async fn handle_rtmp_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut stream: S,
     addr: std::net::SocketAddr,
     expected_app: &str,
