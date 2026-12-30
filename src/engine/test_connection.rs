@@ -210,7 +210,7 @@ pub async fn test_output(config: &OutputConfig) -> TestResult {
             OutputConfig::Rist(rist) => test_udp_send_socket(&rist.remote_addr, "RIST").await,
             OutputConfig::Rtp(rtp) => test_udp_send_socket(&rtp.dest_addr, "RTP").await,
             OutputConfig::Udp(udp) => test_udp_send_socket(&udp.dest_addr, "UDP").await,
-            OutputConfig::Rtmp(rtmp) => test_tcp_connect_url(&rtmp.dest_url, "RTMP").await,
+            OutputConfig::Rtmp(rtmp) => test_rtmp_server(&rtmp.dest_url).await,
             OutputConfig::Hls(hls) => {
                 TestResult::ok("configured", format!("HLS output configured for {}", hls.ingest_url), start.elapsed())
             }
@@ -557,35 +557,45 @@ async fn test_udp_send_socket(dest_addr: &str, protocol: &str) -> TestResult {
     }
 }
 
-/// Test TCP connect for RTMP/HLS output destinations.
-async fn test_tcp_connect_url(dest_url: &str, protocol: &str) -> TestResult {
+/// Test a TCP connection to where an RTMP output would publish. No further:
+/// a server may take a session with nothing published in it for a failed one.
+async fn test_rtmp_server(dest_url: &str) -> TestResult {
     let start = Instant::now();
-    let url = match url::Url::parse(dest_url) {
-        Ok(u) => u,
-        Err(e) => return TestResult::err(format!("Invalid {protocol} URL: {e}"), start.elapsed()),
+    let (host, port, ..) = match super::rtmp::client::parse_rtmp_url(dest_url) {
+        Ok(parsed) => parsed,
+        Err(e) => return TestResult::err(format!("{e:#}"), start.elapsed()),
     };
-    let host = url.host_str().unwrap_or("localhost");
-    let port = url.port().unwrap_or(1935);
-    let tcp_addr = format!("{host}:{port}");
-
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::TcpStream::connect(&tcp_addr),
-    )
-    .await
-    {
+    let unchecked = if dest_url.starts_with("rtmps://") { "; TLS and the certificate were not checked" } else { "" };
+    let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+    match tokio::time::timeout(Duration::from_secs(5), connect).await {
         Ok(Ok(_stream)) => TestResult::ok(
             "reachable",
-            format!("{protocol} server at {tcp_addr} is reachable (TCP connected)"),
+            format!("RTMP server at {host}:{port} is reachable (TCP connected{unchecked})"),
             start.elapsed(),
         ),
-        Ok(Err(e)) => TestResult::err(
-            format!("{protocol} server at {tcp_addr} unreachable: {e}"),
-            start.elapsed(),
-        ),
-        Err(_) => TestResult::err(
-            format!("{protocol} connection to {tcp_addr} timed out"),
-            start.elapsed(),
-        ),
+        Ok(Err(e)) => TestResult::err(format!("RTMP server at {host}:{port} unreachable: {e}"), start.elapsed()),
+        Err(_) => TestResult::err(format!("RTMP connection to {host}:{port} timed out"), start.elapsed()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_rtmp_output_is_tested_where_it_publishes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let plain = test_rtmp_server(&format!("rtmp://127.0.0.1:{port}/live")).await;
+        assert!(plain.success, "{}", plain.message);
+        let tls = test_rtmp_server(&format!("rtmps://127.0.0.1:{port}/live")).await;
+        assert!(tls.success && tls.message.contains("certificate were not checked"), "{}", tls.message);
+        // Whatever answers there, those are the ports asked.
+        for (url, at) in [("rtmp://127.0.0.1/live", "127.0.0.1:1935"), ("rtmps://127.0.0.1/live", "127.0.0.1:443")] {
+            let tested = test_rtmp_server(url).await;
+            assert!(tested.message.contains(at), "{}", tested.message);
+        }
+        // The output cannot publish without an app.
+        assert!(!test_rtmp_server(&format!("rtmp://127.0.0.1:{port}")).await.success);
     }
 }

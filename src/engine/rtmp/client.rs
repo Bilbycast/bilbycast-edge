@@ -61,7 +61,8 @@ pub struct RtmpConnectError {
 
 /// The failures [`RtmpConnectError`] distinguishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "tls"), expect(dead_code, reason = "two are found by a TLS handshake"))]
+// Two are found by a TLS handshake. The library exports the enum, the binary does not.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 pub enum RtmpFailureKind {
     /// The server rejected the `publish` command. Overwhelmingly this is a
     /// wrong / expired stream key, but it also covers a key already in use
@@ -380,7 +381,7 @@ const RTMPS: &str = "rtmps://";
 /// `rtmps`, where the URL names none. IPv6 hosts must be bracketed
 /// per RFC 3986 (`rtmp://[::1]:1935/live`). The stream key is NOT extracted
 /// from the URL here — it's a separate parameter.
-fn parse_rtmp_url(url: &str) -> Result<(String, u16, String, String)> {
+pub(crate) fn parse_rtmp_url(url: &str) -> Result<(String, u16, String, String)> {
     if !url.starts_with("rtmp://") && !url.starts_with(RTMPS) {
         anyhow::bail!("RTMP URL must start with rtmp:// or rtmps://");
     }
