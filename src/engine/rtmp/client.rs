@@ -380,11 +380,14 @@ async fn listen(mut inbound: Inbound, pings: mpsc::Sender<Ping>) -> anyhow::Erro
                     let _ = pings.try_send(Ping(*stamp));
                 }
             }
-            Ok(msg) => {
-                if let Some(code) = error_status(&msg) {
+            Ok(msg) if msg.msg_type == msg_type::COMMAND_AMF0 => {
+                let said = amf0::decode_all(&msg.payload).unwrap_or_default();
+                if let Some(code) = error_status(&said) {
+                    let code = if code.is_empty() { "an error status with no code" } else { code };
                     return anyhow::anyhow!("the server ended the publish: {code}");
                 }
             }
+            Ok(_) => {}
             Err(e) => break e,
         }
     };
@@ -403,20 +406,20 @@ async fn listen(mut inbound: Inbound, pings: mpsc::Sender<Ping>) -> anyhow::Erro
     }
 }
 
-/// The code of an `onStatus` of level `error`, unless it is of the server's
-/// own recording, which the publish outlives. Servers also answer
-/// `releaseStream` or `FCPublish` with an `_error` and take the publish.
-fn error_status(msg: &RtmpMessage) -> Option<String> {
-    if msg.msg_type != msg_type::COMMAND_AMF0 {
-        return None;
-    }
-    let values = amf0::decode_all(&msg.payload).ok()?;
-    let said = |name| values.get(3).and_then(|info| info.get_property(name)).and_then(|v| v.as_str());
-    let code = said("code").unwrap_or("an error status with no code");
-    let refused = values.first()?.as_str() == Some("onStatus")
-        && said("level") == Some("error")
-        && !code.starts_with("NetStream.Record.");
-    refused.then(|| code.to_string())
+/// The code, empty if it has none, of an `onStatus` that refuses the publish
+/// or ends it: one of level `error`, or from a server that leaves the level
+/// out, one whose code says so. One about the server's own recording does not:
+/// the publish outlives it. Servers also answer `releaseStream` or `FCPublish`
+/// with an `_error` and take the publish.
+fn error_status(said: &[Amf0Value]) -> Option<&str> {
+    let info = |name| said.get(3).and_then(|info| info.get_property(name)).and_then(|v| v.as_str());
+    let code = info("code").unwrap_or_default();
+    let error = match info("level") {
+        Some(level) => level == "error",
+        None => ["Error", "Reject", "BadName", "Denied", "Failed"].iter().any(|word| code.contains(word)),
+    };
+    let ends = said.first()?.as_str() == Some("onStatus") && error && !code.starts_with("NetStream.Record.");
+    ends.then_some(code)
 }
 
 impl Inbound {
@@ -468,31 +471,22 @@ impl Inbound {
         bail!("timed out waiting for createStream result");
     }
 
-    /// Wait for onStatus with NetStream.Publish.Start.
+    /// Wait for the server's onStatus on the publish: its start, or a refusal.
     async fn wait_for_publish_start(&mut self) -> Result<()> {
         for _ in 0..50 {
             let msg = self.next().await?;
             if msg.msg_type == msg_type::COMMAND_AMF0
                 && let Ok(values) = amf0::decode_all(&msg.payload) {
                     let cmd = values.first().and_then(|v| v.as_str()).unwrap_or("");
-                    if cmd == "onStatus" {
-                        // Check for success or error
-                        if let Some(info) = values.get(3) {
-                            let code = info.get_property("code")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if code == "NetStream.Publish.Start" {
-                                return Ok(());
-                            }
-                            if code.contains("Error") || code.contains("Reject") || code.contains("BadName") {
-                                return Err(RtmpConnectError {
-                                    kind: RtmpFailureKind::PublishRejected,
-                                    server_code: Some(code.to_string()),
-                                }
-                                .into());
-                            }
+                    if let Some(code) = error_status(&values) {
+                        return Err(RtmpConnectError {
+                            kind: RtmpFailureKind::PublishRejected,
+                            server_code: (!code.is_empty()).then(|| code.to_string()),
                         }
-                        // Some servers send onStatus without code, treat as success
+                        .into());
+                    }
+                    if cmd == "onStatus" {
+                        // Not only NetStream.Publish.Start: some servers send no code.
                         return Ok(());
                     }
                     if cmd == "_error" {
@@ -716,6 +710,54 @@ mod tests {
         says(3, msg_type::COMMAND_AMF0, &amf0::encode_values(&[text(command), Amf0Value::Number(0.0), Amf0Value::Null, info]))
     }
 
+    /// What comes of a session whose server answers the publish with an
+    /// `onStatus` of this information.
+    async fn answered(info: &[(&str, &str)]) -> Result<RtmpClient> {
+        let text = |s: &str| Amf0Value::String(s.into());
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let info = Amf0Value::Object(info.iter().map(|(name, value)| (name.to_string(), text(value))).collect());
+        let mut said = vec![0; 1 + 1536 + 1536];
+        said[0] = 3;
+        for command in [
+            vec![text("_result"), Amf0Value::Number(1.0)],
+            vec![text("_result"), Amf0Value::Number(4.0), Amf0Value::Null, Amf0Value::Number(1.0)],
+            vec![text("onStatus"), Amf0Value::Number(0.0), Amf0Value::Null, info],
+        ] {
+            said.extend(says(3, msg_type::COMMAND_AMF0, &amf0::encode_values(&command)));
+        }
+        far.write_all(&said).await.unwrap();
+        RtmpClient::start_publish(Box::new(near), "live".into(), "rtmp://h/live".into(), "k").await
+    }
+
+    /// Whatever its code: up to 0.119.0 one with none of `Error`, `Reject` and
+    /// `BadName` in it was taken for the start of the publish.
+    #[tokio::test]
+    async fn a_refused_publish_does_not_start() {
+        for info in [
+            &[("level", "error"), ("code", "NetStream.Publish.Denied")][..],
+            &[("level", "error"), ("code", "NetStream.Failed")],
+            &[("level", "error"), ("code", "Unheard.Of")],
+            &[("level", "error")],
+            &[("code", "NetStream.Publish.BadName")],
+            &[("code", "NetStream.Publish.Denied")],
+            &[("code", "NetStream.Failed")],
+        ] {
+            let e = answered(info).await.err().unwrap_or_else(|| panic!("{info:?} started the publish"));
+            let e = e.chain().find_map(|c| c.downcast_ref::<RtmpConnectError>()).unwrap();
+            assert_eq!(e.kind, RtmpFailureKind::PublishRejected);
+            let code = info.iter().find(|(name, _)| *name == "code").map(|(_, code)| *code);
+            assert_eq!(e.server_code.as_deref(), code);
+        }
+        for info in [
+            &[("level", "status"), ("code", "NetStream.Publish.Start")][..],
+            &[("code", "NetStream.Publish.Start")],
+            &[("level", "error"), ("code", "NetStream.Record.Failed")],
+            &[],
+        ] {
+            assert!(answered(info).await.is_ok(), "{info:?}");
+        }
+    }
+
     /// The server's word that it has 2.5 MB more.
     const ACKNOWLEDGEMENT: u8 = 3;
 
@@ -753,13 +795,14 @@ mod tests {
         assert_eq!(client.ping().await, None);
     }
 
-    /// Only an `onStatus` of level `error` ends a publish, or the connection
-    /// does. The next send says so.
+    /// Only an `onStatus` that is an error ends a publish, or the end of the
+    /// connection does. The next send says so.
     #[tokio::test(start_paused = true)]
     async fn a_publish_ends_when_the_server_ends_it() {
         let heard = async || tokio::time::sleep(Duration::from_millis(1)).await;
         let (mut client, mut far) = publishing();
         far.write_all(&status("onStatus", "status", "NetStream.Publish.Start")).await.unwrap();
+        far.write_all(&status("onStatus", "warning", "NetStream.Transcode.Failed")).await.unwrap();
         far.write_all(&status("_error", "error", "NetConnection.Call.Failed")).await.unwrap();
         far.write_all(&status("onStatus", "error", "NetStream.Record.Failed")).await.unwrap();
         heard().await;

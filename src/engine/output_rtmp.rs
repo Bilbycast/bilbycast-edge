@@ -7307,13 +7307,21 @@ mod silent_server_tests {
         Output { tx, events, cancel, task }
     }
 
-    /// Everything a server says to a publisher it accepts, from its handshake
-    /// to the word that the publish has started. The client reads it as it
-    /// comes to it, so a server can say it all at once.
+    /// Everything a server says to a publisher it accepts.
     async fn whole_answer() -> Vec<u8> {
+        answer("status", "NetStream.Publish.Start").await
+    }
+
+    /// Everything a server says to a publisher, from its handshake to the
+    /// `onStatus` of `level` and `code` on the publish. The client reads it as
+    /// it comes to it, so a server can say it all at once.
+    async fn answer(level: &str, code: &str) -> Vec<u8> {
         let mut said = vec![0; 1 + 1536 + 1536];
         said[0] = 3;
-        let status = Amf0Value::Object(vec![("code".into(), Amf0Value::String("NetStream.Publish.Start".into()))]);
+        let status = Amf0Value::Object(vec![
+            ("level".into(), Amf0Value::String(level.into())),
+            ("code".into(), Amf0Value::String(code.into())),
+        ]);
         for reply in [
             vec![Amf0Value::String("_result".into()), Amf0Value::Number(1.0)],
             vec![Amf0Value::String("_result".into()), Amf0Value::Number(4.0), Amf0Value::Null, Amf0Value::Number(1.0)],
@@ -7360,6 +7368,30 @@ mod silent_server_tests {
         // The attempts after it are not alarms of their own.
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert!(output.events.try_recv().is_err());
+        output.cancel.cancel();
+        output.task.await.unwrap();
+    }
+
+    /// Up to 0.119.0 this refusal was taken for the start of the publish: the
+    /// output showed connected, and sent its media to a server dropping it.
+    #[tokio::test]
+    async fn a_refused_stream_key_raises_one_critical() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut output = output_to(&server);
+        // Refused at every attempt, on a connection the server leaves open.
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let next = tokio::time::timeout(Duration::from_secs(20), server.accept()).await;
+            let (mut peer, _) = next.expect("the refusal was taken for a start").unwrap();
+            peer.write_all(&answer("error", "NetStream.Publish.Denied").await).await.unwrap();
+            peers.push(peer);
+        }
+        let event = output.events.try_recv().unwrap();
+        assert_eq!(event.severity, EventSeverity::Critical);
+        let details = event.details.unwrap();
+        assert_eq!(details["error_code"], "rtmp_publish_rejected");
+        assert_eq!(details["server_code"], "NetStream.Publish.Denied");
+        assert!(output.events.try_recv().is_err(), "an alarm or a recovery beside it");
         output.cancel.cancel();
         output.task.await.unwrap();
     }
