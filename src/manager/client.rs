@@ -8288,7 +8288,7 @@ mod config_diff_live_flow_tests {
     async fn dropping_the_on_air_input_reports_the_forced_take() {
         let fm = fm();
         let cfg = config(
-            vec![udp_input("a", 41801, true), udp_input("b", 41802, false)],
+            vec![udp_input("a", 31801, true), udp_input("b", 31802, false)],
             &["a", "b"],
         );
         start(&fm, &cfg).await;
@@ -8317,13 +8317,13 @@ mod config_diff_live_flow_tests {
     async fn same_address_swap_succeeds_via_the_deferred_retry() {
         let fm = fm();
         let mut cfg = config(
-            vec![udp_input("keep", 41811, true), udp_input("old", 41812, false)],
+            vec![udp_input("keep", 31811, true), udp_input("old", 31812, false)],
             &["keep", "old"],
         );
         start(&fm, &cfg).await;
 
         // 'new' wants exactly the port 'old' is holding.
-        cfg.inputs.push(udp_input("new", 41812, false));
+        cfg.inputs.push(udp_input("new", 31812, false));
 
         let outcome = diff_inputs(
             &fm,
@@ -8355,7 +8355,7 @@ mod config_diff_live_flow_tests {
     #[tokio::test]
     async fn absent_flow_is_reported_unreconciled_not_silently_empty() {
         let fm = fm();
-        let cfg = config(vec![udp_input("a", 41821, true)], &["a"]);
+        let cfg = config(vec![udp_input("a", 31821, true)], &["a"]);
         // Deliberately never started.
         let outcome = diff_inputs(&fm, "f1", &["a".to_string()], &cfg.inputs, &None).await;
         assert!(
@@ -8369,9 +8369,9 @@ mod config_diff_live_flow_tests {
     #[tokio::test]
     async fn adding_an_input_keeps_the_incumbent_on_air() {
         let fm = fm();
-        let mut cfg = config(vec![udp_input("a", 41831, true)], &["a"]);
+        let mut cfg = config(vec![udp_input("a", 31831, true)], &["a"]);
         start(&fm, &cfg).await;
-        cfg.inputs.push(udp_input("b", 41832, false));
+        cfg.inputs.push(udp_input("b", 31832, false));
 
         let outcome = diff_inputs(
             &fm,
@@ -9036,12 +9036,12 @@ mod update_input_restart_tests {
     /// rollback too.
     #[tokio::test]
     async fn an_edit_is_refused_without_touching_the_flow_while_starts_are_gated() {
-        let rig = running_flow(41870).await;
+        let rig = running_flow(31870).await;
         let before = rig.fm.get_runtime("f1").expect("the flow is running");
         rig.resources.resources_critical.store(true, Ordering::Relaxed);
 
         let err = rig
-            .update_input(41871)
+            .update_input(31871)
             .await
             .expect_err("an edit that cannot be applied must not ack success");
 
@@ -9051,13 +9051,13 @@ mod update_input_restart_tests {
             Arc::ptr_eq(&before, &after),
             "the flow must not have been stopped and restarted"
         );
-        assert_eq!(rig.configured_bind().await, "127.0.0.1:41870");
+        assert_eq!(rig.configured_bind().await, "127.0.0.1:31870");
         assert!(
-            std::net::UdpSocket::bind("127.0.0.1:41870").is_err(),
+            std::net::UdpSocket::bind("127.0.0.1:31870").is_err(),
             "input 'a' must still hold its port"
         );
         assert!(
-            !rig.persisted().is_some_and(|c| c.contains("41871")),
+            !rig.persisted().is_some_and(|c| c.contains("31871")),
             "config.json must not record an edit that was refused"
         );
         let _ = rig.fm.destroy_flow("f1").await;
@@ -13321,7 +13321,7 @@ mod failed_output_removal_tests {
     #[tokio::test]
     async fn a_passive_output_on_a_running_flow_is_not_attached() {
         let fm = fm();
-        let cfg = config(udp_input("a", 41901), udp_output("o", 41951, false));
+        let cfg = config(udp_input("a", 31901), udp_output("o", 31951, false));
         start(&fm, &cfg).await;
 
         assert_eq!(
@@ -13349,7 +13349,7 @@ mod failed_output_removal_tests {
     #[tokio::test]
     async fn an_output_the_runtime_still_holds_is_never_read_as_absent() {
         let fm = fm();
-        let cfg = config(udp_input("a", 41902), udp_output("o", 41952, true));
+        let cfg = config(udp_input("a", 31902), udp_output("o", 31952, true));
         start(&fm, &cfg).await;
 
         assert_eq!(
@@ -13411,7 +13411,7 @@ mod failed_output_removal_tests {
     #[tokio::test]
     async fn a_flow_being_torn_down_is_refused_even_when_disabled_in_config() {
         let fm = fm();
-        let cfg = config(udp_input("a", 41903), udp_output("o", 41953, true));
+        let cfg = config(udp_input("a", 31903), udp_output("o", 31953, true));
         start(&fm, &cfg).await;
 
         let runtime = fm.get_runtime("f1").expect("flow should be running");
@@ -13536,9 +13536,9 @@ mod output_diff_live_flow_tests {
     async fn a_running_flow_is_reconciled_in_place_and_defers_nothing() {
         let fm = fm();
         let cfg = config(
-            udp_input("a", 42001),
-            vec![udp_output("o1", 42051)],
-            vec![udp_output("o2", 42052)],
+            udp_input("a", 32001),
+            vec![udp_output("o1", 32051)],
+            vec![udp_output("o2", 32052)],
         );
         start(&fm, &cfg).await;
 
@@ -13566,9 +13566,9 @@ mod output_diff_live_flow_tests {
     async fn an_absent_flow_defers_the_whole_output_set_to_a_restart() {
         let fm = fm();
         let cfg = config(
-            udp_input("a", 42002),
-            vec![udp_output("o1", 42053)],
-            vec![udp_output("o2", 42054)],
+            udp_input("a", 32002),
+            vec![udp_output("o1", 32053)],
+            vec![udp_output("o2", 32054)],
         );
         // Deliberately never started, which is what mid-restart looks like
         // from the outside.
@@ -13589,7 +13589,7 @@ mod output_diff_live_flow_tests {
     #[tokio::test]
     async fn removing_the_last_output_from_an_absent_flow_still_escalates() {
         let fm = fm();
-        let cfg = config(udp_input("a", 42003), vec![udp_output("o1", 42055)], vec![]);
+        let cfg = config(udp_input("a", 32003), vec![udp_output("o1", 32055)], vec![]);
         let outcome = diff_outputs(&fm, "f1", &[], &cfg).await;
         assert!(
             outcome.deferred_to_restart,
@@ -13610,7 +13610,7 @@ mod output_diff_live_flow_tests {
     #[tokio::test]
     async fn a_flow_being_torn_down_defers_rather_than_reporting_an_empty_runtime() {
         let fm = fm();
-        let cfg = config(udp_input("a", 42004), vec![udp_output("o1", 42056)], vec![]);
+        let cfg = config(udp_input("a", 32004), vec![udp_output("o1", 32056)], vec![]);
         start(&fm, &cfg).await;
 
         let runtime = fm.get_runtime("f1").expect("flow should be running");
@@ -18031,7 +18031,7 @@ mod take_refusal_tests {
     #[tokio::test]
     async fn a_refused_take_acks_its_code_and_records_nothing() {
         let fm = super::output_diff_live_flow_tests::fm();
-        let cfg = switched(42170);
+        let cfg = switched(32170);
         let runtime = fm.create_flow(cfg.resolve_flow(&cfg.flows[0]).expect("resolve")).await.expect("f1");
         let tm = Arc::new(TunnelManager::new(fm.event_sender().clone()));
         let cfg = Arc::new(RwLock::new(cfg));

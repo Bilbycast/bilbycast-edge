@@ -8727,7 +8727,7 @@ mod assembly_plan_tests {
         }))
         .expect("flow fixture");
         let cfg = AppConfig {
-            inputs: vec![input("in-a", 41891), input("in-b", 41892)],
+            inputs: vec![input("in-a", 31891), input("in-b", 31892)],
             flows: vec![flow],
             ..Default::default()
         };
@@ -8766,19 +8766,19 @@ mod assembly_plan_tests {
         let inputs = vec![
             input(serde_json::json!({
                 "id": "rtp-100", "name": "rtp-100", "type": "rtp",
-                "bind_addr": "127.0.0.1:41893", "ingress_dejitter_ms": 100
+                "bind_addr": "127.0.0.1:31893", "ingress_dejitter_ms": 100
             })),
             input(serde_json::json!({
                 "id": "rtp-2000", "name": "rtp-2000", "type": "rtp",
-                "bind_addr": "127.0.0.1:41894", "ingress_dejitter_ms": 2000
+                "bind_addr": "127.0.0.1:31894", "ingress_dejitter_ms": 2000
             })),
             input(serde_json::json!({
-                "id": "rist", "name": "rist", "type": "rist", "bind_addr": "127.0.0.1:41896"
+                "id": "rist", "name": "rist", "type": "rist", "bind_addr": "127.0.0.1:31896"
             })),
             input(serde_json::json!({
                 "id": "rtp-pd", "name": "rtp-pd", "type": "rtp",
-                "bind_addr": "127.0.0.1:41898", "ingress_dejitter_ms": 100,
-                "redundancy": { "bind_addr": "127.0.0.1:41899", "path_differential_ms": 200 }
+                "bind_addr": "127.0.0.1:31898", "ingress_dejitter_ms": 100,
+                "redundancy": { "bind_addr": "127.0.0.1:31899", "path_differential_ms": 200 }
             })),
         ];
         let leg =

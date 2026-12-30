@@ -2173,16 +2173,16 @@ mod tests {
         let fm = make_fm();
         let main = serde_json::json!({
             "id": "main", "name": "main", "active": true,
-            "type": "udp", "bind_addr": "127.0.0.1:41871"
+            "type": "udp", "bind_addr": "127.0.0.1:31884"
         });
         let backup = |kind: &str| match kind {
             "srt" => serde_json::json!({
                 "id": "backup", "name": "backup", "type": "srt",
-                "mode": "listener", "local_addr": "127.0.0.1:41872"
+                "mode": "listener", "local_addr": "127.0.0.1:31885"
             }),
             _ => serde_json::json!({
                 "id": "backup", "name": "backup", "type": "udp",
-                "bind_addr": "127.0.0.1:41873"
+                "bind_addr": "127.0.0.1:31886"
             }),
         };
         let cfg = crate::config::models::AppConfig {
@@ -2299,9 +2299,9 @@ mod tests {
         });
         let cfg = crate::config::models::AppConfig {
             inputs: vec![
-                udp("in-c", 41981),
-                udp("in-a", 41982),
-                udp("in-b", 41983),
+                udp("in-c", 31981),
+                udp("in-a", 31982),
+                udp("in-b", 31983),
             ],
             flows: vec![serde_json::from_value(flow).expect("flow fixture")],
             ..Default::default()
@@ -2451,10 +2451,10 @@ mod tests {
         let cfg = crate::config::models::AppConfig {
             inputs: vec![
                 input(serde_json::json!({
-                    "id": "in-wide", "name": "in-wide", "type": "udp", "bind_addr": "127.0.0.1:41946"
+                    "id": "in-wide", "name": "in-wide", "type": "udp", "bind_addr": "127.0.0.1:31946"
                 })),
                 input(serde_json::json!({
-                    "id": "in-ok", "name": "in-ok", "type": "udp", "bind_addr": "127.0.0.1:41947"
+                    "id": "in-ok", "name": "in-ok", "type": "udp", "bind_addr": "127.0.0.1:31947"
                 })),
             ],
             flows: vec![flow("wide", "in-wide", 34), flow("ok", "in-ok", 2)],
@@ -2539,7 +2539,7 @@ mod tests {
         });
         let cfg = crate::config::models::AppConfig {
             inputs: vec![input(serde_json::json!({
-                "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:41937"
+                "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:31937"
             }))],
             flows: vec![serde_json::from_value(flow).expect("flow fixture")],
             ..Default::default()
@@ -2625,7 +2625,7 @@ mod tests {
         });
         let cfg = crate::config::models::AppConfig {
             inputs: vec![input(serde_json::json!({
-                "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:41936"
+                "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:31936"
             }))],
             flows: vec![serde_json::from_value(flow).expect("flow fixture")],
             ..Default::default()
@@ -2818,7 +2818,7 @@ mod tests {
         let slots = [switch_source(&legs, 256), switch_source(&legs, 257)];
         let assembly = assembly_of("a", &slots);
         let runtime = fm
-            .create_flow(assembled_flow(42101, &legs, "a", &assembly))
+            .create_flow(assembled_flow(32101, &legs, "a", &assembly))
             .await
             .expect("two encoders, switched as one");
         let checks = {
@@ -2843,7 +2843,7 @@ mod tests {
             (pinned, "a", 513),
         ] {
             let runtime = fm
-                .create_flow(assembled_flow(42101, &legs, "b", &assembly))
+                .create_flow(assembled_flow(32101, &legs, "b", &assembly))
                 .await
                 .expect("a start on the other leg");
             let mut out = runtime.broadcast_tx.subscribe();
@@ -2892,7 +2892,7 @@ mod tests {
         let legs = ["a", "b"];
         let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
         let runtime = fm
-            .create_flow(assembled_flow(42160, &legs, "a", &assembly))
+            .create_flow(assembled_flow(32154, &legs, "a", &assembly))
             .await
             .expect("a switched program");
         let catalogue = runtime.stats.per_input_counters.get("b").expect("b's counters").psi_catalog.clone();
@@ -2937,7 +2937,7 @@ mod tests {
         let legs = ["a", "c"];
         let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
         let runtime = fm
-            .create_flow(assembled_flow(42180, &["a"], "a", &assembly))
+            .create_flow(assembled_flow(32180, &["a"], "a", &assembly))
             .await
             .expect("a switched program, c not yet a member");
         let checks = {
@@ -2945,7 +2945,7 @@ mod tests {
             async move {
                 plays(&runtime, &["a"]).await;
                 let c = input(serde_json::json!({
-                    "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:42182"
+                    "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:32182"
                 }));
                 fm.add_input("f1", c).await.expect("c joins");
                 let catalogue =
@@ -2986,7 +2986,7 @@ mod tests {
         let legs = ["a", "c"];
         let assembly = assembly_of("a", &[switch_source(&legs, 256), switch_source(&legs, 257)]);
         let runtime = fm
-            .create_flow(assembled_flow(42200, &["a"], "a", &assembly))
+            .create_flow(assembled_flow(32200, &["a"], "a", &assembly))
             .await
             .expect("a switched program, c not yet a member");
         let checks = {
@@ -2994,7 +2994,7 @@ mod tests {
             async move {
                 plays(&runtime, &["a"]).await;
                 let c = input(serde_json::json!({
-                    "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:42202"
+                    "id": "c", "name": "c", "type": "udp", "bind_addr": "127.0.0.1:32202"
                 }));
                 fm.add_input("f1", c).await.expect("c joins");
                 let catalogue =
@@ -3046,7 +3046,7 @@ mod tests {
         use crate::engine::ts_parse::extract_pes_pts;
         use std::time::Duration;
         let (fm, mut events) = make_fm_with_events();
-        let port = 42210;
+        let port = 32210;
         let (b_port, c_port) = (port + 1, port + 2);
         let hitless = serde_json::json!({
             "type": "hitless", "stall_ms": 100,
@@ -3159,7 +3159,7 @@ mod tests {
     #[tokio::test]
     async fn a_hitless_leg_hot_added_under_its_slot_is_rolled_back() {
         let (fm, _events) = make_fm_with_events();
-        let port = 42220;
+        let port = 32220;
         let hitless = serde_json::json!({
             "type": "hitless", "primary": pid_source("b", 257), "backup": pid_source("c", 257)
         });
@@ -3215,7 +3215,7 @@ mod tests {
         for (assembly, slot_input, reference_input, take) in
             [(pinned, "b", "a", None), (beside, "a", "b", Some("b"))]
         {
-            let err = match fm.create_flow(assembled_flow(42104, &["a", "b"], "a", &assembly)).await {
+            let err = match fm.create_flow(assembled_flow(32104, &["a", "b"], "a", &assembly)).await {
                 Ok(_) => {
                     let _ = fm.destroy_flow("f1").await;
                     panic!("two clocks in one program start");
@@ -3245,7 +3245,7 @@ mod tests {
         let legs = ["a", "b"];
         let pair = vec![switch_source(&legs, 256), switch_source(&legs, 257)];
         let runtime = fm
-            .create_flow(assembled_flow(42107, &legs, "a", &assembly_of("a", &pair)))
+            .create_flow(assembled_flow(32107, &legs, "a", &assembly_of("a", &pair)))
             .await
             .expect("create_flow");
         let checks = {
@@ -3361,7 +3361,7 @@ mod tests {
         let (fm, mut events) = make_fm_with_events();
         let on = |id: &str| assembly_of(id, &[pid_source(id, 256), pid_source(id, 257)]);
         let runtime = fm
-            .create_flow(assembled_flow(42120, &["a", "b"], "a", &on("a")))
+            .create_flow(assembled_flow(32120, &["a", "b"], "a", &on("a")))
             .await
             .expect("create_flow");
         let checks = {
@@ -3444,7 +3444,7 @@ mod tests {
         use std::time::Duration;
         let fm = make_fm();
         let on = |id: &str| assembly_of(id, &[pid_source(id, 256), pid_source(id, 257)]);
-        let port = 42140;
+        let port = 32140;
         let runtime = fm
             .create_flow(assembled_flow(port, &["a", "b"], "a", &on("a")))
             .await
@@ -3504,7 +3504,7 @@ mod tests {
     async fn a_plan_on_a_hosted_input_holds_its_demuxer() {
         use std::time::Duration;
         let fm = make_fm();
-        let (port, host_port) = (42130, 42132);
+        let (port, host_port) = (32130, 32132);
         let udp = |id: &str, port: u16| {
             input(serde_json::json!({
                 "id": id, "name": id, "active": id != "b", "type": "udp",
@@ -3714,8 +3714,8 @@ mod tests {
     #[tokio::test]
     async fn an_assembled_flow_started_before_its_host_plays_it_once_the_host_starts() {
         let fm = make_fm();
-        let host_port = 42162;
-        let (assembled, host) = on_a_hosted_input(42160, host_port);
+        let host_port = 32162;
+        let (assembled, host) = on_a_hosted_input(32160, host_port);
         let runtime = fm.create_flow(assembled).await.expect("create_flow");
         let checks = tokio::spawn({
             let fm = fm.clone();
@@ -3745,8 +3745,8 @@ mod tests {
         use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
         use std::time::Duration;
         let fm = make_fm();
-        let host_port = 42166;
-        let (assembled, host) = on_a_hosted_input(42164, host_port);
+        let host_port = 32166;
+        let (assembled, host) = on_a_hosted_input(32164, host_port);
         let runtime = fm.create_flow(assembled).await.expect("create_flow");
         let checks = tokio::spawn({
             let fm = fm.clone();
@@ -3789,8 +3789,8 @@ mod tests {
     #[tokio::test]
     async fn a_host_restart_brings_the_slots_on_its_input_back_with_no_swap() {
         let fm = make_fm();
-        let host_port = 42152;
-        let (assembled, host) = on_a_hosted_input(42150, host_port);
+        let host_port = 32152;
+        let (assembled, host) = on_a_hosted_input(32150, host_port);
         fm.create_flow(host.clone()).await.expect("host");
         let runtime = fm.create_flow(assembled).await.expect("create_flow");
         let checks = tokio::spawn({
@@ -3830,7 +3830,7 @@ mod tests {
     async fn an_input_coming_up_is_not_taken_by_its_own_flow_as_another_flows() {
         use std::time::Duration;
         let fm = make_fm();
-        let (assembled, _) = on_a_hosted_input(42180, 42182);
+        let (assembled, _) = on_a_hosted_input(32184, 32186);
         let runtime = fm.create_flow(assembled).await.expect("create_flow");
         let checks = tokio::spawn({
             let fm = fm.clone();
@@ -3865,7 +3865,7 @@ mod tests {
         use crate::engine::ts_test_fixtures::{packetize_sections, pat_section, pmt_section};
         use std::time::Duration;
         let fm = make_fm();
-        let (port, host_port) = (42190, 42192);
+        let (port, host_port) = (32190, 32192);
         let udp = |id: &str, port: u16| {
             input(serde_json::json!({
                 "id": id, "name": id, "active": true, "type": "udp",
@@ -3979,7 +3979,7 @@ mod tests {
             }),
         ]);
         let runtime = fm
-            .create_flow(assembled_flow(42123, &["a", "b", "c"], "a", &mpts(&[&first, &switched, &merged])))
+            .create_flow(assembled_flow(32123, &["a", "b", "c"], "a", &mpts(&[&first, &switched, &merged])))
             .await
             .expect("create_flow");
         let checks = {
@@ -4033,7 +4033,7 @@ mod tests {
         let assembly = assembly_of("a", &[aligned(256), aligned(257)]);
         for (webrtc, reason) in [(true, "no_aligned_pes_reference"), (false, "independent_clocks")] {
             let (fm, mut events) = make_fm_with_events();
-            let mut resolved = assembled_flow(42110, &legs, "a", &assembly);
+            let mut resolved = assembled_flow(32110, &legs, "a", &assembly);
             for def in resolved.inputs.iter_mut().filter(|_| webrtc) {
                 *def = input(serde_json::json!({
                     "id": def.id, "name": def.id, "active": def.active, "type": "webrtc"
@@ -4079,13 +4079,13 @@ mod tests {
         let fixed = assembly_of("a", &[pid_source("a", 256), pid_source("c", 257)]);
         for (assembly, joins) in [(beside, false), (as_one, true), (fixed, true)] {
             let (fm, mut events) = make_fm_with_events();
-            fm.create_flow(assembled_flow(42113, &["a"], "a", &assembly))
+            fm.create_flow(assembled_flow(32113, &["a"], "a", &assembly))
                 .await
                 .expect("another flow's input is not judged");
             let checks = {
                 let fm = fm.clone();
                 async move {
-                    let added = fm.add_input("f1", c(42116)).await;
+                    let added = fm.add_input("f1", c(32116)).await;
                     let mut members = fm.running_input_ids("f1").await.expect("running");
                     members.sort();
                     let raised = mismatches(&mut events);
@@ -4128,7 +4128,7 @@ mod tests {
         };
         let (fm, mut events) = make_fm_with_events();
         let mut resolved =
-            assembled_flow(42117, &["a"], "a", &assembly_of("a", &[aligned(256), aligned(257)]));
+            assembled_flow(32117, &["a"], "a", &assembly_of("a", &[aligned(256), aligned(257)]));
         resolved.inputs = vec![webrtc("a")];
         let runtime = fm.create_flow(resolved).await.expect("create_flow");
         let checks = {
@@ -4186,7 +4186,7 @@ mod tests {
         });
         let cfg = crate::config::models::AppConfig {
             inputs: vec![input(serde_json::json!({
-                "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:41938"
+                "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:31938"
             }))],
             flows: vec![serde_json::from_value(flow).expect("flow fixture")],
             ..Default::default()
@@ -4307,10 +4307,10 @@ mod tests {
         let cfg = crate::config::models::AppConfig {
             inputs: vec![
                 input(serde_json::json!({
-                    "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:41939"
+                    "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:31939"
                 })),
-                rtp("rtp-100", 41940, 100),
-                rtp("rtp-2000", 41941, 2000),
+                rtp("rtp-100", 31940, 100),
+                rtp("rtp-2000", 31941, 2000),
             ],
             flows: vec![
                 flow("f1", "in-c", Some(assembly(false))),
@@ -4398,10 +4398,10 @@ mod tests {
         let mut cfg = crate::config::models::AppConfig {
             inputs: vec![
                 input(serde_json::json!({
-                    "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:41942"
+                    "id": "in-c", "name": "in-c", "type": "udp", "bind_addr": "127.0.0.1:31942"
                 })),
-                rtp("rtp-p", 41943, 100),
-                rtp("rtp-b", 41944, 2000),
+                rtp("rtp-p", 31943, 100),
+                rtp("rtp-b", 31944, 2000),
             ],
             flows: vec![
                 flow("f1", "in-c", Some(assembly(false))),
@@ -4430,7 +4430,7 @@ mod tests {
                 assert_eq!(lag().await, Duration::from_millis(1_900), "as the hosts run");
 
                 // The config now says rtp-p would hold 300 ms; it runs on 100.
-                cfg.inputs[1] = rtp("rtp-p", 41943, 300);
+                cfg.inputs[1] = rtp("rtp-p", 31943, 300);
                 let wanted = assembly(true);
                 let leg_holds = crate::engine::ts_es_hitless::LegHolds::of(&wanted, &cfg);
                 let mut swap = runtime.begin_assembly_swap().await;
@@ -4445,7 +4445,7 @@ mod tests {
 
                 // host-p is started again on its edit, now 600 ms.
                 fm.destroy_flow("host-p").await.expect("stop host-p");
-                cfg.inputs[1] = rtp("rtp-p", 41943, 600);
+                cfg.inputs[1] = rtp("rtp-p", 31943, 600);
                 fm.create_flow(cfg.resolve_flow(&cfg.flows[1]).expect("resolve"))
                     .await
                     .expect("host-p again");
@@ -4512,12 +4512,12 @@ mod tests {
         };
         let cfg = crate::config::models::AppConfig {
             inputs: vec![
-                udp("f1-a", 41971),
-                udp("f1-b", 41972),
-                udp("f1-c", 41973),
-                udp("f2-a", 41974),
-                udp("f2-b", 41975),
-                udp("f2-c", 41976),
+                udp("f1-a", 31971),
+                udp("f1-b", 31972),
+                udp("f1-c", 31973),
+                udp("f2-a", 31974),
+                udp("f2-b", 31975),
+                udp("f2-c", 31976),
             ],
             flows: vec![flow("f1"), flow("f2")],
             ..Default::default()
@@ -4624,7 +4624,7 @@ mod tests {
             }))
         };
         let cfg = crate::config::models::AppConfig {
-            inputs: vec![srt("spare", 41961, true), srt("cam", 41962, false)],
+            inputs: vec![srt("spare", 31961, true), srt("cam", 31962, false)],
             flows: vec![serde_json::from_value(serde_json::json!({
                 "id": "f1", "name": "f1", "input_ids": ["spare", "cam"], "output_ids": [],
                 "assembly": {
@@ -4705,7 +4705,7 @@ mod tests {
     #[tokio::test]
     async fn every_flow_stops_at_once() {
         let fm = make_fm();
-        for (i, port) in [42371u16, 42372, 42373].into_iter().enumerate() {
+        for (i, port) in [32371u16, 32372, 32373].into_iter().enumerate() {
             start_a_flow_slow_to_stop(&fm, &format!("slow-{i}"), port).await;
         }
         let started = std::time::Instant::now();
@@ -4723,7 +4723,7 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_waits_on_its_flows_no_longer_than_its_budget() {
         let fm = make_fm();
-        start_a_flow_slow_to_stop(&fm, "slow", 42374).await;
+        start_a_flow_slow_to_stop(&fm, "slow", 32374).await;
         let started = std::time::Instant::now();
         assert!(!fm.stop_all_within(std::time::Duration::from_millis(200)).await);
         let took = started.elapsed();

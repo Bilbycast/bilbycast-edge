@@ -884,8 +884,8 @@ mod tests {
     #[tokio::test]
     async fn multicast_same_port_different_groups_isolated() {
         // The cross-delivery scenario needs both sockets on one port, so a
-        // fixed (PID-salted) port instead of an ephemeral one.
-        let port = 50000 + (std::process::id() % 10000) as u16;
+        // fixed (PID-salted) port, below those the kernel hands out.
+        let port = 21000 + (std::process::id() % 6000) as u16;
         let group_a: Ipv4Addr = "239.255.77.10".parse().unwrap();
         let group_b: Ipv4Addr = "239.255.77.11".parse().unwrap();
         let sock_a = bind_udp_input(&format!("{group_a}:{port}"), Some("127.0.0.1"), None, None)

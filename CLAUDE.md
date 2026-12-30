@@ -14,6 +14,7 @@ cargo build                    # Debug build (default features only, see below)
 cargo build --release          # Optimized release build (default features only)
 cargo test                     # Run all tests
 cargo test <test_name>         # Run a single test
+#   A port a test names is below 32768, where the kernel hands none out, and no other test's.
 ```
 
 Default features are `tls`, `webrtc`, `fdk-aac`, `media-codecs`, `replay`, `display` (`Cargo.toml`) — **not** "all features". A default build carries no video encoder, no hardware decoder, no multiviewer, no MXL and no SDI; the three published artefacts add those explicitly. Canonical table: the root `CLAUDE.md` feature-flag list.

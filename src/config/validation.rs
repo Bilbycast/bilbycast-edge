@@ -12340,7 +12340,7 @@ pub(crate) mod tests {
                 }))
                 .unwrap(),
                 serde_json::from_value(json!({
-                    "id": "in-ok", "name": "in-ok", "type": "udp", "bind_addr": "127.0.0.1:41880",
+                    "id": "in-ok", "name": "in-ok", "type": "udp", "bind_addr": "127.0.0.1:31880",
                     "audio_encode": { "codec": "aac_lc", "channels": 8 }, "transcode": { "channels": 6 }
                 }))
                 .unwrap(),
@@ -12415,7 +12415,7 @@ pub(crate) mod tests {
 
         let mut config = crate::config::models::AppConfig {
             inputs: vec![serde_json::from_value(serde_json::json!({
-                "id": "hitless:cam1", "name": "cam1", "type": "udp", "bind_addr": "127.0.0.1:41879"
+                "id": "hitless:cam1", "name": "cam1", "type": "udp", "bind_addr": "127.0.0.1:31879"
             }))
             .expect("input fixture")],
             ..Default::default()

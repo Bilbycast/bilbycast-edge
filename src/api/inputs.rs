@@ -353,9 +353,9 @@ mod update_input_tests {
     #[tokio::test]
     async fn post_refuses_a_reserved_input_id() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 41877)]).await;
+        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 31877)]).await;
         let post =
-            |id: &str| create_input(State(state.clone()), RequireAdmin, Json(udp_input(id, 41878)));
+            |id: &str| create_input(State(state.clone()), RequireAdmin, Json(udp_input(id, 31878)));
 
         let refused = post("hitless:cam1").await;
         assert!(
@@ -378,7 +378,7 @@ mod update_input_tests {
     #[tokio::test]
     async fn post_and_put_refuse_an_unplayable_rtsp_input() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 41871)]).await;
+        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 31871)]).await;
         let rtsp = |url: &str, timeout_secs: u64| {
             input(serde_json::json!({
                 "id": "cam", "name": "cam", "type": "rtsp", "rtsp_url": url, "timeout_secs": timeout_secs
@@ -423,7 +423,7 @@ mod update_input_tests {
     #[tokio::test]
     async fn post_refuses_an_unsequenced_leg_a_seq_aware_slot_names() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 41879)]).await;
+        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 31879)]).await;
         let pid = |input_id: &str| {
             serde_json::json!({ "type": "pid", "input_id": input_id, "source_pid": 256 })
         };
@@ -446,7 +446,7 @@ mod update_input_tests {
 
         let srt = input(serde_json::json!({
             "id": "leg-b", "name": "leg-b", "type": "srt", "mode": "listener",
-            "local_addr": "127.0.0.1:41880"
+            "local_addr": "127.0.0.1:31880"
         }));
         let refused = post(srt).await;
         assert!(
@@ -455,7 +455,7 @@ mod update_input_tests {
         );
         assert!(!state.config.read().await.inputs.iter().any(|i| i.id == "leg-b"));
         let rtp = input(serde_json::json!({
-            "id": "leg-b", "name": "leg-b", "type": "rtp", "bind_addr": "127.0.0.1:41881"
+            "id": "leg-b", "name": "leg-b", "type": "rtp", "bind_addr": "127.0.0.1:31881"
         }));
         assert!(post(rtp).await.is_ok(), "an RTP leg does");
         let _ = state.flow_manager.destroy_flow("f1").await;
@@ -466,21 +466,21 @@ mod update_input_tests {
     #[tokio::test]
     async fn put_refuses_an_edit_its_flow_cannot_restart_on() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 41872)]).await;
-        let _held = std::net::UdpSocket::bind("127.0.0.1:41873").expect("hold the port");
+        let (state, _events) = running_flow(dir.path(), vec![udp_input("a", 31872)]).await;
+        let _held = std::net::UdpSocket::bind("127.0.0.1:31873").expect("hold the port");
 
-        let refused = put(&state, udp_input("a", 41873)).await;
+        let refused = put(&state, udp_input("a", 31873)).await;
 
         assert!(
             matches!(refused, Err(ApiError::Conflict(_))),
             "an edit the flow cannot run on must be refused with 409"
         );
-        assert_eq!(bind_of(&state.config.read().await.inputs[0]), "127.0.0.1:41872");
+        assert_eq!(bind_of(&state.config.read().await.inputs[0]), "127.0.0.1:31872");
         let running = state.flow_manager.get_runtime("f1").expect("the flow is running");
-        assert_eq!(bind_of(&running.config.inputs[0]), "127.0.0.1:41872");
+        assert_eq!(bind_of(&running.config.inputs[0]), "127.0.0.1:31872");
         assert!(
             !std::fs::read_to_string(dir.path().join("config.json"))
-                .is_ok_and(|saved| saved.contains("41873")),
+                .is_ok_and(|saved| saved.contains("31873")),
             "config.json must not record an edit that was refused"
         );
         let _ = state.flow_manager.destroy_flow("f1").await;
@@ -497,17 +497,17 @@ mod update_input_tests {
             "id": "w", "name": "w", "type": "webrtc", "bearer_token": "whip-token"
         }));
         let (state, _events) =
-            running_flow(dir.path(), vec![udp_input("a", 41874), whip]).await;
+            running_flow(dir.path(), vec![udp_input("a", 31874), whip]).await;
         let registry = state.webrtc_sessions.clone().expect("registry");
         assert_eq!(registry.bearer_token(Signalling::Whip, "f1").as_deref(), Some("whip-token"));
 
-        let saved = put(&state, udp_input("a", 41875))
+        let saved = put(&state, udp_input("a", 31875))
             .await
             .unwrap_or_else(|_| panic!("an edit the flow runs on must be applied"));
 
-        assert_eq!(bind_of(&saved), "127.0.0.1:41875");
+        assert_eq!(bind_of(&saved), "127.0.0.1:31875");
         let running = state.flow_manager.get_runtime("f1").expect("the flow is running");
-        assert_eq!(bind_of(&running.config.inputs[0]), "127.0.0.1:41875");
+        assert_eq!(bind_of(&running.config.inputs[0]), "127.0.0.1:31875");
         assert_eq!(
             registry.bearer_token(Signalling::Whip, "f1").as_deref(),
             Some("whip-token"),
