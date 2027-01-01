@@ -300,7 +300,7 @@ async fn bind_multicast_input(
             let iface = parse_interface_v4(interface_addr)?;
             let source = parse_source_v4(src_str)?;
             socket
-                .join_ssm_v4(&group, &source, &iface)
+                .join_ssm_v4(&source, &group, &iface)
                 .with_context(|| {
                     format!("Failed to join SSM ({source}, {group}) on interface {iface}")
                 })?;
@@ -940,25 +940,51 @@ mod tests {
         assert!(!got_b.is_empty(), "socket B received nothing while A did");
     }
 
-    /// SSM IPv4 join via socket2 — uses the loopback group 232.0.0.1 and
-    /// source 127.0.0.1 against an unbound socket (we just need setsockopt
-    /// to succeed; no actual traffic flow). Skipped if the OS rejects (e.g.
-    /// loopback iface lacks multicast — rare but possible).
+    /// An IPv4 SSM join admits its own source's datagrams and no other's.
+    /// Up to v0.119.0 the group and the source were passed the wrong way
+    /// round, so the kernel refused every IPv4 join (`EINVAL`) and the input
+    /// never started. Linux: it sends from two addresses of 127.0.0.0/8.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn ssm_v4_join_setsockopt_succeeds_on_loopback() {
-        let bind = "232.0.0.1:0";
-        let res = bind_udp_input(bind, Some("127.0.0.1"), Some("127.0.0.2"), None).await;
-        match res {
-            Ok(_) => {}
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("Failed to join SSM") {
-                    eprintln!("ssm_v4 join failed (expected on some kernels): {msg}");
-                } else {
-                    panic!("unexpected error from bind_udp_input: {msg}");
-                }
+    async fn ssm_v4_input_receives_only_its_source() {
+        let port = 27100 + (std::process::id() % 5000) as u16;
+        let group: Ipv4Addr = "232.255.77.12".parse().unwrap();
+        let ssm = bind_udp_input(&format!("{group}:{port}"), Some("127.0.0.1"), Some("127.0.0.2"), None)
+            .await
+            .expect("SSM join");
+        // The same group from any source: says whether loopback multicast
+        // works on this host at all.
+        let asm = bind_udp_input(&format!("{group}:{port}"), Some("127.0.0.1"), None, None)
+            .await
+            .expect("ASM join");
+
+        for source in ["127.0.0.2", "127.0.0.3"] {
+            let sender = tokio::net::UdpSocket::bind(format!("{source}:0")).await.unwrap();
+            let sref = socket2::SockRef::from(&sender);
+            sref.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
+            sref.set_multicast_loop_v4(true).unwrap();
+            for _ in 0..5 {
+                sender.send_to(source.as_bytes(), (group, port)).await.unwrap();
             }
         }
+
+        async fn drain(sock: &UdpSocket) -> Vec<String> {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 64];
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), sock.recv_from(&mut buf)).await
+            {
+                got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            got
+        }
+        let any_source = drain(&asm).await;
+        let got = drain(&ssm).await;
+        if any_source.is_empty() {
+            eprintln!("loopback multicast unavailable in this environment; skipping the delivery check");
+            return;
+        }
+        assert_eq!(got, vec!["127.0.0.2"; 5]);
     }
 }
 

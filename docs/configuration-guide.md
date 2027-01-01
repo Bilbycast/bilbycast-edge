@@ -1192,6 +1192,8 @@ Setting `source_addr` switches the join to **SSM** (`(S,G)`, RFC 3678). Benefits
 
 SSM works on any multicast group; the kernel doesn't enforce the IANA SSM ranges (232.0.0.0/8 for IPv4, ff3x::/32 for IPv6). The IPv6 SSM join uses `MCAST_JOIN_SOURCE_GROUP` (Linux + macOS only — other targets fail with a clear error).
 
+Through v0.119.0 an IPv4 SSM join passed the group and the source the wrong way round: the kernel refused it and the input did not start. IPv6 was not affected.
+
 For SMPTE 2022-7 dual-leg inputs, each leg has its own `source_addr` field — real Red/Blue plants typically have different source IPs per network. Set `source_addr` on the parent input for the primary (Red) leg, and `redundancy.source_addr` for the secondary (Blue) leg.
 
 ### RIST Input
