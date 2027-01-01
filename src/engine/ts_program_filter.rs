@@ -5,9 +5,10 @@
 //!
 //! Used by every TS-native output (UDP / RTP / SRT / HLS) and by the
 //! thumbnail generator. Reads the PAT to discover the target program's
-//! PMT PID, parses that PMT to derive the set of allowed elementary
-//! stream PIDs (plus PCR PID), and rewrites the PAT into a single-program
-//! form. All other TS packets are dropped silently.
+//! PMT PID, parses that PMT (however many packets it takes) to derive the
+//! set of allowed elementary stream PIDs (plus PCR PID), and rewrites the
+//! PAT into a single-program form. All other TS packets are dropped
+//! silently.
 //!
 //! The filter is byte-level: it consumes a stream of 188-byte TS packets
 //! and emits another stream of 188-byte TS packets. It does not touch
@@ -47,6 +48,10 @@ pub struct TsProgramFilter {
     last_pat_version: Option<u8>,
     /// Last PMT version we processed for the target program.
     last_pmt_version: Option<u8>,
+    /// Collects the sections on the target PMT PID across packets: a
+    /// broadcast PMT past ~180 bytes (a dozen ES with language, AC-3,
+    /// teletext or subtitle descriptors) does not fit in one.
+    pmt_asm: SectionAssembler,
     /// Continuity counter for our synthetic PAT packets (0..16).
     synthetic_pat_cc: u8,
     /// transport_stream_id carried into our synthetic PAT (taken from the
@@ -67,6 +72,7 @@ impl TsProgramFilter {
             allowed_pids: HashSet::new(),
             last_pat_version: None,
             last_pmt_version: None,
+            pmt_asm: SectionAssembler::new(),
             synthetic_pat_cc: 0,
             transport_stream_id: 0x0001,
             cached_pat: None,
@@ -111,9 +117,7 @@ impl TsProgramFilter {
             // PMT for the target program — parse to update allowed_pids,
             // then pass through unchanged.
             if Some(pid) == self.target_pmt_pid {
-                if ts_pusi(pkt) {
-                    self.handle_pmt(pkt);
-                }
+                self.handle_pmt(pkt);
                 out.extend_from_slice(pkt);
                 continue;
             }
@@ -175,7 +179,7 @@ impl TsProgramFilter {
     fn handle_pat(&mut self, pkt: &[u8]) {
         // A PAT announcing the next one (`current_next_indicator` 0) is not
         // the PAT in force, nor is a PMT so announced the program's
-        // (`extract_pmt_streams` finds the PMT in force). Read as the PAT,
+        // (`handle_pmt` passes over it). Read as the PAT,
         // one leaving out the target program emptied the allowed PIDs, so
         // every ES packet was dropped until the next PAT and PMT in force,
         // at every repetition. The PAT in force may sit behind one in the
@@ -212,6 +216,7 @@ impl TsProgramFilter {
             self.allowed_pids.clear();
             self.cached_pat = None;
             self.last_pmt_version = None;
+            self.pmt_asm.reset();
             self.last_pat_version = Some(version);
             self.transport_stream_id = ts_id;
             return;
@@ -226,6 +231,7 @@ impl TsProgramFilter {
             // PMT PID changed — wipe ES set so the next PMT can repopulate.
             self.allowed_pids.clear();
             self.last_pmt_version = None;
+            self.pmt_asm.reset();
         }
 
         self.target_pmt_pid = pmt_pid;
@@ -234,25 +240,55 @@ impl TsProgramFilter {
         self.cached_pat = Some(self.build_synthetic_pat());
     }
 
+    /// Take one packet of the target PMT PID and, when it completes the
+    /// target program's PMT, allow the streams that PMT names.
+    ///
+    /// A PMT PID may carry other tables ahead of the PMT (ATSC / DigiCipher
+    /// 0xC0 sections), other programs' PMTs and a PMT announcing the next
+    /// one; which section is the program's is [`pmt_section_offset_for`]'s
+    /// rule. Up to v0.119.0 only the PMT's first packet was read, so the
+    /// streams listed past it were dropped while the PMT, passed through
+    /// whole, still named them.
     fn handle_pmt(&mut self, pkt: &[u8]) {
-        if let Some((es_pids, pcr_pid, version)) =
-            extract_pmt_streams(pkt, self.target_program, self.target_pmt_pid_shared)
-        {
-            if self.last_pmt_version == Some(version) {
-                return;
+        // The target's own PMT starts in this packet, whether or not it ends
+        // in it: no other program's PMT stands in for it.
+        let own_pmt_starts = ts_pusi(pkt) && pmt_section_offset(pkt, Some(self.target_program)).is_some();
+        let any_program = !self.target_pmt_pid_shared && !own_pmt_starts;
+
+        let mut own = None;
+        let mut first = None;
+        for (section, spanned) in self.pmt_asm.push_packet(pkt).with_span() {
+            if section[0] != 0x02 || announces_next(section, 0) {
+                continue;
             }
-            self.last_pmt_version = Some(version);
-            self.allowed_pids.clear();
-            if let Some(pmt_pid) = self.target_pmt_pid {
-                self.allowed_pids.insert(pmt_pid);
+            // Pieced together from several packets, a section may hold
+            // another's bytes behind a loss the CC did not show. One that
+            // came whole in its packet is read as it always was.
+            if spanned && mpeg2_crc32(section) != 0 {
+                continue;
             }
-            for pid in es_pids {
-                self.allowed_pids.insert(pid);
+            let Some(pmt) = PmtPids::parse(section) else {
+                continue;
+            };
+            if pmt.program_number == self.target_program {
+                own = Some(pmt);
+                break;
             }
-            if let Some(pcr) = pcr_pid
-                && pcr != 0x1FFF {
-                    self.allowed_pids.insert(pcr);
-                }
+            first = first.or(Some(pmt));
+        }
+        let Some(pmt) = own.or(first.filter(|_| any_program)) else {
+            return;
+        };
+
+        if self.last_pmt_version == Some(pmt.version) {
+            return;
+        }
+        self.last_pmt_version = Some(pmt.version);
+        self.allowed_pids.clear();
+        self.allowed_pids.extend(self.target_pmt_pid);
+        self.allowed_pids.extend(pmt.es_pids);
+        if pmt.pcr_pid != 0x1FFF {
+            self.allowed_pids.insert(pmt.pcr_pid);
         }
     }
 
@@ -308,45 +344,37 @@ impl TsProgramFilter {
     }
 }
 
-/// Parse a single-packet PMT and extract its (es_pids, pcr_pid, version_number).
-/// Mirrors the logic in `media_analysis::parse_pmt_streams` but stays local
-/// to avoid coupling. Returns None if the packet is malformed.
-///
-/// The PMT for `program` is located with the shared section walker: a PMT
-/// PID may carry other tables ahead of the PMT (ATSC / DigiCipher 0xC0
-/// sections) and other programs' PMTs, and the old "the pointer target is
-/// the PMT" read left an ATSC MPTS → SPTS output carrying PAT and PMT only.
-fn extract_pmt_streams(
-    pkt: &[u8],
-    program: u16,
-    pid_shared: bool,
-) -> Option<(Vec<u16>, Option<u16>, u8)> {
-    let sec_off = super::ts_parse::pmt_section_offset_for(pkt, program, pid_shared)?;
-    if sec_off + 12 > TS_PACKET_SIZE {
-        return None;
-    }
-    let section_length =
-        (((pkt[sec_off + 1] & 0x0F) as usize) << 8) | (pkt[sec_off + 2] as usize);
-    let version = (pkt[sec_off + 5] >> 1) & 0x1F;
-    let pcr_pid = ((pkt[sec_off + 8] as u16 & 0x1F) << 8) | pkt[sec_off + 9] as u16;
-    let program_info_length =
-        (((pkt[sec_off + 10] & 0x0F) as usize) << 8) | (pkt[sec_off + 11] as usize);
+/// What the filter needs of a PMT section.
+struct PmtPids {
+    program_number: u16,
+    version: u8,
+    pcr_pid: u16,
+    es_pids: Vec<u16>,
+}
 
-    let data_start = sec_off + 12 + program_info_length;
-    let data_end = (sec_off + 3 + section_length)
-        .min(TS_PACKET_SIZE)
-        .saturating_sub(4);
-
-    let mut es_pids = Vec::new();
-    let mut pos = data_start;
-    while pos + 5 <= data_end {
-        let es_pid = ((pkt[pos + 1] as u16 & 0x1F) << 8) | pkt[pos + 2] as u16;
-        let es_info_length =
-            (((pkt[pos + 3] & 0x0F) as usize) << 8) | (pkt[pos + 4] as usize);
-        es_pids.push(es_pid);
-        pos += 5 + es_info_length;
+impl PmtPids {
+    /// Read a complete PMT section (`table_id` .. CRC_32). `None` when it is
+    /// too short to hold a PMT header. An ES entry running past the section
+    /// ends the list, keeping those before it.
+    fn parse(section: &[u8]) -> Option<Self> {
+        if section.len() < 16 {
+            return None;
+        }
+        let body_end = section.len() - 4;
+        let program_info_length = (((section[10] & 0x0F) as usize) << 8) | section[11] as usize;
+        let mut es_pids = Vec::new();
+        let mut pos = 12 + program_info_length;
+        while pos + 5 <= body_end {
+            es_pids.push(((section[pos + 1] as u16 & 0x1F) << 8) | section[pos + 2] as u16);
+            pos += 5 + ((((section[pos + 3] & 0x0F) as usize) << 8) | section[pos + 4] as usize);
+        }
+        Some(Self {
+            program_number: u16::from_be_bytes([section[3], section[4]]),
+            version: (section[5] >> 1) & 0x1F,
+            pcr_pid: ((section[8] as u16 & 0x1F) << 8) | section[9] as u16,
+            es_pids,
+        })
     }
-    Some((es_pids, Some(pcr_pid), version))
 }
 
 #[cfg(test)]
@@ -589,6 +617,145 @@ mod tests {
         filter.filter_into(&input, &mut out);
         let pids: Vec<u16> = out.chunks(TS_PACKET_SIZE).map(ts_pid).collect();
         assert_eq!(pids, vec![0, 0x40, 0x201]);
+    }
+
+    /// A PMT of `program` over two packets: 15 streams with language
+    /// descriptors, the last (the returned PID) named in the second.
+    fn two_packet_pmt(program: u16, version: u8) -> (Vec<u8>, u16) {
+        let lang = [0x0A, 0x04, b'f', b'r', b'a', 0x00, 0x52, 0x01, 0x01];
+        let mut es: Vec<(u8, u16, &[u8])> = vec![(0x1B, 0x100, &[])];
+        es.extend((0..15).map(|i| (0x06, 0x200 + i, lang.as_slice())));
+        let pmt = crate::engine::ts_test_fixtures::pmt_section(program, version, 0x100, &[], &es);
+        assert!((184..300).contains(&pmt.len()), "two packets");
+        (pmt, 0x20E)
+    }
+
+    /// Filter `input` and return the PIDs that came out.
+    fn pids_out(filter: &mut TsProgramFilter, input: &[u8]) -> Vec<u16> {
+        let mut out = Vec::new();
+        filter.filter_into(input, &mut out);
+        out.chunks(TS_PACKET_SIZE).map(ts_pid).collect()
+    }
+
+    /// A broadcast PMT runs past one packet, and its last streams are named
+    /// in the second. The filter read the first packet only, so an audio,
+    /// subtitle or SCTE-35 stream listed late was dropped although the PMT
+    /// it sent still named it (TNT Paris 2306 lost its DVB subtitles).
+    #[test]
+    fn streams_listed_past_the_pmts_first_packet_pass() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet};
+        let (pmt, last_pid) = two_packet_pmt(7, 0);
+        let mut input = pat_packet(&[(7, 0x40), (8, 0x50)], 0, 0).to_vec();
+        input.extend_from_slice(&packetize_sections(0x40, &[&pmt], 0).concat());
+        input.extend_from_slice(&build_es_packet(0x100, 0));
+        input.extend_from_slice(&build_es_packet(last_pid, 0));
+        input.extend_from_slice(&build_es_packet(0x300, 0));
+        let mut filter = TsProgramFilter::new(7);
+        assert_eq!(pids_out(&mut filter, &input), vec![0, 0x40, 0x40, 0x100, last_pid]);
+    }
+
+    /// The last ES entry of a PMT at every offset across the end of the
+    /// first packet, whole or split by it: it passes wherever it falls.
+    #[test]
+    fn the_last_stream_passes_wherever_its_entry_falls() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
+        let info = [0xFFu8; 190];
+        for pad in 140..info.len() {
+            // pointer_field and section header end at packet offset 17.
+            let pmt = pmt_section(7, 0, 0x101, &info[..pad], &[(0x1B, 0x101, &[]), (0x06, 0x1BF, &[])]);
+            let mut input = pat_packet(&[(7, 0x40)], 0, 0).to_vec();
+            let pmt = packetize_sections(0x40, &[&pmt], 0);
+            input.extend_from_slice(&pmt.concat());
+            input.extend_from_slice(&build_es_packet(0x101, 0));
+            input.extend_from_slice(&build_es_packet(0x1BF, 0));
+            let mut expect = vec![0];
+            expect.extend(pmt.iter().map(|_| 0x40));
+            expect.extend([0x101, 0x1BF]);
+            let mut filter = TsProgramFilter::new(7);
+            assert_eq!(pids_out(&mut filter, &input), expect, "last ES entry at packet offset {}", 22 + pad);
+        }
+    }
+
+    /// A two-packet PMT with its second packet lost, or replaced by another
+    /// PMT's, changes nothing; the next whole one does.
+    #[test]
+    fn a_pmt_missing_a_packet_leaves_the_streams_as_they_were() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
+        let small = pmt_section(7, 0, 0x100, &[], &[(0x1B, 0x100, &[])]);
+        let (big, last_pid) = two_packet_pmt(7, 1);
+        let mut input = pat_packet(&[(7, 0x40)], 0, 0).to_vec();
+        input.extend_from_slice(&packetize_sections(0x40, &[&small], 0).concat());
+        let mut filter = TsProgramFilter::new(7);
+        pids_out(&mut filter, &input);
+
+        // Its second packet is lost: the next payload is the PMT again.
+        let es = [build_es_packet(0x100, 0), build_es_packet(last_pid, 0)].concat();
+        let mut input = packetize_sections(0x40, &[&big], 1)[0].to_vec();
+        input.extend_from_slice(&es);
+        assert_eq!(pids_out(&mut filter, &input), vec![0x40, 0x100], "first packet only");
+        // A second packet whose bytes are damaged fails the CRC.
+        let mut pkts = packetize_sections(0x40, &[&big], 2);
+        pkts[1][4] ^= 0x01;
+        let mut input = pkts.concat();
+        input.extend_from_slice(&es);
+        assert_eq!(pids_out(&mut filter, &input), vec![0x40, 0x40, 0x100], "damaged");
+        // A second packet with a gap in the CC before it.
+        let mut pkts = packetize_sections(0x40, &[&big], 4);
+        pkts[1][3] = 0x10 | 7;
+        let mut input = pkts.concat();
+        input.extend_from_slice(&es);
+        assert_eq!(pids_out(&mut filter, &input), vec![0x40, 0x40, 0x100], "CC gap");
+        // Whole.
+        let mut input = packetize_sections(0x40, &[&big], 8).concat();
+        input.extend_from_slice(&es);
+        assert_eq!(pids_out(&mut filter, &input), vec![0x40, 0x40, 0x100, last_pid], "whole");
+    }
+
+    /// Another program's PMT ahead of the target's on a PMT PID the PAT
+    /// gives to the target alone, the target's running into the next
+    /// packet: the other one does not stand in for it.
+    #[test]
+    fn another_programs_pmt_does_not_stand_in_for_one_still_arriving() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
+        let other = pmt_section(9, 0, 0x300, &[], &[(0x1B, 0x300, &[])]);
+        let (own, last_pid) = two_packet_pmt(7, 0);
+        let mut input = pat_packet(&[(7, 0x40)], 0, 0).to_vec();
+        let pmts = packetize_sections(0x40, &[&other, &own], 0);
+        assert_eq!(pmts.len(), 2);
+        input.extend_from_slice(&pmts.concat());
+        input.extend_from_slice(&build_es_packet(0x300, 0));
+        input.extend_from_slice(&build_es_packet(last_pid, 0));
+        let mut filter = TsProgramFilter::new(7);
+        assert_eq!(pids_out(&mut filter, &input), vec![0, 0x40, 0x40, last_pid]);
+    }
+
+    /// A PMT whose program_number disagrees with the PAT is still the
+    /// program's where the PAT gives its PID to no other, at two packets as
+    /// at one.
+    #[test]
+    fn a_two_packet_pmt_numbered_otherwise_than_the_pat_is_taken() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet};
+        let (pmt, last_pid) = two_packet_pmt(1, 0);
+        let mut input = pat_packet(&[(7, 0x40)], 0, 0).to_vec();
+        input.extend_from_slice(&packetize_sections(0x40, &[&pmt], 0).concat());
+        input.extend_from_slice(&build_es_packet(last_pid, 0));
+        let mut filter = TsProgramFilter::new(7);
+        assert_eq!(pids_out(&mut filter, &input), vec![0, 0x40, 0x40, last_pid]);
+    }
+
+    /// A new PMT version dropping the late stream stops it.
+    #[test]
+    fn a_new_pmt_version_drops_the_stream_it_leaves_out() {
+        use crate::engine::ts_test_fixtures::{packetize_sections, pat_packet, pmt_section};
+        let (big, last_pid) = two_packet_pmt(7, 0);
+        let mut input = pat_packet(&[(7, 0x40)], 0, 0).to_vec();
+        input.extend_from_slice(&packetize_sections(0x40, &[&big], 0).concat());
+        let small = pmt_section(7, 1, 0x100, &[], &[(0x1B, 0x100, &[])]);
+        input.extend_from_slice(&packetize_sections(0x40, &[&small], 2).concat());
+        input.extend_from_slice(&build_es_packet(0x100, 0));
+        input.extend_from_slice(&build_es_packet(last_pid, 0));
+        let mut filter = TsProgramFilter::new(7);
+        assert_eq!(pids_out(&mut filter, &input), vec![0, 0x40, 0x40, 0x40, 0x100]);
     }
 
     #[test]

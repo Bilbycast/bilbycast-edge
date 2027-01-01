@@ -4051,6 +4051,7 @@ All outputs — and the thumbnail generator — accept an optional `program_numb
 - **`program_number` is per-output.** One flow can run three outputs in parallel — one forwarding full MPTS to an archive, one filtered to program 1, and another to program 2 — all sharing the same broadcast channel.
 - **`program_number = 0` is rejected** at config load and on manager commands. Program number 0 is reserved for the NIT in the MPEG-TS specification and never identifies a real program.
 - **Disappearing programs** (selected program not in the PAT, or a PAT version bump removes it): the output emits nothing until the program reappears. The filter automatically recovers on the next PAT that re-advertises the target.
+- **A PMT of any length is read.** A PMT can take two or more TS packets: a dozen streams with language, AC-3, teletext or subtitle descriptors are enough. The filter collects it whole before it decides which PIDs pass. Through v0.119.0 it read the first packet only, so an audio, subtitle or SCTE-35 stream listed past it was dropped, with no alarm, while the forwarded PMT still named it.
 - **SPTS inputs** are unaffected — there's only one program, so `program_number = 1` (or whatever it is) filters to the same stream that was already there.
 
 ### Example — 2-program MPTS fanning out to three destinations
